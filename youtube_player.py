@@ -102,8 +102,41 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # （付けるとPremium形式が消えるため。判定はyt_core側）
         opts["extractor_args"] = {
             "youtube": {"use_ad_playback_context": ["true"]}}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        if not (cookiefile and not flat):
+            raise
+        info = None
+    if cookiefile and not flat and not _has_playable_formats(info):
+        # ログインCookie付きだとSABR-only実験に当たり、形式が
+        # ストーリーボードだけになることがある（実機確認済み）。
+        # その場合はCookieなしで取り直す。年齢制限・メンバー限定等で
+        # Cookieなしが失敗したら、元の結果／例外を優先する。
+        retry_opts = dict(opts)
+        retry_opts.pop("cookiefile", None)
+        retry_opts.pop("extractor_args", None)
+        with yt_dlp.YoutubeDL(retry_opts) as ydl:
+            retry_info = ydl.extract_info(url, download=False)
+        if _has_playable_formats(retry_info):
+            return retry_info
+        if info is None:
+            return retry_info
+    return info
+
+
+def _has_playable_formats(info):
+    if not info:
+        return False
+    entries = info.get("entries") or [info]
+    for entry in entries:
+        if not entry:
+            continue
+        for fmt in entry.get("formats") or []:
+            if fmt.get("url") and fmt.get("vcodec") not in (None, "none"):
+                return True
+    return False
 
 
 def search_videos(query, include_shorts, cookies=None):
