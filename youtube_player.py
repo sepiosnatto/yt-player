@@ -867,6 +867,7 @@ class MainWindow(QMainWindow):
         self.cc_on = True
         self._seeking = False
         self._current_target = None
+        self._current_audio_url = None
         self._known_duration = 0.0
         self._audio_retry_done = False
         self._fullscreen = False
@@ -1413,13 +1414,16 @@ class MainWindow(QMainWindow):
         # 音声はEDLではなくaudio-fileで別に渡す。
         # EDLのdelay_open経由だと、たまに音声トラックが
         # 掴めず無音になることがあった。
-        try:
-            self.player["audio-file"] = audio["url"] if audio else ""
-        except Exception:  # noqa: BLE001
-            pass
+        # audio-fileはファイル単位のオプションなので、プロパティへ
+        # 先に書くのではなくloadfileのオプションとして渡す
+        # （先書きだと読み込み時にリセットされ無音になる）。
         self._current_target = target
+        self._current_audio_url = audio["url"] if audio else None
         self._audio_retry_done = False
-        self.player.play(target)
+        if audio:
+            self.player.play(target, **{"audio-file": audio["url"]})
+        else:
+            self.player.play(target)
         self.player.pause = False
         self.play_btn.setText("⏸")
         self.status_label.setText(info.get("title") or "")
@@ -1617,7 +1621,12 @@ class MainWindow(QMainWindow):
             if aid in (None, False, "no"):
                 self._audio_retry_done = True
                 self.pending_seek = pos
-                self.player.play(self._current_target)
+                if self._current_audio_url:
+                    self.player.play(
+                        self._current_target,
+                        **{"audio-file": self._current_audio_url})
+                else:
+                    self.player.play(self._current_target)
                 self.player.pause = False
                 return
         is_live = bool(self.current_info.get("is_live"))
