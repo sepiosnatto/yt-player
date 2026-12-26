@@ -1370,6 +1370,16 @@ class MainWindow(QMainWindow):
             self.on_resolved,
             lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
 
+    def _play_target(self, target, audio_url=None):
+        # python-mpvのplay()はオプションを受け付けないので、
+        # mpvのloadfileコマンドへファイル単位オプションとして渡す。
+        # URL中のカンマ等で壊れないよう %長さ%値 形式で包む。
+        if audio_url:
+            opt = f"audio-file=%{len(audio_url)}%{audio_url}"
+            self.player.command("loadfile", target, "replace", "0", opt)
+        else:
+            self.player.play(target)
+
     def on_resolved(self, info):
         if info.get("entries"):  # プレイリスト等は先頭を再生
             entries = [e for e in info["entries"] if e]
@@ -1420,10 +1430,7 @@ class MainWindow(QMainWindow):
         self._current_target = target
         self._current_audio_url = audio["url"] if audio else None
         self._audio_retry_done = False
-        if audio:
-            self.player.play(target, **{"audio-file": audio["url"]})
-        else:
-            self.player.play(target)
+        self._play_target(target, audio["url"] if audio else None)
         self.player.pause = False
         self.play_btn.setText("⏸")
         self.status_label.setText(info.get("title") or "")
@@ -1621,12 +1628,8 @@ class MainWindow(QMainWindow):
             if aid in (None, False, "no"):
                 self._audio_retry_done = True
                 self.pending_seek = pos
-                if self._current_audio_url:
-                    self.player.play(
-                        self._current_target,
-                        **{"audio-file": self._current_audio_url})
-                else:
-                    self.player.play(self._current_target)
+                self._play_target(self._current_target,
+                                  self._current_audio_url)
                 self.player.pause = False
                 return
         is_live = bool(self.current_info.get("is_live"))
