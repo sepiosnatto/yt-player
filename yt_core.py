@@ -285,8 +285,12 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
         over = 1 if height > quality_cap else 0
         # 上限以下では高い方、上限超えしかなければ低い方を優先
         height_score = -height if not over else height
+        # https（DASH）をm3u8より優先する。m3u8形式は途中の
+        # セグメントで止まることがあるため
+        proto = 1 if "m3u8" in (f.get("protocol") or "") else 0
         return (over, height_score,
                 0 if is_premium_format(f) else 1,
+                proto,
                 rank.get(_codec_family(f.get("vcodec")), 9),
                 -(f.get("fps") or 0), -(f.get("tbr") or 0))
 
