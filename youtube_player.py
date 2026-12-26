@@ -1048,6 +1048,12 @@ class MainWindow(QMainWindow):
                 keep_open="yes",
                 input_default_bindings=False,
                 input_vo_keyboard=False,
+                # 先読みキャッシュを厚くして読み込み待ちの止まりを減らす
+                # （nico-playerと同じ設定。ディスクには書かない）
+                cache="yes",
+                cache_on_disk="no",
+                demuxer_max_bytes="500MiB",
+                demuxer_readahead_secs=120.0,
             )
         except Exception as e:  # noqa: BLE001
             self._mpv_error(
