@@ -306,8 +306,10 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
             dubbed = 1 if "dubbed" in note else 0
             original = 0 if "original" in note else 1
             proto = 0 if "m3u8" in (f.get("protocol") or "") else 1
-            # https音声は403で開けないことがあるため、m3u8を最優先する
-            return (proto, dubbed, original, fam,
+            # https音声は403で開けないことがあるため、m3u8を最優先する。
+            # DRC版（-drc）は通常版より後回しにする
+            drc = 1 if str(f.get("format_id") or "").endswith("-drc") else 0
+            return (proto, drc, dubbed, original, fam,
                     -(f.get("abr") or f.get("tbr") or 0))
         return video, min(audios, key=audio_key)
     if combined:
