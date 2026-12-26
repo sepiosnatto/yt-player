@@ -1,18 +1,18 @@
-# YouTube用簡易再生ツール（段階2試作）の実行に必要なパッケージ
+# YT-player runtime dependencies
 #   py -m pip install -r requirements.txt
 #
-# libmpv-2.dll は pip では入りません。Windows版mpvの libmpv-2.dll を
-# このフォルダ（youtube_player.py と同じ場所）に置いてください。
-# nico-player で使っている libmpv-2.dll をコピーしても大丈夫です。
+# NOTE: keep this file ASCII-only. Old pip on Japanese Windows
+# decodes it as cp932 and fails on UTF-8 comments.
+# libmpv-2.dll is not on PyPI; fetch it with tools/fetch_libmpv.py
 
 # UI
 PySide6>=6.6
 
-# 再生（libmpv を ctypes で叩く）
+# Playback (libmpv via ctypes)
 python-mpv>=1.0
 
-# 動画URLの解決・検索・字幕取得
+# Video URL resolving / search / subtitles
 yt-dlp>=2024.1.1
 
-# ログイン用ヘルパー（login_helper.py、WindowsではWebView2を使う）
+# Login helper (login_helper.py, WebView2 on Windows)
 pywebview>=4.0
