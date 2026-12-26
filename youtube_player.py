@@ -1054,6 +1054,10 @@ class MainWindow(QMainWindow):
                 cache_on_disk="no",
                 demuxer_max_bytes="500MiB",
                 demuxer_readahead_secs=120.0,
+                # 止まる原因の切り分け用にmpvのログをコンソールへ出す
+                log_handler=lambda lvl, comp, msg: print(
+                    f"[mpv:{comp}] {msg}", end=""),
+                loglevel="info",
             )
         except Exception as e:  # noqa: BLE001
             self._mpv_error(
