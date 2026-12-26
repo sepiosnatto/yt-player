@@ -285,9 +285,9 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
         over = 1 if height > quality_cap else 0
         # 上限以下では高い方、上限超えしかなければ低い方を優先
         height_score = -height if not over else height
-        # https（DASH）をm3u8より優先する。m3u8形式は途中の
-        # セグメントで止まることがあるため
-        proto = 1 if "m3u8" in (f.get("protocol") or "") else 0
+        # m3u8（HLS）をhttps（DASH）より優先する。https形式は
+        # 同じ場所で止まりシークも戻る実機報告があったため
+        proto = 0 if "m3u8" in (f.get("protocol") or "") else 1
         return (over, height_score,
                 0 if is_premium_format(f) else 1,
                 proto,
@@ -296,7 +296,7 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
 
     if video_only and audios:
         video = min(video_only, key=video_key)
-        # 音声は原語トラック優先（吹き替え回避）、https優先（m3u8は後回し）、
+        # 音声は原語トラック優先（吹き替え回避）、m3u8優先、
         # Opus優先、次にAAC。ビットレートの高い方
         def audio_key(f):
             ac = (f.get("acodec") or "").lower()
@@ -305,7 +305,7 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
                             ("format_note", "format")).lower()
             dubbed = 1 if "dubbed" in note else 0
             original = 0 if "original" in note else 1
-            proto = 1 if "m3u8" in (f.get("protocol") or "") else 0
+            proto = 0 if "m3u8" in (f.get("protocol") or "") else 1
             return (dubbed, original, proto, fam,
                     -(f.get("abr") or f.get("tbr") or 0))
         return video, min(audios, key=audio_key)
