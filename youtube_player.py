@@ -1371,12 +1371,11 @@ class MainWindow(QMainWindow):
             lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
 
     def _play_target(self, target, audio_url=None):
-        # python-mpvのplay()はオプションを受け付けないので、
-        # mpvのloadfileコマンドへファイル単位オプションとして渡す。
-        # URL中のカンマ等で壊れないよう %長さ%値 形式で包む。
+        # 映像・音声別ストリームはEDLで1本に束ねて渡す
+        # （mpvのytdl_hookと同じ形式）。audio-fileのプロパティ先書きや
+        # loadfileオプション経由では音声が掴めず無音になる実機報告があった。
         if audio_url:
-            opt = f"audio-file=%{len(audio_url)}%{audio_url}"
-            self.player.command("loadfile", target, "replace", "0", opt)
+            self.player.play(yt_core.build_edl(target, audio_url))
         else:
             self.player.play(target)
 
