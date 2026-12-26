@@ -16,10 +16,17 @@ Windows向け簡易再生ツールの段階2試作です。
    py -m pip install -r requirements.txt
    ```
 
-2. `libmpv-2.dll` を `youtube_player.py` と同じフォルダに置く
+2. `libmpv-2.dll` を取得する（nico-playerと同じ作法で、
+   DLL自体はリポジトリに入れていません）
 
-   pipでは入りません。nico-playerで使っている `libmpv-2.dll` を
-   コピーするのが一番早いです。無い場合は起動時に案内が出ます。
+   ```
+   py tools/fetch_libmpv.py
+   ```
+
+   shinchiro/mpv-winbuild-cmake の最新リリースから取得して
+   `youtube_player.py` と同じフォルダへ置きます。展開に7-Zipが
+   必要です。nico-playerで使っているDLLをコピーしても構いません。
+   無い場合は起動時に案内が出ます。
 
 3. 起動する
 
