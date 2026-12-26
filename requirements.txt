@@ -11,8 +11,10 @@ PySide6>=6.6
 # Playback (libmpv via ctypes)
 python-mpv>=1.0
 
-# Video URL resolving / search / subtitles
-yt-dlp>=2024.1.1
+# Video URL resolving / search / subtitles.
+# [default,deno]: YouTube JS challenge solver scripts + Deno runtime.
+# Without them yt-dlp loses most formats (Requested format is not available).
+yt-dlp[default,deno]>=2025.11.12
 
 # Login helper (login_helper.py, WebView2 on Windows)
 pywebview>=4.0
