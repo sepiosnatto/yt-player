@@ -1,0 +1,1994 @@
+#!/usr/bin/env python3
+"""YouTube用簡易再生ツール 段階2試作（ログイン連携）。
+
+左に再生画面（libmpv埋め込み）、右にホーム／詳細／検索／マイページ。
+ログインは別プロセスの login_helper.py（pywebview/WebView2）で行い、
+Cookieを data/cookies.txt に保存してyt-dlpとInnerTubeの両方に使う。
+Musicモード・字幕一覧モードは段階3で実装予定。
+
+起動（Windows）:
+    py -m pip install -r requirements.txt
+    （libmpv-2.dll をこのファイルと同じフォルダに置く）
+    py youtube_player.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
+HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+CHANNELS_PATH = os.path.join(DATA_DIR, "channels.json")
+COOKIES_PATH = os.path.join(DATA_DIR, "cookies.txt")
+ACCOUNT_PATH = os.path.join(DATA_DIR, "account.json")
+PROFILE_DIR = os.path.join(DATA_DIR, "webview2_profile")
+LOGIN_HELPER = os.path.join(BASE_DIR, "login_helper.py")
+
+# libmpv-2.dll をスクリプトと同じフォルダから読めるようにする
+os.environ["PATH"] = BASE_DIR + os.pathsep + os.environ.get("PATH", "")
+if hasattr(os, "add_dll_directory"):
+    try:
+        os.add_dll_directory(BASE_DIR)
+    except OSError:
+        pass
+
+sys.path.insert(0, BASE_DIR)
+import yt_core  # noqa: E402
+
+try:
+    from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import (
+        QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
+        QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+        QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
+        QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout, QWidget,
+    )
+except ImportError:
+    print("PySide6 が見つかりません。先に次を実行してください:\n"
+          "    py -m pip install -r requirements.txt")
+    raise SystemExit(2)
+
+
+# ------------------------------------------------------------------ ワーカー
+
+class Worker(QObject):
+    """重い処理を別スレッドで回し、結果をシグナルで返す。
+
+    done/failed は (worker自身, 結果) を送る。受け側はメインスレッドの
+    スロットで受けるので、コールバックは必ずメインスレッドで実行される。
+    """
+    done = Signal(object, object)
+    failed = Signal(object, str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def start(self):
+        def run():
+            try:
+                self.done.emit(self, self._fn())
+            except Exception as e:  # noqa: BLE001
+                self.failed.emit(self, str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+
+def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
+                use_ad_context=False):
+    import yt_dlp
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist" if flat else False,
+        "socket_timeout": 30,
+    }
+    if playlistend:
+        opts["playlistend"] = playlistend
+        opts["lazy_playlist"] = True
+    if cookiefile and os.path.exists(cookiefile):
+        opts["cookiefile"] = cookiefile
+    if use_ad_context:
+        # 非Premiumログイン時の広告待ち回避。Premium時は付けない
+        # （付けるとPremium形式が消えるため。判定はyt_core側）
+        opts["extractor_args"] = {
+            "youtube": {"use_ad_playback_context": ["true"]}}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
+
+
+def search_videos(query, include_shorts, cookies=None):
+    """キーワード検索。InnerTubeを直接叩いて先頭ページ分だけ取る。
+
+    yt-dlpに検索結果URLを渡すと、件数上限を付けても続きを
+    延々と読みに行って数百件取得してしまう（実機で540件）。
+    Shortsを含めない場合は公式タイプ絞り込み（動画のみ）の
+    paramsを付ける。失敗したらytsearch30へ落とす。
+    """
+    body = {
+        "context": {"client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20250101.00.00",
+            "hl": "ja", "gl": "JP",
+        }},
+        "query": query,
+    }
+    if not include_shorts:
+        body["params"] = "EgIQAQ=="  # タイプ: 動画のみ
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/search"
+        "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false",
+        data=json.dumps(body).encode("utf-8"),
+        headers=yt_core.innertube_headers(cookies),
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        entries = yt_core.parse_innertube_search(data, limit=30)
+        if entries:
+            if not include_shorts:
+                entries = [e for e in entries if not e["is_shorts"]]
+            return entries
+    except Exception:
+        pass
+    # フォールバック: ytsearch30（こちらは件数が効く）
+    info = ydl_extract(f"ytsearch30:{query}", flat=True,
+                       cookiefile=COOKIES_PATH if cookies else None)
+    entries = []
+    for e in info.get("entries") or []:
+        if not e or not e.get("id"):
+            continue
+        entry = {
+            "id": e["id"],
+            "title": e.get("title") or "",
+            "channel": e.get("channel") or e.get("uploader") or "",
+            "duration": e.get("duration"),
+            "width": e.get("width"),
+            "height": e.get("height"),
+            "url": e.get("url") or e.get("webpage_url")
+                   or f"https://www.youtube.com/watch?v={e['id']}",
+            "is_live": bool(e.get("is_live")),
+        }
+        entry["is_shorts"] = yt_core.is_shorts_entry(entry) or \
+            yt_core.is_shorts_url(entry["url"])
+        if not include_shorts and entry["is_shorts"]:
+            continue
+        entries.append(entry)
+    return entries
+
+class InnerTubeError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def innertube_post(endpoint, body, cookies, timeout=20):
+    """InnerTubeへPOSTする。失敗時はInnerTubeError（握りつぶさない）。"""
+    url = (f"https://www.youtube.com/youtubei/v1/{endpoint}"
+           f"?key={yt_core.INNERTUBE_API_KEY}&prettyPrint=false")
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"),
+        headers=yt_core.innertube_headers(cookies))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            payload = json.loads(e.read().decode("utf-8", "replace"))
+            detail = (payload.get("error") or {}).get("message") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        raise InnerTubeError(
+            e.code, f"InnerTube {endpoint} がHTTP {e.code}を返しました"
+            + (f": {detail}" if detail else "")) from e
+    except OSError as e:
+        raise InnerTubeError(0, f"通信に失敗しました: {e}") from e
+
+
+def innertube_browse(cookies, browse_id=None, params=None):
+    body = {"context": yt_core.innertube_context()}
+    if browse_id:
+        body["browseId"] = browse_id
+    if params:
+        body["params"] = params
+    return innertube_post("browse", body, cookies)
+
+
+def fetch_account(cookies):
+    """アカウント名・Premium判定。
+
+    accounts_list → account_menu の順に試し、どちらも読めなければ
+    「ログイン中」表示へフォールバックする（期限切れ判定は
+    起動時checkと401/403で行う。ここで誤判定して再ログインを
+    迫らないため）。
+    """
+    premium = None
+    for endpoint in ("account/accounts_list", "account/account_menu"):
+        try:
+            data = innertube_post(
+                endpoint, {"context": yt_core.innertube_context()},
+                cookies)
+        except InnerTubeError:
+            continue
+        account = yt_core.parse_account_info(data)
+        if account:
+            return account
+        if premium is None:
+            premium = yt_core.detect_premium(data)
+    return {"name": "ログイン中", "handle": "", "premium": premium}
+
+
+def fetch_home(cookies, shorts=False):
+    """ホームのおすすめ。通常とShortsは混ぜない。"""
+    if shorts:
+        entries = []
+        try:
+            data = innertube_browse(cookies, "FEshorts")
+            entries = [e for e in yt_core.parse_innertube_videos(data)
+                       if e["is_shorts"]]
+        except InnerTubeError:
+            entries = []
+        if not entries:
+            data = innertube_browse(cookies, "FEwhat_to_watch")
+            entries = [e for e in yt_core.parse_innertube_videos(data)
+                       if e["is_shorts"]]
+        return entries
+    data = innertube_browse(cookies, "FEwhat_to_watch")
+    return [e for e in yt_core.parse_innertube_videos(data)
+            if not e["is_shorts"]]
+
+
+def fetch_subscriptions_feed(cookies):
+    data = innertube_browse(cookies, "FEsubscriptions")
+    return yt_core.parse_innertube_videos(data)
+
+
+def fetch_my_playlists(cookies):
+    data = innertube_browse(cookies, "FElibrary")
+    playlists = yt_core.parse_innertube_playlists(data)
+    # あとで見る/高評価は常に先頭に置く
+    head = [{"id": "WL", "title": "あとで見る", "count_text": ""},
+            {"id": "LL", "title": "高評価した動画", "count_text": ""}]
+    rest = [p for p in playlists if p["id"] not in ("WL", "LL")]
+    return head + rest
+
+
+def fetch_playlist_videos(cookies, playlist_id):
+    data = innertube_browse(cookies, f"VL{playlist_id}")
+    return yt_core.parse_innertube_videos(data, limit=200)
+
+
+def fetch_video_state(cookies, video_id):
+    data = innertube_post(
+        "next", {"context": yt_core.innertube_context(),
+                 "videoId": video_id}, cookies)
+    return yt_core.parse_video_state(data)
+
+
+def report_playback(cookies, video_id):
+    """再生開始をYouTube側へ報告する（履歴・おすすめ学習用）。
+
+    player応答のvideostatsPlaybackUrlが取れた場合だけ叩く。
+    取れなければ何もしない（無理に作らない）。
+    """
+    data = innertube_post(
+        "player", {"context": yt_core.innertube_context(),
+                   "videoId": video_id,
+                   "playbackContext": {"contentPlaybackContext": {
+                       "html5Preference": "HTML5_PREF_WANTS"}}},
+        cookies)
+    url = yt_core.parse_playback_tracking_url(data)
+    if not url:
+        return False
+    sep = "&" if "?" in url else "?"
+    url = f"{url}{sep}cpn={yt_core.make_cpn()}&ver=2&c=WEB"
+    req = urllib.request.Request(
+        url, headers=yt_core.innertube_headers(cookies))
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        resp.read()
+    return True
+
+
+def run_login_helper(mode):
+    """login_helper.pyを別プロセスで実行し、終了コードを返す。"""
+    proc = subprocess.run(
+        [sys.executable, LOGIN_HELPER, "--mode", mode,
+         "--profile", PROFILE_DIR, "--cookies", COOKIES_PATH],
+        capture_output=True, text=True, timeout=900)
+    return proc.returncode, (proc.stdout or "").strip()
+
+
+def fetch_rss(channel_id):
+    url = yt_core.rss_url_for_channel(channel_id, "videos")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        xml_text = resp.read().decode("utf-8", "replace")
+    return yt_core.parse_rss(xml_text)
+
+
+def fetch_subtitle_cues(track):
+    req = urllib.request.Request(track.url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        text = resp.read().decode("utf-8", "replace")
+    return yt_core.parse_subtitle_text(text, track.ext)
+
+
+def fetch_first_cues(candidates):
+    """候補を順に試し、最初に取れた字幕を返す。
+
+    自動翻訳トラックは429等で空になることがあるため、
+    その場合は原語の自動生成など次の候補へ落とす。
+    """
+    for track in candidates:
+        try:
+            cues = fetch_subtitle_cues(track)
+        except Exception:
+            continue
+        if cues:
+            return track, cues
+    return None, []
+
+
+# ------------------------------------------------------------------ 右パネル
+
+class RightPanel(QWidget):
+    """右パネル。分離時はこのウィジェット自体が別ウィンドウへ引っ越す。"""
+    detach_requested = Signal()
+
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self.detached = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        top = QHBoxLayout()
+        self.detach_btn = QPushButton("分離")
+        self.detach_btn.clicked.connect(lambda: self.detach_requested.emit())
+        self.music_btn = QPushButton("Music")
+        self.music_btn.clicked.connect(
+            lambda: host.notice("Musicモードは段階3で実装予定です。"))
+        top.addWidget(self.detach_btn)
+        top.addWidget(self.music_btn)
+        top.addStretch(1)
+        layout.addLayout(top)
+
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.tabs.addTab(self._build_home(), "ホーム")
+        self.tabs.addTab(self._build_detail(), "詳細")
+        self.tabs.addTab(self._build_search(), "検索")
+        self.tabs.addTab(self._build_mypage(), "マイページ")
+        # 未ログインなので初期タブはマイページ
+        self.tabs.setCurrentIndex(3)
+
+    def closeEvent(self, event):
+        # 分離ウィンドウを閉じたら、消さずにメインへ戻す
+        if self.detached:
+            event.ignore()
+            self.detach_requested.emit()
+        else:
+            super().closeEvent(event)
+
+    # ---- ホーム（器）
+    def _build_home(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        switch = QHBoxLayout()
+        self.home_rec_btn = QPushButton("おすすめ")
+        self.home_shorts_btn = QPushButton("Shortsのおすすめ")
+        for btn in (self.home_rec_btn, self.home_shorts_btn):
+            btn.setCheckable(True)
+            switch.addWidget(btn)
+        self.home_rec_btn.setChecked(True)
+        self.home_rec_btn.clicked.connect(lambda: self._home_switch(False))
+        self.home_shorts_btn.clicked.connect(lambda: self._home_switch(True))
+        lay.addLayout(switch)
+        self.home_status = QLabel("")
+        self.home_status.setWordWrap(True)
+        lay.addWidget(self.home_status)
+        self.home_retry_btn = QPushButton("再試行")
+        self.home_retry_btn.clicked.connect(
+            lambda: self.host.load_home(self.home_shorts_btn.isChecked()))
+        lay.addWidget(self.home_retry_btn)
+        self.home_list = QListWidget()
+        self.home_list.setWordWrap(True)
+        self.home_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.home_list.itemClicked.connect(
+            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+        self.host.attach_video_menu(self.home_list)
+        lay.addWidget(self.home_list, 1)
+        self.home_shorts_mode = False
+        return page
+
+    def _home_switch(self, shorts):
+        self.home_rec_btn.setChecked(not shorts)
+        self.home_shorts_btn.setChecked(shorts)
+        self.home_shorts_mode = shorts
+        self.host.load_home(shorts)
+
+    # ---- 詳細
+    def _build_detail(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        self.detail_title = QLabel("（動画を選ぶとここに詳細が出ます）")
+        self.detail_title.setWordWrap(True)
+        f = QFont()
+        f.setBold(True)
+        f.setPointSize(12)
+        self.detail_title.setFont(f)
+        lay.addWidget(self.detail_title)
+
+        row = QHBoxLayout()
+        self.detail_channel = QLabel("")
+        self.subscribe_btn = QPushButton("チャンネル登録")
+        self.like_btn = QPushButton("高評価")
+        self.subscribe_btn.clicked.connect(self.host.on_subscribe_clicked)
+        self.like_btn.clicked.connect(self.host.on_like_clicked)
+        row.addWidget(self.detail_channel, 1)
+        row.addWidget(self.subscribe_btn)
+        row.addWidget(self.like_btn)
+        lay.addLayout(row)
+        row2 = QHBoxLayout()
+        self.watch_later_btn = QPushButton("あとで見る")
+        self.watch_later_btn.clicked.connect(
+            lambda: self.host.toggle_watch_later(self.host.current_entry))
+        self.add_playlist_btn = QPushButton("再生リストに追加")
+        self.add_playlist_btn.clicked.connect(
+            lambda: self.host.show_playlist_picker(self.host.current_entry))
+        row2.addWidget(self.watch_later_btn)
+        row2.addWidget(self.add_playlist_btn)
+        row2.addStretch(1)
+        lay.addLayout(row2)
+
+        self.desc_toggle = QPushButton("説明を表示")
+        self.desc_toggle.setCheckable(True)
+        self.desc_toggle.toggled.connect(self._toggle_desc)
+        lay.addWidget(self.desc_toggle)
+        self.detail_desc = QTextBrowser()
+        self.detail_desc.setOpenExternalLinks(True)
+        self.detail_desc.setVisible(False)
+        self.detail_desc.setMaximumHeight(220)
+        lay.addWidget(self.detail_desc)
+
+        lay.addWidget(QLabel("チャプター"))
+        self.chapter_list = QListWidget()
+        self.chapter_list.setWordWrap(True)
+        self.chapter_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.chapter_list.itemClicked.connect(self.host.on_chapter_clicked)
+        lay.addWidget(self.chapter_list)
+
+        lay.addWidget(QLabel("コメント"))
+        self.comment_label = QLabel("コメント表示は段階3以降で実装予定です。")
+        self.comment_label.setWordWrap(True)
+        lay.addWidget(self.comment_label)
+        lay.addStretch(1)
+        scroll.setWidget(page)
+        return scroll
+
+    def _toggle_desc(self, shown):
+        self.detail_desc.setVisible(shown)
+        self.desc_toggle.setText("説明を隠す" if shown else "説明を表示")
+
+    def show_detail(self, info):
+        self.detail_title.setText(info.get("title") or "")
+        self.detail_channel.setText(
+            info.get("channel") or info.get("uploader") or "")
+        self.detail_desc.setPlainText(info.get("description") or "")
+        self.chapter_list.clear()
+        for ch in yt_core.chapters_from_info(info):
+            item = QListWidgetItem(
+                f"{yt_core.format_time(ch.start)}  {ch.title}")
+            item.setData(Qt.UserRole, ch.start)
+            self.chapter_list.addItem(item)
+
+    # ---- 検索
+    def _build_search(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("キーワード検索")
+        self.search_input.returnPressed.connect(self.host.on_search)
+        self.search_btn = QPushButton("検索")
+        self.search_btn.clicked.connect(self.host.on_search)
+        row.addWidget(self.search_input, 1)
+        row.addWidget(self.search_btn)
+        lay.addLayout(row)
+        # チェックボックスは検索結果の頭に置く（検索窓の横ではない）
+        self.include_shorts_chk = QCheckBox("Shortsを含める")
+        self.include_shorts_chk.setChecked(
+            bool(self.host.settings.get("search_include_shorts")))
+        self.include_shorts_chk.toggled.connect(self.host.on_include_shorts_toggled)
+        lay.addWidget(self.include_shorts_chk)
+        self.search_status = QLabel("")
+        lay.addWidget(self.search_status)
+        self.search_list = QListWidget()
+        self.search_list.setWordWrap(True)
+        self.search_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.search_list.itemClicked.connect(
+            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+        self.host.attach_video_menu(self.search_list)
+        lay.addWidget(self.search_list, 1)
+        return page
+
+    # ---- マイページ
+    def _build_mypage(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        # ログイン状態は最上部に固定
+        self.login_state = QLabel("未ログイン")
+        f = QFont()
+        f.setBold(True)
+        self.login_state.setFont(f)
+        self.login_state.setWordWrap(True)
+        lay.addWidget(self.login_state)
+        self.login_btn = QPushButton("ログイン")
+        self.login_btn.clicked.connect(self.host.on_login_clicked)
+        lay.addWidget(self.login_btn)
+        self.logout_btn = QPushButton("連携解除（Cookieを削除）")
+        self.logout_btn.clicked.connect(self.host.on_logout_clicked)
+        self.logout_btn.setVisible(False)
+        lay.addWidget(self.logout_btn)
+
+        switch = QHBoxLayout()
+        self.my_buttons = {}
+        for key, label in (("history", "履歴"), ("lists", "リスト"),
+                           ("channels", "登録")):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, k=key: self._my_switch(k))
+            self.my_buttons[key] = btn
+            switch.addWidget(btn)
+        lay.addLayout(switch)
+
+        # 履歴
+        self.history_page = QWidget()
+        h_lay = QVBoxLayout(self.history_page)
+        h_lay.setContentsMargins(0, 0, 0, 0)
+        self.history_list = QListWidget()
+        self.history_list.setWordWrap(True)
+        self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.history_list.itemClicked.connect(
+            lambda item: self.host.play_entry(item.data(Qt.UserRole),
+                                              resume=True))
+        self.host.attach_video_menu(self.history_list)
+        h_lay.addWidget(self.history_list)
+        lay.addWidget(self.history_page, 1)
+
+        # リスト（あとで見る／高評価／自分の再生リスト）
+        self.lists_page = QWidget()
+        l_lay = QVBoxLayout(self.lists_page)
+        l_lay.setContentsMargins(0, 0, 0, 0)
+        self.lists_status = QLabel("")
+        self.lists_status.setWordWrap(True)
+        l_lay.addWidget(self.lists_status)
+        self.playlists_list = QListWidget()
+        self.playlists_list.setWordWrap(True)
+        self.playlists_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.playlists_list.setMaximumHeight(160)
+        self.playlists_list.itemClicked.connect(
+            lambda item: self.host.load_playlist_videos(
+                item.data(Qt.UserRole)))
+        l_lay.addWidget(self.playlists_list)
+        self.playlist_videos_label = QLabel("")
+        l_lay.addWidget(self.playlist_videos_label)
+        self.playlist_videos_list = QListWidget()
+        self.playlist_videos_list.setWordWrap(True)
+        self.playlist_videos_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.playlist_videos_list.itemClicked.connect(
+            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+        self.host.attach_video_menu(self.playlist_videos_list)
+        l_lay.addWidget(self.playlist_videos_list, 1)
+        lay.addWidget(self.lists_page, 1)
+
+        # 登録（手元登録チャンネル＋RSS新着）
+        self.channels_page = QWidget()
+        c_lay = QVBoxLayout(self.channels_page)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        self.official_feed_btn = QPushButton(
+            "公式の登録チャンネル新着を表示（ログイン時）")
+        self.official_feed_btn.clicked.connect(
+            self.host.load_subscriptions_feed)
+        c_lay.addWidget(self.official_feed_btn)
+        c_lay.addWidget(QLabel("手元登録チャンネル（未ログイン用）"))
+        add_row = QHBoxLayout()
+        self.channel_input = QLineEdit()
+        self.channel_input.setPlaceholderText("チャンネルID（UC…）またはURL")
+        self.channel_input.returnPressed.connect(self.host.on_add_channel)
+        add_btn = QPushButton("登録")
+        add_btn.clicked.connect(self.host.on_add_channel)
+        add_row.addWidget(self.channel_input, 1)
+        add_row.addWidget(add_btn)
+        c_lay.addLayout(add_row)
+        self.channel_list = QListWidget()
+        self.channel_list.setWordWrap(True)
+        self.channel_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.channel_list.setMaximumHeight(110)
+        self.channel_list.itemClicked.connect(self.host.on_channel_clicked)
+        c_lay.addWidget(self.channel_list)
+        del_btn = QPushButton("選択中のチャンネルを削除")
+        del_btn.clicked.connect(self.host.on_remove_channel)
+        c_lay.addWidget(del_btn)
+        self.feed_label = QLabel("新着")
+        c_lay.addWidget(self.feed_label)
+        self.feed_list = QListWidget()
+        self.feed_list.setWordWrap(True)
+        self.feed_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.feed_list.itemClicked.connect(
+            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+        self.host.attach_video_menu(self.feed_list)
+        c_lay.addWidget(self.feed_list, 1)
+        lay.addWidget(self.channels_page, 1)
+
+        self._my_switch("history")
+        return page
+
+    def _my_switch(self, key):
+        for k, btn in self.my_buttons.items():
+            btn.setChecked(k == key)
+        self.history_page.setVisible(key == "history")
+        self.lists_page.setVisible(key == "lists")
+        self.channels_page.setVisible(key == "channels")
+        if key == "lists":
+            self.host.load_my_playlists()
+        elif key == "channels" and self.host.logged_in:
+            self.host.load_subscriptions_feed()
+
+
+# ------------------------------------------------------------------ 設定画面
+
+class SettingsDialog(QDialog):
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self.setWindowTitle("設定")
+        self.resize(460, 420)
+        lay = QVBoxLayout(self)
+        tabs = QTabWidget()
+        lay.addWidget(tabs)
+        tabs.addTab(self._basic(), "基本")
+        tabs.addTab(self._playback(), "再生")
+        tabs.addTab(self._subtitles(), "字幕・歌詞")
+        tabs.addTab(self._info(), "アプリ情報")
+        close_btn = QPushButton("閉じる")
+        close_btn.clicked.connect(self.accept)
+        lay.addWidget(close_btn)
+
+    def _basic(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.addWidget(QLabel("ログイン切り替え"))
+        self.account_label = QLabel(self.host.login_summary_text())
+        self.account_label.setWordWrap(True)
+        lay.addWidget(self.account_label)
+        login_btn = QPushButton("ログイン切り替え（別ウィンドウでログイン）")
+        login_btn.clicked.connect(self.host.on_login_clicked)
+        lay.addWidget(login_btn)
+        logout_btn = QPushButton("連携解除（Cookieファイルを削除）")
+        logout_btn.clicked.connect(self.host.on_logout_clicked)
+        lay.addWidget(logout_btn)
+        delete_profile_btn = QPushButton(
+            "ログイン用プロファイルも削除する")
+        delete_profile_btn.clicked.connect(
+            self.host.on_delete_profile_clicked)
+        lay.addWidget(delete_profile_btn)
+        lay.addWidget(QLabel(
+            "Cookieとプロファイルは data/ フォルダに保存されます。"
+            "ログイン状態そのものなので、他人へ渡さないでください。"))
+        self.ontop_chk = QCheckBox("常に最前面に固定する")
+        self.ontop_chk.setChecked(bool(self.host.settings.get("always_on_top")))
+        self.ontop_chk.toggled.connect(self.host.set_always_on_top)
+        lay.addWidget(self.ontop_chk)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("テーマ:"))
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("ダーク", "dark")
+        self.theme_combo.addItem("ライト", "light")
+        idx = self.theme_combo.findData(self.host.settings.get("theme"))
+        self.theme_combo.setCurrentIndex(max(idx, 0))
+        self.theme_combo.currentIndexChanged.connect(
+            lambda: self.host.set_theme(self.theme_combo.currentData()))
+        row.addWidget(self.theme_combo, 1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        return page
+
+    def _playback(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("画質上限:"))
+        self.quality_combo = QComboBox()
+        for q in (360, 480, 720, 1080, 1440, 2160):
+            self.quality_combo.addItem(f"{q}p", q)
+        idx = self.quality_combo.findData(self.host.settings.get("quality_cap"))
+        self.quality_combo.setCurrentIndex(idx if idx >= 0 else 3)
+        self.quality_combo.currentIndexChanged.connect(
+            lambda: self.host.update_setting(
+                "quality_cap", self.quality_combo.currentData()))
+        row.addWidget(self.quality_combo, 1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("コーデック優先:"))
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItem("VP9優先（H.264フォールバック）", "vp9")
+        self.codec_combo.addItem("H.264優先", "avc")
+        self.codec_combo.addItem("AV1優先", "av1")
+        idx = self.codec_combo.findData(self.host.settings.get("codec_pref"))
+        self.codec_combo.setCurrentIndex(max(idx, 0))
+        self.codec_combo.currentIndexChanged.connect(
+            lambda: self.host.update_setting(
+                "codec_pref", self.codec_combo.currentData()))
+        row.addWidget(self.codec_combo, 1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Premium判定:"))
+        self.premium_combo = QComboBox()
+        self.premium_combo.addItem("自動判定", "auto")
+        self.premium_combo.addItem("Premiumとして扱う", "premium")
+        self.premium_combo.addItem("非Premiumとして扱う", "non_premium")
+        idx = self.premium_combo.findData(
+            self.host.settings.get("premium_override", "auto"))
+        self.premium_combo.setCurrentIndex(max(idx, 0))
+        self.premium_combo.currentIndexChanged.connect(
+            lambda: self.host.update_setting(
+                "premium_override", self.premium_combo.currentData()))
+        row.addWidget(self.premium_combo, 1)
+        lay.addLayout(row)
+        lay.addWidget(QLabel(
+            "非Premiumのときだけ広告待ち回避を有効にします。"
+            "Premium時は付けるとPremium画質が消えるため付けません。"))
+
+        self.loop_chk = QCheckBox("Shortsを自動ループする")
+        self.loop_chk.setChecked(bool(self.host.settings.get("shorts_loop")))
+        self.loop_chk.toggled.connect(
+            lambda v: self.host.update_setting("shorts_loop", v))
+        lay.addWidget(self.loop_chk)
+
+        self.search_shorts_chk = QCheckBox("検索でShortsを含める（既定値）")
+        self.search_shorts_chk.setChecked(
+            bool(self.host.settings.get("search_include_shorts")))
+        self.search_shorts_chk.toggled.connect(
+            lambda v: self.host.update_setting("search_include_shorts", v))
+        lay.addWidget(self.search_shorts_chk)
+        lay.addStretch(1)
+        return page
+
+    def _subtitles(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("字幕の優先言語:"))
+        self.lang_combo = QComboBox()
+        for code, label in (("ja", "日本語"), ("en", "英語"),
+                            ("ko", "韓国語"), ("zh", "中国語")):
+            self.lang_combo.addItem(label, code)
+        idx = self.lang_combo.findData(self.host.settings.get("subtitle_lang"))
+        self.lang_combo.setCurrentIndex(max(idx, 0))
+        self.lang_combo.currentIndexChanged.connect(
+            lambda: self.host.update_setting(
+                "subtitle_lang", self.lang_combo.currentData()))
+        row.addWidget(self.lang_combo, 1)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("字幕フォントサイズ:"))
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(10, 32)
+        self.font_spin.setSuffix(" pt")
+        self.font_spin.setValue(int(self.host.settings.get(
+            "subtitle_font_size", 16)))
+        self.font_spin.valueChanged.connect(self.host.set_subtitle_font_size)
+        row.addWidget(self.font_spin, 1)
+        lay.addLayout(row)
+        lay.addWidget(QLabel("歌詞まわりはMusicモード（段階3）で実装予定です。"))
+        lay.addStretch(1)
+        return page
+
+    def _info(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.addWidget(QLabel(yt_core.APP_NAME))
+        lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
+        lay.addWidget(QLabel(
+            "段階2試作です。Musicモードと字幕一覧モード、\n"
+            "ライブチャットは段階3で実装予定です。"))
+        lay.addStretch(1)
+        return page
+
+
+# ------------------------------------------------------------------ メイン
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(yt_core.APP_NAME)
+        self.resize(1280, 760)
+        self.settings = yt_core.load_settings(SETTINGS_PATH)
+        self.history = yt_core.HistoryStore(HISTORY_PATH)
+        self.channels = self._load_channels()
+        self.player = None
+        self.current_info = None
+        self.current_entry = None
+        self.pending_seek = 0.0
+        self.cues = []
+        self.subtitle_tracks = []
+        self.cc_on = True
+        self._seeking = False
+        self._current_target = None
+        self._known_duration = 0.0
+        self._audio_retry_done = False
+        self._fullscreen = False
+        self._workers = {}  # worker -> (on_done, on_failed)
+        # ログイン状態
+        self.cookies = yt_core.load_cookies_file(COOKIES_PATH)
+        self.logged_in = yt_core.has_login_cookies(self.cookies)
+        self.login_expired = False
+        self.account = self._load_account_cache() if self.logged_in else None
+        self.watch_later_ids = set()
+        self._liked = None
+        self._subscribed = None
+        self._login_busy = False
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+
+        # 上部: URL貼り付け＋設定
+        self.top_bar = QWidget()
+        top = QHBoxLayout(self.top_bar)
+        top.setContentsMargins(0, 0, 0, 0)
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("YouTubeのURLを貼り付け")
+        self.url_input.returnPressed.connect(self.on_url_play)
+        play_url_btn = QPushButton("再生")
+        play_url_btn.clicked.connect(self.on_url_play)
+        settings_btn = QPushButton("設定")
+        settings_btn.clicked.connect(lambda: SettingsDialog(self).exec())
+        top.addWidget(self.url_input, 1)
+        top.addWidget(play_url_btn)
+        top.addWidget(settings_btn)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        root.addWidget(self.splitter, 1)
+
+        # 左: 映像＋字幕バー＋操作バー
+        left = QWidget()
+        left_lay = QVBoxLayout(left)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(4)
+        # URL欄は動画の幅に合わせる（nico-playerと同じ配置）
+        left_lay.addWidget(self.top_bar)
+        self.video_container = QWidget()
+        self.video_container.setAttribute(Qt.WA_NativeWindow, True)
+        self.video_container.setStyleSheet("background: black;")
+        self.video_container.setMinimumSize(480, 270)
+        left_lay.addWidget(self.video_container, 1)
+
+        # 字幕バー [言語選択▼][CC][現在の字幕][一覧]
+        sub_bar = QHBoxLayout()
+        self.lang_combo = QComboBox()
+        self.lang_combo.setMinimumWidth(130)
+        self.lang_combo.currentIndexChanged.connect(self.on_subtitle_lang_changed)
+        self.cc_btn = QPushButton("CC")
+        self.cc_btn.setCheckable(True)
+        self.cc_btn.setChecked(True)
+        self.cc_btn.toggled.connect(self.on_cc_toggled)
+        self.subtitle_label = QLabel("")
+        self.subtitle_label.setAlignment(Qt.AlignCenter)
+        self.subtitle_label.setWordWrap(True)
+        self.subtitle_label.setMinimumHeight(34)
+        self._apply_subtitle_font()
+        list_btn = QPushButton("一覧")
+        list_btn.clicked.connect(
+            lambda: self.notice("字幕一覧モードは段階3で実装予定です。"))
+        sub_bar.addWidget(self.lang_combo)
+        sub_bar.addWidget(self.cc_btn)
+        sub_bar.addWidget(self.subtitle_label, 1)
+        sub_bar.addWidget(list_btn)
+        left_lay.addLayout(sub_bar)
+
+        # 操作バー
+        ctrl = QHBoxLayout()
+        self.play_btn = QPushButton("▶")
+        self.play_btn.setFixedWidth(44)
+        self.play_btn.clicked.connect(self.toggle_pause)
+        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.sliderPressed.connect(
+            lambda: setattr(self, "_seeking", True))
+        self.seek_slider.sliderReleased.connect(self.on_seek_released)
+        self.time_label = QLabel("--:-- / --:--")
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(int(self.settings.get("volume", 80)))
+        self.volume_slider.setFixedWidth(90)
+        self.volume_slider.valueChanged.connect(self.on_volume_changed)
+        self.speed_combo = QComboBox()
+        for speed in (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0):
+            self.speed_combo.addItem(f"{speed}x", speed)
+        idx = self.speed_combo.findData(float(self.settings.get("speed", 1.0)))
+        self.speed_combo.setCurrentIndex(idx if idx >= 0 else 2)
+        self.speed_combo.currentIndexChanged.connect(self.on_speed_changed)
+        fs_btn = QPushButton("全画面")
+        fs_btn.clicked.connect(self.toggle_fullscreen)
+        ctrl.addWidget(self.play_btn)
+        ctrl.addWidget(self.seek_slider, 1)
+        ctrl.addWidget(self.time_label)
+        ctrl.addWidget(QLabel("音量"))
+        ctrl.addWidget(self.volume_slider)
+        ctrl.addWidget(self.speed_combo)
+        ctrl.addWidget(fs_btn)
+        left_lay.addLayout(ctrl)
+
+        self.status_label = QLabel("URLを貼るか、検索・マイページから選んでください。")
+        left_lay.addWidget(self.status_label)
+        self.splitter.addWidget(left)
+
+        self.panel = RightPanel(self)
+        self.panel.detach_requested.connect(self.toggle_detach)
+        self.splitter.addWidget(self.panel)
+        self.splitter.setSizes([860, 400])
+
+        self._refresh_history()
+        self._refresh_channels()
+        self._update_login_ui()
+        # 起動時タブ: ログイン済みならホーム、未ログイン/期限切れはマイページ
+        self.panel.tabs.setCurrentIndex(0 if self.logged_in else 3)
+        if self.logged_in:
+            self.load_home(False)
+            self.refresh_account()
+        if os.path.isdir(PROFILE_DIR) and os.path.exists(COOKIES_PATH):
+            # プロファイルからCookieを再取得してローテーションに追随する。
+            # 連携解除（Cookie削除）後は勝手に復活させない。
+            self._run_helper_check()
+        self.set_theme(self.settings.get("theme", "dark"), save=False)
+        QApplication.instance().installEventFilter(self)
+        if self.settings.get("always_on_top"):
+            self.set_always_on_top(True, save=False)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self.on_tick)
+        self.timer.start()
+        self._pos_save_counter = 0
+
+        QTimer.singleShot(0, self.init_player)
+
+
+    def run_worker(self, fn, on_done, on_failed):
+        worker = Worker(fn)
+        self._workers[worker] = (on_done, on_failed)
+        worker.done.connect(self._worker_done)
+        worker.failed.connect(self._worker_failed)
+        worker.start()
+
+    def _worker_done(self, worker, result):
+        callbacks = self._workers.pop(worker, None)
+        if callbacks:
+            callbacks[0](result)
+
+    def _worker_failed(self, worker, message):
+        callbacks = self._workers.pop(worker, None)
+        if callbacks:
+            callbacks[1](message)
+
+    # ---- mpv
+    def init_player(self):
+        try:
+            import mpv
+        except Exception as e:  # noqa: BLE001
+            self._mpv_error(
+                "python-mpv / libmpv を読み込めませんでした。\n\n"
+                f"詳細: {e}\n\n"
+                "対処:\n"
+                "1. py -m pip install -r requirements.txt を実行\n"
+                "2. libmpv-2.dll を youtube_player.py と同じフォルダに置く\n"
+                "   （Windows版mpvの開発用ビルド等から入手）")
+            return
+        try:
+            self.player = mpv.MPV(
+                wid=str(int(self.video_container.winId())),
+                vo="gpu",
+                hwdec="auto-safe",
+                keep_open="yes",
+                input_default_bindings=False,
+                input_vo_keyboard=False,
+            )
+        except Exception as e:  # noqa: BLE001
+            self._mpv_error(
+                "libmpvの初期化に失敗しました。\n\n"
+                f"詳細: {e}\n\n"
+                "libmpv-2.dll が youtube_player.py と同じフォルダに"
+                "あるか確認してください。")
+            return
+        self.player.volume = self.volume_slider.value()
+        self.player.speed = float(self.speed_combo.currentData())
+
+    def _mpv_error(self, message):
+        self.status_label.setText("再生エンジンを初期化できませんでした。")
+        QMessageBox.critical(self, "libmpvエラー", message)
+
+    # ---- ログイン連携
+    def _load_account_cache(self):
+        try:
+            with open(ACCOUNT_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _save_account_cache(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if self.account:
+            with open(ACCOUNT_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.account, f, ensure_ascii=False, indent=2)
+        elif os.path.exists(ACCOUNT_PATH):
+            os.remove(ACCOUNT_PATH)
+
+    def premium_state(self):
+        detected = (self.account or {}).get("premium")
+        return yt_core.effective_premium(
+            detected, self.settings.get("premium_override", "auto"))
+
+    def login_summary_text(self):
+        if self.login_expired:
+            return "期限が切れました。再ログインしてください。"
+        if not self.logged_in:
+            return "未ログイン"
+        name = (self.account or {}).get("name") or "ログイン中"
+        handle = (self.account or {}).get("handle") or ""
+        text = name + (f"（{handle}）" if handle else "")
+        premium = self.premium_state()
+        if premium is True:
+            text += " / Premium"
+        elif premium is False:
+            text += " / 非Premium"
+        return text
+
+    def _update_login_ui(self):
+        self.panel.login_state.setText(self.login_summary_text())
+        self.panel.login_btn.setText(
+            "再ログイン" if self.login_expired else
+            "ログイン切り替え" if self.logged_in else "ログイン")
+        self.panel.logout_btn.setVisible(self.logged_in
+                                         or self.login_expired)
+        if not self.logged_in and not self.login_expired:
+            self.panel.home_status.setText(
+                "おすすめはログイン連携後に表示されます。\n"
+                "マイページの「ログイン」から連携してください。")
+            self.panel.lists_status.setText(
+                "あとで見る／高評価／再生リストはログイン連携後に"
+                "表示されます。")
+
+    def _mark_expired(self):
+        if self.logged_in or os.path.exists(COOKIES_PATH):
+            self.login_expired = True
+        self.logged_in = False
+        self.cookies = {}
+        self._update_login_ui()
+        self.panel.tabs.setCurrentIndex(3)
+
+    def _handle_innertube_error(self, msg, what="取得"):
+        # 401/403は期限切れの可能性が高いので再ログインへ誘導する
+        if "HTTP 401" in msg or "HTTP 403" in msg:
+            self._mark_expired()
+            self.notice(f"{what}に失敗しました。ログインの期限が"
+                        f"切れている可能性があります。\n{msg}")
+        else:
+            self.notice(f"{what}に失敗しました。\n{msg}")
+
+    def on_login_clicked(self):
+        if self._login_busy:
+            return
+        self._login_busy = True
+        self.panel.login_btn.setEnabled(False)
+        self.status_label.setText("ログイン用ウィンドウを開いています…")
+
+        def done(result):
+            self._login_busy = False
+            self.panel.login_btn.setEnabled(True)
+            code, output = result
+            if code == 0:
+                self.cookies = yt_core.load_cookies_file(COOKIES_PATH)
+                self.logged_in = yt_core.has_login_cookies(self.cookies)
+                self.login_expired = False
+                self._update_login_ui()
+                self.status_label.setText("ログインしました。")
+                if self.logged_in:
+                    self.panel.tabs.setCurrentIndex(0)
+                    self.refresh_account()
+                    self.load_home(self.panel.home_shorts_mode)
+            elif code == 2:
+                self.notice("ログイン用ヘルパーを起動できませんでした。\n"
+                            + (output or "pywebviewが入っているか、"
+                               "requirements.txtを再実行して確認してください。"))
+            else:
+                self.notice("ログインが完了しませんでした。\n"
+                            + (output or ""))
+
+        self.run_worker(lambda: run_login_helper("login"), done,
+                        lambda msg: (setattr(self, "_login_busy", False),
+                                     self.panel.login_btn.setEnabled(True),
+                                     self.notice(f"ログインに失敗しました: {msg}")))
+
+    def _run_helper_check(self):
+        def done(result):
+            code, _output = result
+            if code == 0:
+                self.cookies = yt_core.load_cookies_file(COOKIES_PATH)
+                was = self.logged_in
+                self.logged_in = yt_core.has_login_cookies(self.cookies)
+                self.login_expired = False
+                self._update_login_ui()
+                if self.logged_in and not was:
+                    self.panel.tabs.setCurrentIndex(0)
+                    self.refresh_account()
+                    self.load_home(self.panel.home_shorts_mode)
+            elif self.logged_in or os.path.exists(COOKIES_PATH):
+                self._mark_expired()
+
+        self.run_worker(lambda: run_login_helper("check"), done,
+                        lambda _msg: None)
+
+    def on_logout_clicked(self):
+        self.cookies = {}
+        self.logged_in = False
+        self.login_expired = False
+        self.account = None
+        self.watch_later_ids = set()
+        for path in (COOKIES_PATH, ACCOUNT_PATH):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self._update_login_ui()
+        self.panel.tabs.setCurrentIndex(3)
+        self.status_label.setText(
+            "連携を解除しました（Cookieファイルを削除）。"
+            "プロファイルは設定から削除できます。")
+
+    def on_delete_profile_clicked(self):
+        answer = QMessageBox.question(
+            self, "プロファイル削除",
+            "ログイン用プロファイル（data/webview2_profile）を"
+            "削除しますか？\n次回ログイン時は最初からログインし直しになります。")
+        if answer != QMessageBox.Yes:
+            return
+        self.on_logout_clicked()
+        shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+        self.notice("ログイン用プロファイルを削除しました。")
+
+    def refresh_account(self):
+        if not self.logged_in:
+            return
+        cookies = dict(self.cookies)
+
+        def done(account):
+            self.account = account
+            self._save_account_cache()
+            self._update_login_ui()
+            self._load_watch_later_ids()
+
+        self.run_worker(lambda: fetch_account(cookies), done,
+                        lambda msg: self._handle_innertube_error(
+                            msg, "アカウント情報の取得"))
+
+    def _load_watch_later_ids(self):
+        if not self.logged_in:
+            return
+        cookies = dict(self.cookies)
+        self.run_worker(
+            lambda: fetch_playlist_videos(cookies, "WL"),
+            lambda entries: setattr(
+                self, "watch_later_ids",
+                {e["id"] for e in entries}),
+            lambda _msg: None)
+
+    def require_login(self, what="この操作"):
+        if self.logged_in:
+            return True
+        self.notice(f"{what}はログイン連携が必要です。\n"
+                    "マイページの「ログイン」から連携してください。")
+        self.panel.tabs.setCurrentIndex(3)
+        return False
+
+    # ---- 汎用
+    def notice(self, message):
+        QMessageBox.information(self, "お知らせ", message)
+
+    def update_setting(self, key, value):
+        self.settings[key] = value
+        yt_core.save_settings(SETTINGS_PATH, self.settings)
+
+    def set_always_on_top(self, on, save=True):
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(on))
+        self.show()
+        if save:
+            self.update_setting("always_on_top", bool(on))
+
+    def set_theme(self, theme, save=True):
+        if theme == "light":
+            qss = ("QWidget{background:#f5f5f5;color:#222;}"
+                   "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
+                   "{background:#fff;color:#222;}"
+                   "QTabBar::tab{background:#e0e0e0;color:#222;"
+                   "padding:4px 12px;}"
+                   "QTabBar::tab:selected{background:#fff;color:#000;}")
+        else:
+            qss = ("QWidget{background:#1e1e1e;color:#e8e8e8;}"
+                   "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
+                   "{background:#2b2b2b;color:#e8e8e8;}"
+                   "QPushButton{background:#3a3a3a;color:#e8e8e8;"
+                   "padding:4px 10px;}"
+                   "QPushButton:checked{background:#4a6a8a;}"
+                   "QTabBar::tab{background:#2b2b2b;color:#cccccc;"
+                   "padding:4px 12px;}"
+                   "QTabBar::tab:selected{background:#3a3a3a;"
+                   "color:#ffffff;}")
+        QApplication.instance().setStyleSheet(qss)
+        self.video_container.setStyleSheet("background: black;")
+        if save:
+            self.update_setting("theme", theme)
+
+    def set_subtitle_font_size(self, size):
+        self.update_setting("subtitle_font_size", int(size))
+        self._apply_subtitle_font()
+
+    def _apply_subtitle_font(self):
+        f = QFont()
+        f.setPointSize(int(self.settings.get("subtitle_font_size", 16)))
+        f.setBold(True)
+        self.subtitle_label.setFont(f)
+
+    def eventFilter(self, obj, event):
+        # スペースキーで再生/停止。文字入力中だけは通常入力に譲る。
+        # （フォーカスが入力欄にあると、最初の一回が効かなかった）
+        if (event.type() == QEvent.KeyPress
+                and event.key() == Qt.Key_Space
+                and not event.isAutoRepeat()):
+            focus = QApplication.focusWidget()
+            if not isinstance(focus, (QLineEdit, QTextEdit, QTextBrowser)):
+                if self.player is not None and self.current_info is not None:
+                    self.toggle_pause()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def toggle_detach(self):
+        if not self.panel.detached:
+            self.splitter.widget(1).setParent(None)
+            self.panel.detached = True
+            self.panel.detach_btn.setText("戻す")
+            # ウィンドウとして扱わないとタイトルバーが無く、
+            # 画面上部に張り付いて動かせなくなる
+            self.panel.setWindowFlags(Qt.Window)
+            self.panel.setWindowTitle("右パネル（分離中）")
+            self.panel.resize(420, 720)
+            geo = self.geometry()
+            self.panel.move(geo.x() + 80, geo.y() + 80)
+            self.panel.show()
+            self.panel.raise_()
+            self.panel.activateWindow()
+        else:
+            self.panel.detached = False
+            self.panel.detach_btn.setText("分離")
+            self.panel.setWindowFlags(Qt.Widget)
+            self.splitter.addWidget(self.panel)
+            self.splitter.setSizes([860, 400])
+            self.panel.show()
+
+    # ---- 再生
+    def on_url_play(self):
+        url = self.url_input.text().strip()
+        if url:
+            self.play_entry({"url": url, "id": yt_core.video_id_from_url(url),
+                             "is_shorts": yt_core.is_shorts_url(url)})
+
+    def play_entry(self, entry, resume=False):
+        if not entry:
+            return
+        if self.player is None:
+            self.notice("再生エンジン（libmpv）が初期化できていません。")
+            return
+        self._save_position()
+        self.current_entry = entry
+        # 一覧・履歴が知っている尺を先に押さえる（総時間表示用）
+        self._known_duration = float(entry.get("duration") or 0)
+        if entry.get("id"):
+            hist = self.history.get(entry["id"]) or {}
+            self._known_duration = max(
+                self._known_duration, float(hist.get("duration") or 0))
+        self.pending_seek = 0.0
+        if resume and entry.get("id"):
+            self.pending_seek = yt_core.resume_position(
+                self.history.get(entry["id"]))
+        self.status_label.setText("読み込み中…")
+        url = entry.get("url") or \
+            f"https://www.youtube.com/watch?v={entry.get('id')}"
+        use_ad = yt_core.should_use_ad_context(
+            self.logged_in, self.premium_state(),
+            self.settings.get("premium_override", "auto"))
+        self.run_worker(
+            lambda: ydl_extract(
+                url,
+                cookiefile=COOKIES_PATH if self.logged_in else None,
+                use_ad_context=use_ad),
+            self.on_resolved,
+            lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
+
+    def on_resolved(self, info):
+        if info.get("entries"):  # プレイリスト等は先頭を再生
+            entries = [e for e in info["entries"] if e]
+            if entries:
+                info = entries[0]
+        self.current_info = info
+        if info.get("duration"):
+            self._known_duration = max(
+                self._known_duration, float(info["duration"]))
+        video, audio = yt_core.select_formats(
+            info,
+            quality_cap=int(self.settings.get("quality_cap", 1080)),
+            codec_pref=self.settings.get("codec_pref", "vp9"))
+        headers = {}
+        for fmt in (video, audio):
+            if fmt and fmt.get("http_headers"):
+                headers.update(fmt["http_headers"])
+        if headers.get("User-Agent"):
+            try:
+                self.player["user-agent"] = headers.pop("User-Agent")
+            except Exception:  # noqa: BLE001
+                pass
+        if headers:
+            try:
+                self.player["http-header-fields"] = [
+                    f"{k}: {v}" for k, v in headers.items()]
+            except Exception:  # noqa: BLE001
+                pass
+
+        is_shorts = yt_core.is_shorts_entry(info) or \
+            yt_core.is_shorts_url(info.get("webpage_url") or "")
+        self.player["loop-file"] = (
+            "inf" if is_shorts and self.settings.get("shorts_loop") else "no")
+
+        if video:
+            target = video["url"]
+        else:
+            target = info.get("url") or info.get("webpage_url")
+        if not target:
+            self.status_label.setText("再生できるストリームが見つかりませんでした。")
+            return
+        # 音声はEDLではなくaudio-fileで別に渡す。
+        # EDLのdelay_open経由だと、たまに音声トラックが
+        # 掴めず無音になることがあった。
+        try:
+            self.player["audio-file"] = audio["url"] if audio else ""
+        except Exception:  # noqa: BLE001
+            pass
+        self._current_target = target
+        self._audio_retry_done = False
+        self.player.play(target)
+        self.player.pause = False
+        self.play_btn.setText("⏸")
+        self.status_label.setText(info.get("title") or "")
+        self.panel.show_detail(info)
+        self.panel.tabs.setCurrentIndex(1)  # 詳細タブへ
+
+        self.history.record(
+            info.get("id"), info.get("title"),
+            info.get("channel") or info.get("uploader"),
+            info.get("webpage_url"),
+            position=self.pending_seek,
+            duration=info.get("duration") or 0,
+            is_shorts=is_shorts, is_live=bool(info.get("is_live")))
+        self._refresh_history()
+        self._setup_subtitles(info)
+        # Premium形式が見えたらPremium確定として記録する
+        if self.logged_in and any(
+                yt_core.is_premium_format(f)
+                for f in info.get("formats") or []):
+            if (self.account or {}).get("premium") is not True:
+                self.account = dict(self.account or {})
+                self.account["premium"] = True
+                self._save_account_cache()
+                self._update_login_ui()
+        self._liked = None
+        self._subscribed = None
+        self._refresh_detail_buttons()
+        if self.logged_in and info.get("id"):
+            cookies = dict(self.cookies)
+            video_id = info["id"]
+
+            def state_done(state):
+                if (self.current_info or {}).get("id") != video_id:
+                    return
+                self._liked = state.get("liked")
+                self._subscribed = state.get("subscribed")
+                self._refresh_detail_buttons()
+
+            self.run_worker(
+                lambda: fetch_video_state(cookies, video_id), state_done,
+                lambda _msg: None)
+            # 再生履歴の報告（取れた場合だけ。失敗しても再生は止めない）
+            self.run_worker(
+                lambda: report_playback(cookies, video_id),
+                lambda _ok: None, lambda _msg: None)
+
+    def _setup_subtitles(self, info):
+        self.cues = []
+        self.subtitle_label.setText("")
+        self.subtitle_tracks = yt_core.list_subtitle_tracks(info)
+        self.lang_combo.blockSignals(True)
+        self.lang_combo.clear()
+        if not self.subtitle_tracks:
+            self.lang_combo.addItem("字幕なし", None)
+        for i, track in enumerate(self.subtitle_tracks):
+            self.lang_combo.addItem(track.label, i)
+        chosen = yt_core.choose_subtitle_track(
+            self.subtitle_tracks,
+            preferred_lang=self.settings.get("subtitle_lang", "ja"),
+            original_lang=info.get("language"))
+        if chosen is not None:
+            self.lang_combo.setCurrentIndex(self.subtitle_tracks.index(chosen))
+        self.lang_combo.blockSignals(False)
+        if chosen is not None:
+            # 選んだトラックが取れない場合の落とし先を用意する
+            rest = [t for t in self.subtitle_tracks if t is not chosen]
+            rest.sort(key=lambda t: (not t.auto, t.lang == "ja"))
+            self._load_cues([chosen] + rest)
+
+    def _load_cues(self, candidates):
+        if not isinstance(candidates, list):
+            candidates = [candidates]
+
+        def done(result):
+            track, cues = result
+            self.cues = cues
+            if track is not None and track in self.subtitle_tracks:
+                self.lang_combo.blockSignals(True)
+                self.lang_combo.setCurrentIndex(
+                    self.subtitle_tracks.index(track))
+                self.lang_combo.blockSignals(False)
+
+        self.run_worker(
+            lambda: fetch_first_cues(candidates),
+            done,
+            lambda _msg: setattr(self, "cues", []))
+
+    def on_subtitle_lang_changed(self):
+        idx = self.lang_combo.currentData()
+        if idx is None or idx >= len(self.subtitle_tracks):
+            self.cues = []
+            return
+        self._load_cues(self.subtitle_tracks[idx])
+
+    def on_cc_toggled(self, on):
+        self.cc_on = on
+        if not on:
+            self.subtitle_label.setText("")
+
+    def toggle_pause(self):
+        if self.player is None:
+            return
+        self.player.pause = not self.player.pause
+        self.play_btn.setText("▶" if self.player.pause else "⏸")
+
+    def on_seek_released(self):
+        self._seeking = False
+        if self.player is None:
+            return
+        duration = self._duration()
+        if duration:
+            self.player.seek(duration * self.seek_slider.value() / 1000.0,
+                             reference="absolute")
+
+    def on_volume_changed(self, value):
+        if self.player is not None:
+            self.player.volume = value
+        self.update_setting("volume", int(value))
+
+    def on_speed_changed(self):
+        speed = float(self.speed_combo.currentData())
+        if self.player is not None:
+            self.player.speed = speed
+        self.update_setting("speed", speed)
+
+    def toggle_fullscreen(self):
+        self._fullscreen = not self._fullscreen
+        if self._fullscreen:
+            self.top_bar.setVisible(False)
+            if not self.panel.detached:
+                self.panel.setVisible(False)
+            self.showFullScreen()
+        else:
+            self.top_bar.setVisible(True)
+            if not self.panel.detached:
+                self.panel.setVisible(True)
+            self.showNormal()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self._fullscreen:
+            self.toggle_fullscreen()
+        elif event.key() == Qt.Key_Space and not isinstance(
+                QApplication.focusWidget(), (QLineEdit, QComboBox)):
+            self.toggle_pause()
+        else:
+            super().keyPressEvent(event)
+
+    def on_chapter_clicked(self, item):
+        if self.player is not None:
+            self.player.seek(float(item.data(Qt.UserRole)),
+                             reference="absolute")
+
+    def _duration(self):
+        # 通常動画はyt-dlpが知っている尺を最初から使う。
+        # mpv側の尺は読み込みに合わせて伸びて見えるため。
+        info = self.current_info or {}
+        if not info.get("is_live") and self._known_duration:
+            return self._known_duration
+        if self.player is None:
+            return 0.0
+        try:
+            return float(self.player.duration or 0.0)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _position(self):
+        if self.player is None:
+            return 0.0
+        try:
+            return float(self.player.time_pos or 0.0)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def on_tick(self):
+        if self.player is None or self.current_info is None:
+            return
+        duration = self._duration()
+        pos = self._position()
+        # 続きから再生のシークは尺が取れてから一度だけ
+        mpv_duration = 0.0
+        try:
+            mpv_duration = float(self.player.duration or 0.0)
+        except Exception:  # noqa: BLE001
+            pass
+        if self.pending_seek and mpv_duration:
+            self.player.seek(self.pending_seek, reference="absolute")
+            self.pending_seek = 0.0
+        # 音声トラックが掴めていないまま数秒進んだら一度だけ読み直す
+        if (pos > 3 and not self._audio_retry_done
+                and self._current_target):
+            try:
+                aid = self.player.aid
+            except Exception:  # noqa: BLE001
+                aid = None
+            if aid in (None, False, "no"):
+                self._audio_retry_done = True
+                self.pending_seek = pos
+                self.player.play(self._current_target)
+                self.player.pause = False
+                return
+        is_live = bool(self.current_info.get("is_live"))
+        seekable = True
+        try:
+            seekable = bool(self.player.seekable)
+        except Exception:  # noqa: BLE001
+            pass
+        # DVR不可のライブ等ではシークバー全体をグレーアウト
+        self.seek_slider.setEnabled(seekable and duration > 0)
+        if duration and not self._seeking:
+            self.seek_slider.setValue(int(pos / duration * 1000))
+        if is_live:
+            behind = max(duration - pos, 0)
+            self.time_label.setText(
+                f"ライブ（{yt_core.format_time(behind)}遅れ）"
+                if behind > 5 else "ライブ")
+        else:
+            self.time_label.setText(
+                f"{yt_core.format_time(pos)} / {yt_core.format_time(duration)}")
+        if self.cc_on and self.cues:
+            self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
+        # 履歴の再生位置を定期保存（約5秒ごと）
+        self._pos_save_counter += 1
+        if self._pos_save_counter >= 20:
+            self._pos_save_counter = 0
+            self._save_position()
+
+    def _save_position(self):
+        if self.current_info and self.player is not None:
+            pos = self._position()
+            if pos > 0:
+                self.history.update_position(
+                    self.current_info.get("id"), pos, self._duration() or None)
+
+    # ---- ホーム / リスト / 登録（公式）
+    def _fill_video_list(self, list_widget, entries):
+        list_widget.clear()
+        for entry in entries:
+            item = QListWidgetItem(yt_core.entry_label(entry))
+            item.setData(Qt.UserRole, entry)
+            list_widget.addItem(item)
+
+    def load_home(self, shorts=False):
+        if not self.logged_in:
+            self._update_login_ui()
+            return
+        kind = "Shortsのおすすめ" if shorts else "おすすめ"
+        self.panel.home_status.setText(f"{kind}を取得中…")
+        cookies = dict(self.cookies)
+
+        def done(entries):
+            self._fill_video_list(self.panel.home_list, entries)
+            self.panel.home_status.setText(
+                f"{kind}: {len(entries)}件" if entries else
+                f"{kind}を取得できませんでした（空の応答）。")
+
+        def failed(msg):
+            self.panel.home_status.setText(
+                f"{kind}の取得に失敗しました。\n{msg}")
+            if "HTTP 401" in msg or "HTTP 403" in msg:
+                self._mark_expired()
+
+        self.run_worker(lambda: fetch_home(cookies, shorts), done, failed)
+
+    def load_my_playlists(self):
+        if not self.logged_in:
+            self._update_login_ui()
+            return
+        self.panel.lists_status.setText("再生リストを取得中…")
+        cookies = dict(self.cookies)
+
+        def done(playlists):
+            self.panel.playlists_list.clear()
+            for pl in playlists:
+                label = pl["title"]
+                if pl.get("count_text"):
+                    label += f"（{pl['count_text']}）"
+                item = QListWidgetItem(label)
+                item.setData(Qt.UserRole, pl)
+                self.panel.playlists_list.addItem(item)
+            self.panel.lists_status.setText(
+                f"再生リスト: {len(playlists)}件"
+                "（クリックで中身を表示）")
+
+        self.run_worker(lambda: fetch_my_playlists(cookies), done,
+                        lambda msg: self._handle_innertube_error(
+                            msg, "再生リストの取得"))
+
+    def load_playlist_videos(self, playlist):
+        if not playlist or not self.require_login("再生リストの表示"):
+            return
+        self.panel.playlist_videos_label.setText(
+            f"{playlist['title']} を取得中…")
+        cookies = dict(self.cookies)
+        pid = playlist["id"]
+
+        def done(entries):
+            self._fill_video_list(self.panel.playlist_videos_list, entries)
+            self.panel.playlist_videos_label.setText(
+                f"{playlist['title']}: {len(entries)}件")
+            if pid == "WL":
+                self.watch_later_ids = {e["id"] for e in entries}
+
+        self.run_worker(lambda: fetch_playlist_videos(cookies, pid), done,
+                        lambda msg: self._handle_innertube_error(
+                            msg, "再生リストの中身の取得"))
+
+    def load_subscriptions_feed(self):
+        if not self.require_login("公式の登録チャンネル新着の表示"):
+            return
+        self.panel.feed_label.setText("新着（公式の登録チャンネル）取得中…")
+        cookies = dict(self.cookies)
+
+        def done(entries):
+            self._fill_video_list(self.panel.feed_list, entries)
+            self.panel.feed_label.setText(
+                f"新着（公式の登録チャンネル）: {len(entries)}件")
+
+        self.run_worker(lambda: fetch_subscriptions_feed(cookies), done,
+                        lambda msg: self._handle_innertube_error(
+                            msg, "登録チャンネル新着の取得"))
+
+    # ---- 書き込み系（登録・高評価・あとで見る・再生リスト追加）
+    def attach_video_menu(self, list_widget):
+        list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        list_widget.customContextMenuRequested.connect(
+            lambda pos, lw=list_widget: self._show_video_menu(lw, pos))
+
+    def _show_video_menu(self, list_widget, pos):
+        item = list_widget.itemAt(pos)
+        if not item:
+            return
+        entry = item.data(Qt.UserRole)
+        if not isinstance(entry, dict) or not entry.get("id"):
+            return
+        menu = QMenu(list_widget)
+        in_wl = entry["id"] in self.watch_later_ids
+        wl_action = menu.addAction(
+            "あとで見るから削除" if in_wl else "あとで見るに追加")
+        wl_action.triggered.connect(
+            lambda: self.toggle_watch_later(entry))
+        pl_action = menu.addAction("再生リストに追加…")
+        pl_action.triggered.connect(
+            lambda: self.show_playlist_picker(entry))
+        menu.exec(list_widget.mapToGlobal(pos))
+
+    def _write_action(self, endpoint, body, what, on_done=None):
+        cookies = dict(self.cookies)
+
+        def done(_result):
+            self.status_label.setText(f"{what}が完了しました。")
+            if on_done:
+                on_done()
+
+        self.run_worker(
+            lambda: innertube_post(endpoint, body, cookies), done,
+            lambda msg: self._handle_innertube_error(msg, what))
+
+    def on_like_clicked(self):
+        if not self.require_login("高評価"):
+            return
+        video_id = (self.current_info or {}).get("id") or \
+            (self.current_entry or {}).get("id")
+        if not video_id:
+            return
+        remove = bool(self._liked)
+        endpoint = "like/removelike" if remove else "like/like"
+        what = "高評価の取り消し" if remove else "高評価"
+
+        def done():
+            self._liked = not remove
+            self._refresh_detail_buttons()
+
+        self._write_action(endpoint, yt_core.like_body(video_id, remove),
+                           what, done)
+
+    def on_subscribe_clicked(self):
+        if not self.require_login("チャンネル登録"):
+            return
+        info = self.current_info or {}
+        channel_id = info.get("channel_id") or info.get("uploader_id")
+        if not channel_id:
+            self.notice("チャンネルIDが取得できていないため、"
+                        "登録操作ができません。")
+            return
+        unsubscribe = bool(self._subscribed)
+        endpoint = ("subscription/unsubscribe" if unsubscribe
+                    else "subscription/subscribe")
+        what = "チャンネル登録の解除" if unsubscribe else "チャンネル登録"
+
+        def done():
+            self._subscribed = not unsubscribe
+            self._refresh_detail_buttons()
+
+        self._write_action(
+            endpoint, yt_core.subscribe_body(channel_id, unsubscribe),
+            what, done)
+
+    def _refresh_detail_buttons(self):
+        self.panel.like_btn.setText(
+            "高評価済み（取り消す）" if self._liked else "高評価")
+        self.panel.subscribe_btn.setText(
+            "登録済み（解除）" if self._subscribed else "チャンネル登録")
+        video_id = (self.current_info or {}).get("id") or \
+            (self.current_entry or {}).get("id")
+        self.panel.watch_later_btn.setText(
+            "あとで見るから削除"
+            if video_id in self.watch_later_ids else "あとで見る")
+
+    def toggle_watch_later(self, entry):
+        if not entry or not entry.get("id"):
+            return
+        if not self.require_login("あとで見る"):
+            return
+        video_id = entry["id"]
+        remove = video_id in self.watch_later_ids
+        body = yt_core.playlist_edit_body(
+            "WL", video_id=video_id, add=not remove,
+            set_video_id=entry.get("set_video_id"))
+        what = "あとで見るからの削除" if remove else "あとで見るへの追加"
+
+        def done():
+            if remove:
+                self.watch_later_ids.discard(video_id)
+            else:
+                self.watch_later_ids.add(video_id)
+            self._refresh_detail_buttons()
+
+        self._write_action("browse/edit_playlist", body, what, done)
+
+    def show_playlist_picker(self, entry):
+        if not entry or not entry.get("id"):
+            return
+        if not self.require_login("再生リストへの追加"):
+            return
+        cookies = dict(self.cookies)
+        self.status_label.setText("再生リスト一覧を取得中…")
+
+        def done(playlists):
+            self.status_label.setText("")
+            dialog = QDialog(self)
+            dialog.setWindowTitle("再生リストに追加")
+            lay = QVBoxLayout(dialog)
+            lay.addWidget(QLabel(entry.get("title") or entry["id"]))
+            list_widget = QListWidget()
+            for pl in playlists:
+                if pl["id"] in ("WL", "LL"):
+                    continue
+                item = QListWidgetItem(pl["title"])
+                item.setData(Qt.UserRole, pl)
+                list_widget.addItem(item)
+            lay.addWidget(list_widget)
+
+            def chosen(item):
+                pl = item.data(Qt.UserRole)
+                dialog.accept()
+                body = yt_core.playlist_edit_body(
+                    pl["id"], video_id=entry["id"], add=True)
+                self._write_action(
+                    "browse/edit_playlist", body,
+                    f"再生リスト「{pl['title']}」への追加")
+
+            list_widget.itemClicked.connect(chosen)
+            close_btn = QPushButton("キャンセル")
+            close_btn.clicked.connect(dialog.reject)
+            lay.addWidget(close_btn)
+            dialog.exec()
+
+        self.run_worker(lambda: fetch_my_playlists(cookies), done,
+                        lambda msg: self._handle_innertube_error(
+                            msg, "再生リスト一覧の取得"))
+
+    # ---- 検索
+    def on_search(self):
+        query = self.panel.search_input.text().strip()
+        if not query:
+            return
+        include = self.panel.include_shorts_chk.isChecked()
+        self.panel.search_status.setText("検索中…")
+        cookies = dict(self.cookies) if self.logged_in else None
+        self.run_worker(
+            lambda: search_videos(query, include, cookies),
+            self.on_search_done,
+            lambda msg: self.panel.search_status.setText(f"検索失敗: {msg}"))
+
+    def on_search_done(self, entries):
+        self.panel.search_list.clear()
+        for entry in entries:
+            item = QListWidgetItem(yt_core.entry_label(entry))
+            item.setData(Qt.UserRole, entry)
+            self.panel.search_list.addItem(item)
+        self.panel.search_status.setText(f"{len(entries)}件")
+
+    def on_include_shorts_toggled(self, _checked):
+        # 切り替え時は現在の検索を自動でやり直す
+        if self.panel.search_input.text().strip():
+            self.on_search()
+
+    # ---- マイページ
+    def _refresh_history(self):
+        self.panel.history_list.clear()
+        for item_data in self.history.items:
+            entry = dict(item_data)
+            label = yt_core.entry_label(entry)
+            pos = yt_core.resume_position(entry)
+            if pos:
+                label += f"（{yt_core.format_time(pos)}から）"
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, entry)
+            self.panel.history_list.addItem(item)
+
+    def _load_channels(self):
+        import json
+        try:
+            with open(CHANNELS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_channels(self):
+        import json
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(CHANNELS_PATH, "w", encoding="utf-8") as f:
+            json.dump(self.channels, f, ensure_ascii=False, indent=2)
+
+    def _refresh_channels(self):
+        self.panel.channel_list.clear()
+        for ch in self.channels:
+            item = QListWidgetItem(ch.get("name") or ch["id"])
+            item.setData(Qt.UserRole, ch)
+            self.panel.channel_list.addItem(item)
+
+    def on_add_channel(self):
+        text = self.panel.channel_input.text()
+        channel_id = yt_core.normalize_channel_id(text)
+        if not channel_id:
+            self.notice("チャンネルID（UCで始まる24文字）か、"
+                        "チャンネルページのURLを入力してください。\n"
+                        "ハンドル（@名前）からの登録は段階2以降で対応予定です。")
+            return
+        if any(ch["id"] == channel_id for ch in self.channels):
+            self.notice("すでに登録されています。")
+            return
+        self.channels.append({"id": channel_id, "name": ""})
+        self._save_channels()
+        self._refresh_channels()
+        self.panel.channel_input.clear()
+        self._load_feed(channel_id)
+
+    def on_remove_channel(self):
+        item = self.panel.channel_list.currentItem()
+        if not item:
+            return
+        ch = item.data(Qt.UserRole)
+        self.channels = [c for c in self.channels if c["id"] != ch["id"]]
+        self._save_channels()
+        self._refresh_channels()
+        self.panel.feed_list.clear()
+
+    def on_channel_clicked(self, item):
+        self._load_feed(item.data(Qt.UserRole)["id"])
+
+    def _load_feed(self, channel_id):
+        self.panel.feed_list.clear()
+        self.panel.feed_list.addItem("新着を取得中…")
+        self.run_worker(
+            lambda: fetch_rss(channel_id),
+            lambda items: self._on_feed_done(channel_id, items),
+            self._on_feed_failed)
+
+    def _on_feed_done(self, channel_id, items):
+        self.panel.feed_list.clear()
+        for entry in items:
+            item = QListWidgetItem(yt_core.entry_label(entry))
+            item.setData(Qt.UserRole, entry)
+            self.panel.feed_list.addItem(item)
+        # チャンネル名が取れたら登録名に反映
+        if items and items[0].get("channel"):
+            for ch in self.channels:
+                if ch["id"] == channel_id and not ch.get("name"):
+                    ch["name"] = items[0]["channel"]
+                    self._save_channels()
+                    self._refresh_channels()
+
+    def _on_feed_failed(self, msg):
+        self.panel.feed_list.clear()
+        self.panel.feed_list.addItem(f"取得に失敗しました: {msg}")
+
+    def closeEvent(self, event):
+        self._save_position()
+        if self.panel.detached:
+            self.panel.detached = False
+            self.panel.close()
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""YT-player ログイン用ヘルパー（別プロセス）。
+
+pywebview（WindowsではWebView2/EdgeChromium）はQtとGUIループが
+競合するため、本体とは別プロセスで起動する。
+
+使い方:
+    py login_helper.py --mode login   # 公式YouTubeを開いてログインさせる
+    py login_helper.py --mode check   # 専用プロファイルからCookieを再取得
+    （--profile / --cookies で保存先を指定。本体が自動で渡す）
+
+動作:
+    - 専用プロファイル（既定 data/webview2_profile）でYouTubeを開く。
+    - ログインに必要なCookieがそろったら、data/cookies.txt へ
+      yt-dlp用Netscape形式で書き出して自動で閉じる。
+      本体はこのファイルをyt-dlpのcookiefileとInnerTube認証の両方に使う。
+    - checkモードは小さいウィンドウで開き、操作なしで再取得して閉じる。
+      起動時のCookie更新（ローテーション追随）に使う。
+
+安全のため、Cookieの値は画面・ログのどこにも出さない。
+プロファイルフォルダとcookies.txtはログイン状態そのものなので、
+他人へ渡したりGitへ入れたりしないこと。
+
+終了コード:
+    0 = 成功（ログインCookieを取得して保存した）
+    1 = 失敗（未ログイン、ブロック、タイムアウト、ウィンドウを閉じた）
+    2 = 実行環境の問題（Windows以外、pywebviewなし、WebView2起動失敗）
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import threading
+import time
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlparse
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
+import yt_core  # noqa: E402
+
+START_URL = "https://www.youtube.com/"
+BLOCKED_MARKERS = (
+    "disallowed_useragent",
+    "this browser or app may not be secure",
+    "couldn't sign you in",
+    "安全でない可能性",
+    "ログインできませんでした",
+    "別のブラウザをお試しください",
+)
+
+
+def cookie_list_from_jars(cookies, url):
+    """window.get_cookies()の戻り値を、値を含む保存用リストへ変換する。
+
+    値は戻り値の中だけにあり、呼び出し側はファイルへ書くだけで
+    画面・ログへ出してはいけない。
+    """
+    host = urlparse(url).hostname or ""
+    fallback_domain = ("." + host) if host else ".youtube.com"
+    out = []
+    seen = set()
+    for jar in cookies or []:
+        try:
+            morsels = jar.values()
+        except AttributeError:
+            continue
+        for morsel in morsels:
+            if not morsel.value:
+                continue
+            domain = morsel.get("domain") or fallback_domain
+            path = morsel.get("path") or "/"
+            key = (morsel.key, domain, path)
+            if key in seen:
+                continue
+            seen.add(key)
+            expires = 0
+            expires_raw = morsel.get("expires") or ""
+            if expires_raw:
+                try:
+                    expires = int(
+                        parsedate_to_datetime(expires_raw).timestamp())
+                except Exception:  # noqa: BLE001
+                    expires = 0
+            out.append({
+                "name": morsel.key,
+                "value": morsel.value,
+                "domain": domain,
+                "path": path,
+                "secure": bool(morsel.get("secure")),
+                "expires": expires,
+            })
+    return out
+
+
+def is_youtube_url(url):
+    host = (urlparse(url).hostname or "").lower()
+    return host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def looks_blocked(page_text):
+    text = (page_text or "").lower()
+    return any(marker.lower() in text for marker in BLOCKED_MARKERS)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="YT-player login helper")
+    parser.add_argument("--mode", choices=("login", "check"),
+                        default="login")
+    parser.add_argument("--profile",
+                        default=os.path.join(BASE_DIR, "data",
+                                             "webview2_profile"))
+    parser.add_argument("--cookies",
+                        default=os.path.join(BASE_DIR, "data",
+                                             "cookies.txt"))
+    parser.add_argument("--timeout", type=int, default=0,
+                        help="制限時間（秒）。0ならモード既定値")
+    args = parser.parse_args(argv)
+    timeout = args.timeout or (25 if args.mode == "check" else 600)
+
+    if sys.platform != "win32":
+        print("このヘルパーはWindows専用です（WebView2でログインするため）。")
+        return 2
+    try:
+        import webview
+    except ImportError:
+        print("pywebviewが見つかりません。"
+              "先に `py -m pip install -r requirements.txt` を実行してください。")
+        return 2
+
+    os.makedirs(args.profile, exist_ok=True)
+    if args.mode == "check":
+        window = webview.create_window(
+            "YT-player ログイン状態を確認中…", START_URL,
+            width=480, height=360)
+    else:
+        window = webview.create_window(
+            "YouTubeログイン（YT-player）", START_URL,
+            width=1100, height=800)
+    state = {"done": False, "ok": False}
+
+    def finish(ok, message):
+        if state["done"]:
+            return
+        state["done"] = True
+        state["ok"] = ok
+        print(message, flush=True)
+        try:
+            window.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def poll():
+        deadline = time.time() + timeout
+        while not state["done"] and time.time() < deadline:
+            time.sleep(1)
+            try:
+                url = window.get_current_url() or ""
+            except Exception:  # noqa: BLE001
+                continue
+            host = (urlparse(url).hostname or "").lower()
+            if host == "accounts.google.com":
+                if args.mode == "check":
+                    # check中にログイン画面へ飛んだら期限切れ
+                    finish(False, "ログインの期限が切れているようです。")
+                    return
+                try:
+                    page_text = window.evaluate_js(
+                        "document.body ? "
+                        "document.body.innerText.slice(0, 6000) : ''")
+                except Exception:  # noqa: BLE001
+                    page_text = ""
+                if looks_blocked(page_text):
+                    finish(False,
+                           "Googleログインがブロックされた可能性のある"
+                           "画面を検出しました。")
+                    return
+                continue
+            if not is_youtube_url(url):
+                continue
+            try:
+                cookie_list = cookie_list_from_jars(
+                    window.get_cookies(), url)
+            except Exception:  # noqa: BLE001 - 次のポーリングで再試行
+                continue
+            as_dict = {c["name"]: c["value"] for c in cookie_list}
+            if yt_core.has_login_cookies(as_dict):
+                try:
+                    yt_core.write_cookies_netscape(args.cookies, cookie_list)
+                except OSError as e:
+                    finish(False, f"Cookieの保存に失敗しました: {e}")
+                    return
+                finish(True, "ログインCookieを取得して保存しました。")
+                return
+        if not state["done"]:
+            if args.mode == "check":
+                finish(False, "ログイン状態を確認できませんでした"
+                              "（未ログインか期限切れ）。")
+            else:
+                finish(False, "制限時間内にログイン完了を確認できませんでした。")
+
+    if args.mode == "login":
+        print("YouTubeを開きます。右上の「ログイン」から"
+              "普段どおりログインしてください。", flush=True)
+        print("ログイン後にyoutube.comへ戻ると、自動で閉じます。",
+              flush=True)
+    threading.Thread(target=poll, daemon=True).start()
+    try:
+        webview.start(private_mode=False, storage_path=args.profile)
+    except Exception as e:  # noqa: BLE001
+        print(f"WebView2の起動に失敗しました: {type(e).__name__}: {e}")
+        print("Edge / WebView2ランタイムが入っていない可能性があります。")
+        return 2
+    if not state["done"]:
+        print("ウィンドウが閉じられました（ログイン未完了）。")
+        return 1
+    return 0 if state["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

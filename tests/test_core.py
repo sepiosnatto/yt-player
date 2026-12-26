@@ -1,0 +1,443 @@
+"""yt_core の単体テスト（GUI・ネットワーク不要）。
+
+実行: py -m unittest discover -s tests -v   （prototypeフォルダで）
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import yt_core  # noqa: E402
+
+
+class TestShorts(unittest.TestCase):
+    def test_shorts_url(self):
+        self.assertTrue(yt_core.is_shorts_entry(
+            {"url": "https://www.youtube.com/shorts/abcdefghijk"}))
+        self.assertTrue(yt_core.is_shorts_url(
+            "https://www.youtube.com/shorts/abcdefghijk"))
+
+    def test_vertical_short(self):
+        self.assertTrue(yt_core.is_shorts_entry(
+            {"duration": 60, "width": 1080, "height": 1920}))
+        self.assertTrue(yt_core.is_shorts_entry(
+            {"duration": 180, "width": 1000, "height": 1000}))
+
+    def test_normal_video(self):
+        self.assertFalse(yt_core.is_shorts_entry(
+            {"duration": 60, "width": 1920, "height": 1080}))
+        self.assertFalse(yt_core.is_shorts_entry(
+            {"duration": 600, "width": 1080, "height": 1920}))
+
+    def test_unknown_dims_not_judged(self):
+        # 寸法不明の短い通常動画を誤判定しない
+        self.assertFalse(yt_core.is_shorts_entry({"duration": 30}))
+
+    def test_video_id(self):
+        self.assertEqual(
+            yt_core.video_id_from_url(
+                "https://www.youtube.com/watch?v=abcdefghijk&t=10"),
+            "abcdefghijk")
+        self.assertEqual(
+            yt_core.video_id_from_url("https://youtu.be/abcdefghijk"),
+            "abcdefghijk")
+        self.assertIsNone(yt_core.video_id_from_url("https://example.com/"))
+
+
+class TestChannelRss(unittest.TestCase):
+    def test_normalize(self):
+        cid = "UC" + "a" * 22
+        self.assertEqual(yt_core.normalize_channel_id(cid), cid)
+        self.assertEqual(
+            yt_core.normalize_channel_id(
+                f"https://www.youtube.com/channel/{cid}/videos"), cid)
+        self.assertIsNone(yt_core.normalize_channel_id("@somehandle"))
+        self.assertIsNone(yt_core.normalize_channel_id(""))
+
+    def test_playlist_id(self):
+        cid = "UC" + "a" * 22
+        self.assertEqual(yt_core.uploads_playlist_id(cid, "videos"),
+                         "UULF" + "a" * 22)
+        self.assertEqual(yt_core.uploads_playlist_id(cid, "shorts"),
+                         "UUSH" + "a" * 22)
+        self.assertIn("playlist_id=UULF", yt_core.rss_url_for_channel(cid))
+
+    def test_parse_rss(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+      xmlns:media="http://search.yahoo.com/mrss/"
+      xmlns="http://www.w3.org/2005/Atom">
+ <title>テストチャンネル</title>
+ <entry>
+  <yt:videoId>abcdefghijk</yt:videoId>
+  <title>動画その1</title>
+  <published>2026-12-26T00:00:00+00:00</published>
+  <author><name>テストチャンネル</name></author>
+ </entry>
+ <entry>
+  <yt:videoId>lmnopqrstuv</yt:videoId>
+  <title>動画その2</title>
+  <published>2026-12-25T00:00:00+00:00</published>
+  <author><name>テストチャンネル</name></author>
+ </entry>
+</feed>"""
+        items = yt_core.parse_rss(xml)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["id"], "abcdefghijk")
+        self.assertEqual(items[0]["title"], "動画その1")
+        self.assertEqual(items[0]["channel"], "テストチャンネル")
+        self.assertEqual(items[0]["url"],
+                         "https://www.youtube.com/watch?v=abcdefghijk")
+
+    def test_parse_rss_broken(self):
+        self.assertEqual(yt_core.parse_rss("not xml"), [])
+
+
+class TestHistorySettings(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def test_history_roundtrip(self):
+        path = os.path.join(self.dir, "history.json")
+        store = yt_core.HistoryStore(path)
+        store.record("abcdefghijk", "題名", "チャンネル",
+                     "https://www.youtube.com/watch?v=abcdefghijk",
+                     position=120, duration=600)
+        store.record("lmnopqrstuv", "題名2", "チャンネル2", "")
+        # 同じ動画を再記録すると先頭へ移動し重複しない
+        store.record("abcdefghijk", "題名", "チャンネル", "",
+                     position=200, duration=600)
+        self.assertEqual(len(store.items), 2)
+        self.assertEqual(store.items[0]["id"], "abcdefghijk")
+        again = yt_core.HistoryStore(path)
+        self.assertEqual(again.get("abcdefghijk")["position"], 200)
+        again.update_position("abcdefghijk", 300)
+        self.assertEqual(
+            yt_core.HistoryStore(path).get("abcdefghijk")["position"], 300)
+
+    def test_resume_position(self):
+        self.assertEqual(yt_core.resume_position(
+            {"position": 120, "duration": 600}), 120)
+        self.assertEqual(yt_core.resume_position(
+            {"position": 5, "duration": 600}), 0.0)
+        self.assertEqual(yt_core.resume_position(
+            {"position": 595, "duration": 600}), 0.0)
+        self.assertEqual(yt_core.resume_position(None), 0.0)
+
+    def test_settings_roundtrip_and_broken(self):
+        path = os.path.join(self.dir, "settings.json")
+        settings = yt_core.load_settings(path)  # 無ければ既定値
+        self.assertEqual(settings["quality_cap"], 1080)
+        settings["quality_cap"] = 720
+        yt_core.save_settings(path, settings)
+        self.assertEqual(yt_core.load_settings(path)["quality_cap"], 720)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        self.assertEqual(yt_core.load_settings(path)["quality_cap"], 1080)
+
+
+def _fmt(**kw):
+    base = {"url": "https://example.com/x", "vcodec": "none",
+            "acodec": "none", "height": None, "fps": 30, "tbr": 1000,
+            "abr": None}
+    base.update(kw)
+    return base
+
+
+class TestFormatSelect(unittest.TestCase):
+    def setUp(self):
+        self.info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, url="v-vp9-1080"),
+            _fmt(vcodec="avc1.640028", height=1080, url="v-avc-1080"),
+            _fmt(vcodec="vp09.00.51.08", height=2160, url="v-vp9-2160"),
+            _fmt(vcodec="vp09.00.31.08", height=720, url="v-vp9-720"),
+            _fmt(acodec="opus", abr=160, url="a-opus"),
+            _fmt(acodec="mp4a.40.2", abr=128, url="a-aac"),
+        ]}
+
+    def test_vp9_1080_cap(self):
+        video, audio = yt_core.select_formats(self.info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-vp9-1080")
+        self.assertEqual(audio["url"], "a-opus")
+
+    def test_avc_pref(self):
+        video, _ = yt_core.select_formats(self.info, 1080, "avc")
+        self.assertEqual(video["url"], "v-avc-1080")
+
+    def test_cap_720(self):
+        video, _ = yt_core.select_formats(self.info, 720, "vp9")
+        self.assertEqual(video["url"], "v-vp9-720")
+
+    def test_combined_only(self):
+        info = {"formats": [_fmt(vcodec="avc1", acodec="mp4a",
+                                  height=720, url="combined")]}
+        video, audio = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "combined")
+        self.assertIsNone(audio)
+
+    def test_no_formats(self):
+        self.assertEqual(yt_core.select_formats({}, 1080, "vp9"), (None, None))
+
+    def test_edl(self):
+        edl = yt_core.build_edl("https://v.example/abc", "https://a.example/de")
+        self.assertTrue(edl.startswith("edl://!new_stream;!no_clip;"))
+        self.assertIn("media_type=video;%21%https://v.example/abc", edl)
+        self.assertIn("media_type=audio;%20%https://a.example/de", edl)
+
+
+class TestSubtitles(unittest.TestCase):
+    def test_parse_json3(self):
+        text = json.dumps({"events": [
+            {"tStartMs": 0, "dDurationMs": 2000,
+             "segs": [{"utf8": "こんにちは"}]},
+            {"tStartMs": 2000, "dDurationMs": 2000,
+             "segs": [{"utf8": "世界"}, {"utf8": "です"}]},
+            {"tStartMs": 5000, "segs": [{"utf8": "\n"}]},
+        ]})
+        cues = yt_core.parse_json3(text)
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(yt_core.cue_at(cues, 0.5), "こんにちは")
+        self.assertEqual(yt_core.cue_at(cues, 2.5), "世界です")
+        self.assertEqual(yt_core.cue_at(cues, 10), "")
+
+    def test_parse_vtt(self):
+        text = ("WEBVTT\n\n"
+                "00:00:01.000 --> 00:00:03.000\n"
+                "<c>hello</c> world\n\n"
+                "00:00:04.500 --> 00:00:06.000\n"
+                "second line\n")
+        cues = yt_core.parse_vtt(text)
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(cues[0].text, "hello world")
+        self.assertEqual(yt_core.cue_at(cues, 5.0), "second line")
+
+    def test_track_choice(self):
+        info = {
+            "subtitles": {"en": [{"ext": "json3", "url": "u-en",
+                                   "name": "English"}]},
+            "automatic_captions": {
+                "ja": [{"ext": "json3", "url": "u-ja-auto", "name": "日本語"}],
+                "en": [{"ext": "vtt", "url": "u-en-auto", "name": "English"}],
+            },
+        }
+        tracks = yt_core.list_subtitle_tracks(info)
+        chosen = yt_core.choose_subtitle_track(tracks, "ja", "en")
+        self.assertEqual(chosen.url, "u-ja-auto")
+        # 投稿者字幕の日本語があればそちらが最優先
+        info["subtitles"]["ja"] = [{"ext": "json3", "url": "u-ja",
+                                     "name": "日本語"}]
+        tracks = yt_core.list_subtitle_tracks(info)
+        self.assertEqual(
+            yt_core.choose_subtitle_track(tracks, "ja", "en").url, "u-ja")
+
+
+class TestLabels(unittest.TestCase):
+    def test_format_time(self):
+        self.assertEqual(yt_core.format_time(65), "1:05")
+        self.assertEqual(yt_core.format_time(3661), "1:01:01")
+        self.assertEqual(yt_core.format_time(None), "--:--")
+
+    def test_entry_label_shorts_badge(self):
+        label = yt_core.entry_label(
+            {"title": "短い動画", "channel": "ch", "duration": 45,
+             "is_shorts": True})
+        self.assertTrue(label.startswith("[Shorts]"))
+        self.assertIn("短い動画", label)
+
+    def test_chapters(self):
+        chapters = yt_core.chapters_from_info({"chapters": [
+            {"start_time": 60, "title": "本編"},
+            {"start_time": 0, "title": "導入"},
+        ]})
+        self.assertEqual([c.title for c in chapters], ["導入", "本編"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestLoginCookies(unittest.TestCase):
+    def test_has_login_cookies(self):
+        self.assertTrue(yt_core.has_login_cookies(
+            {"SAPISID": "x", "SID": "y"}))
+        self.assertTrue(yt_core.has_login_cookies(
+            {"__Secure-3PAPISID": "x", "__Secure-3PSID": "y"}))
+        self.assertFalse(yt_core.has_login_cookies({"SAPISID": "x"}))
+        self.assertFalse(yt_core.has_login_cookies({}))
+
+    def test_sapisidhash(self):
+        import hashlib
+        expected = hashlib.sha1(
+            b"1700000000 dummy https://www.youtube.com").hexdigest()
+        self.assertEqual(
+            yt_core.sapisidhash("dummy", timestamp=1700000000),
+            f"SAPISIDHASH 1700000000_{expected}")
+
+    def test_cookie_file_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cookies.txt")
+            yt_core.write_cookies_netscape(path, [
+                {"name": "SAPISID", "value": "dummy1",
+                 "domain": ".youtube.com", "path": "/",
+                 "secure": True, "expires": 2000000000},
+                {"name": "SID", "value": "dummy2",
+                 "domain": ".google.com", "path": "/",
+                 "secure": True, "expires": 0},
+                {"name": "OTHER", "value": "dummy3",
+                 "domain": ".example.com", "path": "/",
+                 "secure": False, "expires": 0},
+            ])
+            cookies = yt_core.load_cookies_file(path)
+            self.assertEqual(cookies["SAPISID"], "dummy1")
+            self.assertEqual(cookies["SID"], "dummy2")
+            self.assertNotIn("OTHER", cookies)  # youtube/google系のみ
+            self.assertTrue(yt_core.has_login_cookies(cookies))
+
+    def test_innertube_headers(self):
+        headers = yt_core.innertube_headers(
+            {"SAPISID": "dummy", "SID": "dummy2"}, timestamp=1700000000)
+        self.assertTrue(headers["Authorization"].startswith(
+            "SAPISIDHASH 1700000000_"))
+        self.assertIn("SAPISID=dummy", headers["Cookie"])
+        self.assertEqual(headers["X-Origin"], "https://www.youtube.com")
+
+
+class TestPremiumAdContext(unittest.TestCase):
+    def test_should_use_ad_context(self):
+        # 非Premium確定時のみ付ける
+        self.assertTrue(yt_core.should_use_ad_context(True, False))
+        self.assertFalse(yt_core.should_use_ad_context(True, True))
+        self.assertFalse(yt_core.should_use_ad_context(True, None))
+        self.assertFalse(yt_core.should_use_ad_context(False, False))
+        # 上書き
+        self.assertTrue(yt_core.should_use_ad_context(
+            True, None, "non_premium"))
+        self.assertFalse(yt_core.should_use_ad_context(
+            True, False, "premium"))
+
+    def test_premium_format_preferred(self):
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-normal", format_note="1080p"),
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2400,
+                 url="v-premium", format_note="1080p Premium"),
+            _fmt(acodec="opus", abr=160, url="a-opus"),
+        ]}
+        video, _ = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-premium")
+        self.assertTrue(yt_core.is_premium_format(info["formats"][1]))
+        self.assertFalse(yt_core.is_premium_format(info["formats"][0]))
+
+
+class TestInnerTubeParsers(unittest.TestCase):
+    def test_browse_videos(self):
+        data = {"contents": [
+            {"richItemRenderer": {"content": {"videoRenderer": {
+                "videoId": "abcdefghijk",
+                "title": {"runs": [{"text": "通常動画"}]},
+                "ownerText": {"runs": [{
+                    "text": "チャンネルA",
+                    "navigationEndpoint": {"browseEndpoint": {
+                        "browseId": "UC" + "a" * 22}}}]},
+                "lengthText": {"simpleText": "12:34"}}}}},
+            {"playlistVideoRenderer": {
+                "videoId": "lmnopqrstuv", "setVideoId": "set123",
+                "title": {"runs": [{"text": "リスト内動画"}]},
+                "shortBylineText": {"runs": [{"text": "チャンネルB"}]},
+                "lengthText": {"simpleText": "3:00"}}},
+            {"reelItemRenderer": {"videoId": "xyz12345678",
+                                  "headline": {"simpleText": "ショート"}}},
+            {"lockupViewModel": {
+                "contentId": "lockup12345",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": {"lockupMetadataViewModel": {
+                    "title": {"content": "新しい形式の動画"},
+                    "metadata": {"contentMetadataViewModel": {
+                        "metadataRows": [{"metadataParts": [
+                            {"text": {"content": "チャンネルC"}}]}]}}}},
+                "contentImage": {"thumbnailViewModel": {"overlays": [
+                    {"thumbnailBottomOverlayViewModel": {"badges": [
+                        {"thumbnailBadgeViewModel": {"text": "5:30"}}]}}]}}}},
+        ]}
+        entries = yt_core.parse_innertube_videos(data)
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(entries[0]["channel"], "チャンネルA")
+        self.assertEqual(entries[0]["channel_id"], "UC" + "a" * 22)
+        self.assertEqual(entries[0]["duration"], 754)
+        self.assertEqual(entries[1]["set_video_id"], "set123")
+        self.assertTrue(entries[2]["is_shorts"])
+        self.assertEqual(entries[3]["title"], "新しい形式の動画")
+        self.assertEqual(entries[3]["duration"], 330)
+
+    def test_playlists(self):
+        data = {"contents": [
+            {"gridPlaylistRenderer": {
+                "playlistId": "PLabc123",
+                "title": {"runs": [{"text": "マイリスト"}]},
+                "videoCountShortText": {"simpleText": "12 本"}}},
+            {"lockupViewModel": {
+                "contentId": "PLdef456",
+                "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                "metadata": {"lockupMetadataViewModel": {
+                    "title": {"content": "新しいリスト"}}}}},
+        ]}
+        playlists = yt_core.parse_innertube_playlists(data)
+        self.assertEqual([p["id"] for p in playlists],
+                         ["PLabc123", "PLdef456"])
+        self.assertEqual(playlists[0]["title"], "マイリスト")
+
+    def test_account_info_and_premium(self):
+        data = {
+            "header": {"activeAccountHeaderRenderer": {
+                "accountName": {"simpleText": "テスト太郎"},
+                "channelHandle": {"simpleText": "@testtaro"}}},
+            "sections": [{"items": [
+                {"compactLinkRenderer": {
+                    "title": {"runs": [{"text": "Premium の特典"}]}}}]}],
+        }
+        account = yt_core.parse_account_info(data)
+        self.assertEqual(account["name"], "テスト太郎")
+        self.assertEqual(account["handle"], "@testtaro")
+        self.assertIs(account["premium"], True)
+
+        data2 = {"header": {"activeAccountHeaderRenderer": {
+            "accountName": {"simpleText": "テスト花子"}}},
+            "items": [{"title": {"simpleText": "YouTube Premium を試す"}}]}
+        self.assertIs(yt_core.parse_account_info(data2)["premium"], False)
+        self.assertIsNone(yt_core.parse_account_info({"contents": []}))
+
+    def test_video_state(self):
+        data = {"contents": [
+            {"toggleButtonRenderer": {"targetId": "watch-like",
+                                      "isToggled": True}},
+            {"subscribeButtonRenderer": {"subscribed": True,
+                                         "channelId": "UC" + "b" * 22}},
+        ]}
+        state = yt_core.parse_video_state(data)
+        self.assertTrue(state["liked"])
+        self.assertTrue(state["subscribed"])
+        self.assertEqual(state["channel_id"], "UC" + "b" * 22)
+
+    def test_payloads(self):
+        self.assertEqual(
+            yt_core.like_body("abcdefghijk")["target"],
+            {"videoId": "abcdefghijk"})
+        self.assertEqual(
+            yt_core.subscribe_body("UCx")["channelIds"], ["UCx"])
+        add = yt_core.playlist_edit_body("WL", video_id="abcdefghijk")
+        self.assertEqual(add["actions"][0]["action"], "ACTION_ADD_VIDEO")
+        remove = yt_core.playlist_edit_body(
+            "WL", add=False, set_video_id="set123")
+        self.assertEqual(remove["actions"][0]["action"],
+                         "ACTION_REMOVE_VIDEO")
+        self.assertEqual(remove["actions"][0]["setVideoId"], "set123")
+
+    def test_playback_tracking(self):
+        data = {"playbackTracking": {"videostatsPlaybackUrl": {
+            "baseUrl": "https://www.youtube.com/api/stats/playback?x=1"}}}
+        self.assertIn("stats/playback",
+                      yt_core.parse_playback_tracking_url(data))
+        self.assertIsNone(yt_core.parse_playback_tracking_url({}))
+        self.assertEqual(len(yt_core.make_cpn()), 16)

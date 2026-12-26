@@ -1,0 +1,1078 @@
+"""YouTube用簡易再生ツール: GUI非依存のコアロジック。
+
+PySide6 / yt-dlp / libmpv に依存しない部分だけを置く。
+（検索結果のShorts判定、RSSパース、履歴・設定の保存、字幕パース、
+フォーマット選択、EDL組み立てなど。単体テスト対象）
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+
+APP_NAME = "YT-player（段階2試作）"
+APP_VERSION = "0.2.0-stage2"
+
+# ---------------------------------------------------------------- 設定
+
+DEFAULT_SETTINGS = {
+    "quality_cap": 1080,            # 画質上限（縦ピクセル）
+    "codec_pref": "vp9",            # "vp9" | "avc" | "av1"
+    "shorts_loop": True,            # Shorts自動ループ
+    "search_include_shorts": False,  # 検索でShortsを含める既定値
+    "subtitle_lang": "ja",          # 字幕の優先言語
+    "subtitle_font_size": 16,       # 字幕バーのフォントサイズ(pt)
+    "theme": "dark",                # "dark" | "light"
+    "always_on_top": False,
+    "volume": 80,
+    "speed": 1.0,
+    # Premium判定の上書き: "auto" | "premium" | "non_premium"
+    "premium_override": "auto",
+}
+
+
+def load_settings(path):
+    """設定JSONを読む。壊れていたら既定値に落とす（空で上書きしない）。"""
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for key in DEFAULT_SETTINGS:
+                if key in data:
+                    settings[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def save_settings(path, settings):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(settings, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 履歴
+
+class HistoryStore:
+    """視聴履歴（手元保存、JSON）。新しい順に保持する。"""
+
+    MAX_ITEMS = 300
+
+    def __init__(self, path):
+        self.path = path
+        self.items = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                self.items = [d for d in data if isinstance(d, dict) and d.get("id")]
+        except (OSError, ValueError):
+            self.items = []
+
+    def record(self, video_id, title, channel, url, position=0.0,
+               duration=0.0, is_shorts=False, is_live=False):
+        if not video_id:
+            return
+        self.items = [d for d in self.items if d.get("id") != video_id]
+        self.items.insert(0, {
+            "id": video_id,
+            "title": title or "",
+            "channel": channel or "",
+            "url": url or f"https://www.youtube.com/watch?v={video_id}",
+            "position": float(position or 0.0),
+            "duration": float(duration or 0.0),
+            "is_shorts": bool(is_shorts),
+            "is_live": bool(is_live),
+        })
+        self.items = self.items[: self.MAX_ITEMS]
+        self.save()
+
+    def update_position(self, video_id, position, duration=None):
+        for d in self.items:
+            if d.get("id") == video_id:
+                d["position"] = float(position or 0.0)
+                if duration:
+                    d["duration"] = float(duration)
+                break
+        self.save()
+
+    def get(self, video_id):
+        for d in self.items:
+            if d.get("id") == video_id:
+                return d
+        return None
+
+    def save(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.items, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.path)
+
+
+def resume_position(item):
+    """続きから再生の開始位置。ほぼ見終わっていたら0（最初から）。"""
+    if not item:
+        return 0.0
+    pos = float(item.get("position") or 0.0)
+    dur = float(item.get("duration") or 0.0)
+    if pos < 10:
+        return 0.0
+    if dur > 0 and pos > dur - 15:
+        return 0.0
+    return pos
+
+
+# ---------------------------------------------------------------- Shorts判定
+
+SHORTS_MAX_SECONDS = 180  # 2024年10月以降、Shortsは最長3分
+
+
+def is_shorts_entry(entry):
+    """検索結果・RSS等のエントリがShortsらしいか判定する。
+
+    URLに /shorts/ があれば確定。寸法が分かる場合は
+    「3分以内かつ正方形または縦型」で判定する。
+    寸法不明で長さだけ分かる場合は判定しない（通常動画を誤判定しない）。
+    """
+    if not entry:
+        return False
+    for key in ("url", "webpage_url", "original_url"):
+        value = entry.get(key) or ""
+        if "/shorts/" in value:
+            return True
+    duration = entry.get("duration")
+    width = entry.get("width")
+    height = entry.get("height")
+    if duration is not None and width and height:
+        return duration <= SHORTS_MAX_SECONDS and height >= width
+    return False
+
+
+def video_id_from_url(url):
+    if not url:
+        return None
+    m = re.search(r"(?:v=|/shorts/|/live/|youtu\.be/|/embed/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def is_shorts_url(url):
+    return bool(url) and "/shorts/" in url
+
+
+# ---------------------------------------------------------------- チャンネル / RSS
+
+_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+
+
+def normalize_channel_id(text):
+    """チャンネルID入力を正規化する。URL貼り付けにも対応。だめならNone。"""
+    if not text:
+        return None
+    text = text.strip()
+    if _CHANNEL_ID_RE.match(text):
+        return text
+    m = re.search(r"youtube\.com/channel/(UC[A-Za-z0-9_-]{22})", text)
+    if m:
+        return m.group(1)
+    return None
+
+
+def uploads_playlist_id(channel_id, kind="videos"):
+    """チャンネルのアップロード系プレイリストIDを作る（非公式）。
+
+    kind: "videos"=通常動画のみ(UULF) / "shorts"=Shortsのみ(UUSH)
+          / "live"=ライブのみ(UULV) / "all"=全部(UU)
+    """
+    if not channel_id or not channel_id.startswith("UC"):
+        return None
+    prefix = {"videos": "UULF", "shorts": "UUSH", "live": "UULV", "all": "UU"}[kind]
+    return prefix + channel_id[2:]
+
+
+def rss_url_for_channel(channel_id, kind="videos"):
+    pid = uploads_playlist_id(channel_id, kind)
+    if not pid:
+        return None
+    return f"https://www.youtube.com/feeds/videos.xml?playlist_id={pid}"
+
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+_YT = "{http://www.youtube.com/xml/schemas/2015}"
+_MEDIA = "{http://search.yahoo.com/mrss/}"
+
+
+def parse_rss(xml_text):
+    """YouTubeチャンネルRSS（Atom）をパースして動画リストを返す。"""
+    items = []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return items
+    feed_title = ""
+    title_el = root.find(f"{_ATOM}title")
+    if title_el is not None and title_el.text:
+        feed_title = title_el.text.strip()
+    for entry in root.findall(f"{_ATOM}entry"):
+        vid_el = entry.find(f"{_YT}videoId")
+        title_el = entry.find(f"{_ATOM}title")
+        pub_el = entry.find(f"{_ATOM}published")
+        author_el = entry.find(f"{_ATOM}author/{_ATOM}name")
+        video_id = vid_el.text.strip() if vid_el is not None and vid_el.text else ""
+        if not video_id:
+            continue
+        items.append({
+            "id": video_id,
+            "title": title_el.text.strip() if title_el is not None and title_el.text else "",
+            "channel": (author_el.text.strip()
+                        if author_el is not None and author_el.text else feed_title),
+            "published": pub_el.text.strip() if pub_el is not None and pub_el.text else "",
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "duration": None,
+        })
+    return items
+
+
+# ---------------------------------------------------------------- フォーマット選択
+
+_CODEC_RANK = {
+    "vp9": {"vp9": 0, "vp09": 0, "avc1": 1, "av01": 2},
+    "avc": {"avc1": 0, "vp9": 1, "vp09": 1, "av01": 2},
+    "av1": {"av01": 0, "vp9": 1, "vp09": 1, "avc1": 2},
+}
+
+
+def _codec_family(vcodec):
+    v = (vcodec or "").lower()
+    for fam in ("vp09", "vp9", "avc1", "av01"):
+        if v.startswith(fam):
+            return fam
+    return v
+
+
+def is_premium_format(fmt):
+    """Premium enhanced bitrate形式かどうか（format_note等から判定）。"""
+    note = " ".join(str(fmt.get(k) or "") for k in
+                    ("format_note", "format", "quality_label")).lower()
+    return "premium" in note
+
+
+def select_formats(info, quality_cap=1080, codec_pref="vp9"):
+    """yt-dlpのinfoから映像・音声フォーマットを選ぶ。
+
+    戻り値: (video_format, audio_format) 。一体型しかなければ
+    (combined_format, None)。ライブ等でformatsが無い場合は (None, None)
+    で、呼び出し側は info["url"] をそのまま使う。
+    """
+    formats = info.get("formats") or []
+    rank = _CODEC_RANK.get(codec_pref, _CODEC_RANK["vp9"])
+
+    videos = [f for f in formats
+              if f.get("vcodec") not in (None, "none") and f.get("url")]
+    audios = [f for f in formats
+              if f.get("acodec") not in (None, "none")
+              and f.get("vcodec") in (None, "none") and f.get("url")]
+    combined = [f for f in videos if f.get("acodec") not in (None, "none")]
+    video_only = [f for f in videos if f.get("acodec") in (None, "none")]
+
+    def video_key(f):
+        height = f.get("height") or 0
+        over = 1 if height > quality_cap else 0
+        # 上限以下では高い方、上限超えしかなければ低い方を優先
+        height_score = -height if not over else height
+        return (over, height_score,
+                0 if is_premium_format(f) else 1,
+                rank.get(_codec_family(f.get("vcodec")), 9),
+                -(f.get("fps") or 0), -(f.get("tbr") or 0))
+
+    if video_only and audios:
+        video = min(video_only, key=video_key)
+        # 音声はOpus優先、次にAAC。ビットレートの高い方
+        def audio_key(f):
+            ac = (f.get("acodec") or "").lower()
+            fam = 0 if ac.startswith("opus") else 1 if ac.startswith("mp4a") else 2
+            return (fam, -(f.get("abr") or f.get("tbr") or 0))
+        return video, min(audios, key=audio_key)
+    if combined:
+        return min(combined, key=video_key), None
+    if videos:
+        return min(videos, key=video_key), None
+    return None, None
+
+
+def build_edl(video_url, audio_url):
+    """映像・音声別ストリームをmpvへ渡すEDL URLを組み立てる。
+
+    mpvのytdl_hookが使うのと同じ形式。
+    """
+    def seg(url, media_type):
+        return (f"!new_stream;!no_clip;!delay_open,media_type={media_type};"
+                f"%{len(url)}%{url}")
+    return "edl://" + seg(video_url, "video") + ";" + seg(audio_url, "audio")
+
+
+# ---------------------------------------------------------------- 字幕
+
+@dataclass
+class Cue:
+    start: float
+    end: float
+    text: str
+
+
+def parse_json3(text):
+    """YouTube字幕json3形式をCueリストにする。"""
+    cues = []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return cues
+    for event in data.get("events") or []:
+        segs = event.get("segs")
+        if not segs:
+            continue
+        body = "".join(s.get("utf8", "") for s in segs).strip()
+        if not body:
+            continue
+        start = (event.get("tStartMs") or 0) / 1000.0
+        dur = (event.get("dDurationMs") or 0) / 1000.0
+        cues.append(Cue(start, start + max(dur, 0.5), body.replace("\n", " ")))
+    cues.sort(key=lambda c: c.start)
+    return cues
+
+
+_VTT_TIME_RE = re.compile(
+    r"(\d+):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[.,](\d{3})")
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _vtt_seconds(h, m, s, ms):
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def parse_vtt(text):
+    cues = []
+    lines = text.replace("\r\n", "\n").split("\n")
+    i = 0
+    while i < len(lines):
+        m = _VTT_TIME_RE.search(lines[i])
+        if not m:
+            i += 1
+            continue
+        start = _vtt_seconds(*m.groups()[:4])
+        end = _vtt_seconds(*m.groups()[4:])
+        i += 1
+        body_lines = []
+        while i < len(lines) and lines[i].strip():
+            body_lines.append(_TAG_RE.sub("", lines[i]).strip())
+            i += 1
+        body = " ".join(x for x in body_lines if x).strip()
+        if body:
+            cues.append(Cue(start, end, body))
+    cues.sort(key=lambda c: c.start)
+    return cues
+
+
+def parse_subtitle_text(text, ext):
+    if ext == "json3":
+        return parse_json3(text)
+    return parse_vtt(text)
+
+
+def cue_at(cues, position):
+    """再生位置に対応する字幕テキスト（なければ空文字）。"""
+    if not cues or position is None:
+        return ""
+    lo, hi = 0, len(cues) - 1
+    found = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if cues[mid].start <= position:
+            found = cues[mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if found and position <= found.end + 0.3:
+        return found.text
+    return ""
+
+
+@dataclass
+class SubtitleTrack:
+    lang: str
+    label: str
+    url: str
+    ext: str
+    auto: bool = False
+
+
+def list_subtitle_tracks(info):
+    """infoから字幕トラック一覧を作る（投稿者字幕→自動生成の順）。"""
+    tracks = []
+    for source, auto in ((info.get("subtitles") or {}, False),
+                         (info.get("automatic_captions") or {}, True)):
+        for lang, formats in source.items():
+            if lang == "live_chat":
+                continue
+            chosen = None
+            for want in ("json3", "vtt", "srv3", "ttml"):
+                for fmt in formats or []:
+                    if fmt.get("ext") == want and fmt.get("url"):
+                        chosen = fmt
+                        break
+                if chosen:
+                    break
+            if not chosen:
+                continue
+            name = chosen.get("name") or lang
+            label = f"{name}（自動生成）" if auto else name
+            tracks.append(SubtitleTrack(lang=lang, label=label,
+                                        url=chosen["url"], ext=chosen["ext"],
+                                        auto=auto))
+    return tracks
+
+
+def choose_subtitle_track(tracks, preferred_lang="ja", original_lang=None):
+    """優先順位: 優先言語の投稿者字幕 ＞ 優先言語の自動生成 ＞
+    原語の自動生成 ＞ 先頭。"""
+    if not tracks:
+        return None
+    for pred in (
+        lambda t: t.lang == preferred_lang and not t.auto,
+        lambda t: t.lang.startswith(preferred_lang) and not t.auto,
+        lambda t: t.lang == preferred_lang and t.auto,
+        lambda t: original_lang and t.lang == original_lang and t.auto,
+        lambda t: t.auto,
+    ):
+        for t in tracks:
+            if pred(t):
+                return t
+    return tracks[0]
+
+
+# ---------------------------------------------------------------- 表示整形
+
+def format_time(seconds):
+    if seconds is None or seconds < 0:
+        return "--:--"
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def entry_label(entry):
+    """動画一覧の1行表示テキスト。"""
+    title = entry.get("title") or "(無題)"
+    parts = []
+    if entry.get("is_shorts") or is_shorts_entry(entry):
+        parts.append("[Shorts]")
+    parts.append(title)
+    meta = []
+    if entry.get("channel"):
+        meta.append(entry["channel"])
+    if entry.get("duration"):
+        meta.append(format_time(entry["duration"]))
+    if entry.get("is_live"):
+        meta.append("ライブ")
+    if meta:
+        parts.append(" — " + " / ".join(meta))
+    return "".join(parts) if parts and parts[0].startswith("[") else " ".join(parts)
+
+
+@dataclass
+class Chapter:
+    start: float
+    title: str
+
+
+def chapters_from_info(info):
+    chapters = []
+    for ch in info.get("chapters") or []:
+        chapters.append(Chapter(start=float(ch.get("start_time") or 0),
+                                title=ch.get("title") or ""))
+    chapters.sort(key=lambda c: c.start)
+    return chapters
+
+
+def _runs_text(node):
+    """InnerTubeの {runs:[{text}]} / {simpleText} 形式から文字列を取り出す。"""
+    if not isinstance(node, dict):
+        return ""
+    if node.get("simpleText"):
+        return node["simpleText"]
+    if node.get("content"):
+        return node["content"]
+    return "".join(r.get("text", "") for r in node.get("runs") or [])
+
+
+def _duration_text_seconds(text):
+    parts = (text or "").strip().split(":")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    sec = 0
+    for p in parts:
+        sec = sec * 60 + int(p)
+    return sec
+
+
+def parse_innertube_search(data, limit=30):
+    """InnerTube検索応答から動画エントリを取り出す（先頭ページ分だけ）。
+
+    yt-dlpに検索結果URLを渡すと続きを延々と読みに行くため、
+    検索だけはInnerTubeを直接叩いて1ページ分で止める。
+    """
+    entries = []
+    seen = set()
+
+    def add(entry):
+        if entry["id"] in seen or len(entries) >= limit:
+            return
+        seen.add(entry["id"])
+        entries.append(entry)
+
+    def walk(node):
+        if len(entries) >= limit:
+            return
+        if isinstance(node, dict):
+            vr = node.get("videoRenderer")
+            if isinstance(vr, dict) and vr.get("videoId"):
+                badges = str(vr.get("badges") or "")
+                add({
+                    "id": vr["videoId"],
+                    "title": _runs_text(vr.get("title")),
+                    "channel": _runs_text(vr.get("ownerText")
+                                           or vr.get("longBylineText")),
+                    "duration": _duration_text_seconds(
+                        _runs_text(vr.get("lengthText"))),
+                    "width": None, "height": None,
+                    "url": f"https://www.youtube.com/watch?v={vr['videoId']}",
+                    "is_live": "LIVE" in badges,
+                    "is_shorts": False,
+                })
+                return
+            rr = node.get("reelItemRenderer")
+            if isinstance(rr, dict) and rr.get("videoId"):
+                add({
+                    "id": rr["videoId"],
+                    "title": _runs_text(rr.get("headline")),
+                    "channel": "",
+                    "duration": None,
+                    "width": None, "height": None,
+                    "url": f"https://www.youtube.com/shorts/{rr['videoId']}",
+                    "is_live": False,
+                    "is_shorts": True,
+                })
+                return
+            sl = node.get("shortsLockupViewModel")
+            if isinstance(sl, dict):
+                vid = None
+                try:
+                    vid = (sl["onTap"]["innertubeCommand"]
+                           ["reelWatchEndpoint"]["videoId"])
+                except (KeyError, TypeError):
+                    pass
+                if vid:
+                    meta = sl.get("overlayMetadata") or {}
+                    add({
+                        "id": vid,
+                        "title": _runs_text(meta.get("primaryText")),
+                        "channel": "",
+                        "duration": None,
+                        "width": None, "height": None,
+                        "url": f"https://www.youtube.com/shorts/{vid}",
+                        "is_live": False,
+                        "is_shorts": True,
+                    })
+                    return
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return entries
+
+
+# ---------------------------------------------------------------- 段階2: ログイン / InnerTube
+
+import hashlib
+import secrets
+import string
+import time
+
+INNERTUBE_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+INNERTUBE_ORIGIN = "https://www.youtube.com"
+
+# ログイン判定に使うCookie群（どちらか1つずつあればログイン中とみなす）
+LOGIN_COOKIE_GROUPS = (
+    ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"),
+    ("SID", "__Secure-3PSID", "__Secure-1PSID"),
+)
+
+
+def has_login_cookies(cookies):
+    """cookies: {name: value}。必要なCookie群がそろっているか。"""
+    names = {k for k, v in (cookies or {}).items() if v}
+    return all(any(n in names for n in group) for group in LOGIN_COOKIE_GROUPS)
+
+
+def sapisid_from_cookies(cookies):
+    for name in LOGIN_COOKIE_GROUPS[0]:
+        if (cookies or {}).get(name):
+            return cookies[name]
+    return None
+
+
+def sapisidhash(sapisid, timestamp=None, origin=INNERTUBE_ORIGIN):
+    """SAPISIDHASH認証ヘッダ値を作る。
+
+    Authorization: SAPISIDHASH {ts}_{sha1(ts + ' ' + SAPISID + ' ' + origin)}
+    """
+    ts = int(timestamp if timestamp is not None else time.time())
+    digest = hashlib.sha1(
+        f"{ts} {sapisid} {origin}".encode("utf-8")).hexdigest()
+    return f"SAPISIDHASH {ts}_{digest}"
+
+
+def innertube_context():
+    return {"client": {
+        "clientName": "WEB",
+        "clientVersion": "2.20250101.00.00",
+        "hl": "ja", "gl": "JP",
+    }}
+
+
+def innertube_headers(cookies, timestamp=None):
+    """InnerTube POST用ヘッダ。Cookie値はヘッダにだけ入れ、ログには出さない。"""
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+        "X-Origin": INNERTUBE_ORIGIN,
+        "Origin": INNERTUBE_ORIGIN,
+        "X-Goog-AuthUser": "0",
+    }
+    if cookies:
+        headers["Cookie"] = "; ".join(
+            f"{k}={v}" for k, v in cookies.items() if v)
+        sapisid = sapisid_from_cookies(cookies)
+        if sapisid:
+            headers["Authorization"] = sapisidhash(sapisid, timestamp)
+    return headers
+
+
+def write_cookies_netscape(path, cookie_list):
+    """Cookieリストをyt-dlp用Netscape形式で書く。
+
+    cookie_list: [{name, value, domain, path, secure, expires}, ...]
+    値はファイルにだけ書き、戻り値やログには出さない。
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    lines = ["# Netscape HTTP Cookie File",
+             "# YT-player login cookies. Do not share this file."]
+    for c in cookie_list:
+        domain = c.get("domain") or ".youtube.com"
+        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        secure = "TRUE" if c.get("secure") else "FALSE"
+        expires = int(c.get("expires") or 0)
+        lines.append("\t".join([
+            domain, include_sub, c.get("path") or "/", secure,
+            str(expires), c["name"], c.get("value") or "",
+        ]))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def parse_cookies_netscape(text):
+    """Netscape形式Cookieファイルを {name: value} にする（youtube/google系のみ）。"""
+    cookies = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, name, value = parts[0], parts[5], parts[6]
+        if "youtube.com" in domain or "google.com" in domain:
+            cookies[name] = value
+    return cookies
+
+
+def load_cookies_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return parse_cookies_netscape(f.read())
+    except OSError:
+        return {}
+
+
+def should_use_ad_context(logged_in, premium, override="auto"):
+    """広告待ち回避（use_ad_playback_context）を付けるかどうか。
+
+    非Premium確定時のみ付ける。Premium時は付けるとPremium形式が
+    消えるため付けない。判定不能（premium=None）時は上書き設定に従い、
+    autoなら付けない（Premium形式を失うリスクを避ける）。
+    未ログイン時はyt-dlp既定に任せるので付けない。
+    """
+    if not logged_in:
+        return False
+    if override == "premium":
+        return False
+    if override == "non_premium":
+        return True
+    return premium is False
+
+
+def effective_premium(detected, override="auto"):
+    """表示・判定用のPremium状態（True/False/None=判定不能）。"""
+    if override == "premium":
+        return True
+    if override == "non_premium":
+        return False
+    return detected
+
+
+# ---- InnerTube応答パーサ（browse / playlist / account / next）
+
+def _channel_id_from_runs(node):
+    if not isinstance(node, dict):
+        return None
+    for run in node.get("runs") or []:
+        try:
+            return run["navigationEndpoint"]["browseEndpoint"]["browseId"]
+        except (KeyError, TypeError):
+            continue
+    return None
+
+
+def _lockup_texts(lockup):
+    """lockupViewModelからタイトル・メタ文字列・長さ表記を取り出す。"""
+    title = ""
+    meta = []
+    duration = None
+    try:
+        md = lockup["metadata"]["lockupMetadataViewModel"]
+        title = _runs_text(md.get("title"))
+        rows = (md.get("metadata") or {}).get(
+            "contentMetadataViewModel", {}).get("metadataRows") or []
+        for row in rows:
+            for part in row.get("metadataParts") or []:
+                text = _runs_text(part.get("text"))
+                if text:
+                    meta.append(text)
+    except (KeyError, TypeError, AttributeError):
+        pass
+
+    def find_badge(node):
+        nonlocal duration
+        if duration is not None:
+            return
+        if isinstance(node, dict):
+            badge = node.get("thumbnailBadgeViewModel")
+            if isinstance(badge, dict) and badge.get("text"):
+                sec = _duration_text_seconds(badge["text"])
+                if sec is not None:
+                    duration = sec
+                    return
+            for v in node.values():
+                find_badge(v)
+        elif isinstance(node, list):
+            for v in node:
+                find_badge(v)
+
+    find_badge(lockup.get("contentImage") or {})
+    return title, meta, duration
+
+
+def parse_innertube_videos(data, limit=60):
+    """browse/search/next等の応答から動画エントリを再帰的に取り出す。
+
+    videoRenderer / gridVideoRenderer / playlistVideoRenderer /
+    reelItemRenderer / shortsLockupViewModel / lockupViewModel に対応。
+    playlistVideoRendererでは削除用setVideoIdも保持する。
+    """
+    entries = []
+    seen = set()
+
+    def add(entry):
+        if not entry.get("id") or entry["id"] in seen or len(entries) >= limit:
+            return
+        seen.add(entry["id"])
+        entry.setdefault("url",
+                         f"https://www.youtube.com/watch?v={entry['id']}")
+        entry.setdefault("is_live", False)
+        entry.setdefault("is_shorts", False)
+        entry.setdefault("channel", "")
+        entry.setdefault("duration", None)
+        entries.append(entry)
+
+    def walk(node):
+        if len(entries) >= limit:
+            return
+        if isinstance(node, dict):
+            for key in ("videoRenderer", "gridVideoRenderer",
+                        "playlistVideoRenderer"):
+                vr = node.get(key)
+                if isinstance(vr, dict) and vr.get("videoId"):
+                    badges = str(vr.get("badges") or "")
+                    add({
+                        "id": vr["videoId"],
+                        "title": _runs_text(vr.get("title")),
+                        "channel": _runs_text(
+                            vr.get("ownerText") or vr.get("shortBylineText")
+                            or vr.get("longBylineText")),
+                        "channel_id": _channel_id_from_runs(
+                            vr.get("ownerText") or vr.get("shortBylineText")
+                            or vr.get("longBylineText")),
+                        "duration": _duration_text_seconds(
+                            _runs_text(vr.get("lengthText"))),
+                        "is_live": "LIVE" in badges,
+                        "set_video_id": vr.get("setVideoId"),
+                    })
+                    return
+            rr = node.get("reelItemRenderer")
+            if isinstance(rr, dict) and rr.get("videoId"):
+                add({
+                    "id": rr["videoId"],
+                    "title": _runs_text(rr.get("headline")),
+                    "url": f"https://www.youtube.com/shorts/{rr['videoId']}",
+                    "is_shorts": True,
+                })
+                return
+            sl = node.get("shortsLockupViewModel")
+            if isinstance(sl, dict):
+                vid = None
+                try:
+                    vid = (sl["onTap"]["innertubeCommand"]
+                           ["reelWatchEndpoint"]["videoId"])
+                except (KeyError, TypeError):
+                    pass
+                if vid:
+                    meta = sl.get("overlayMetadata") or {}
+                    add({
+                        "id": vid,
+                        "title": _runs_text(meta.get("primaryText")),
+                        "url": f"https://www.youtube.com/shorts/{vid}",
+                        "is_shorts": True,
+                    })
+                    return
+            lk = node.get("lockupViewModel")
+            if isinstance(lk, dict) and lk.get("contentId"):
+                ctype = lk.get("contentType") or ""
+                if "VIDEO" in ctype:
+                    title, meta, duration = _lockup_texts(lk)
+                    add({
+                        "id": lk["contentId"],
+                        "title": title,
+                        "channel": meta[0] if meta else "",
+                        "duration": duration,
+                    })
+                    return
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return entries
+
+
+def parse_innertube_playlists(data, limit=100):
+    """browse応答から自分の再生リスト一覧を取り出す。"""
+    playlists = []
+    seen = set()
+
+    def add(pid, title, count_text=""):
+        if not pid or pid in seen or len(playlists) >= limit:
+            return
+        seen.add(pid)
+        playlists.append({"id": pid, "title": title or pid,
+                          "count_text": count_text})
+
+    def walk(node):
+        if len(playlists) >= limit:
+            return
+        if isinstance(node, dict):
+            for key in ("playlistRenderer", "gridPlaylistRenderer"):
+                pr = node.get(key)
+                if isinstance(pr, dict) and pr.get("playlistId"):
+                    add(pr["playlistId"], _runs_text(pr.get("title")),
+                        _runs_text(pr.get("videoCountText")
+                                   or pr.get("videoCountShortText")))
+                    return
+            lk = node.get("lockupViewModel")
+            if isinstance(lk, dict) and lk.get("contentId"):
+                if "PLAYLIST" in (lk.get("contentType") or ""):
+                    title, meta, _ = _lockup_texts(lk)
+                    add(lk["contentId"], title, meta[0] if meta else "")
+                    return
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return playlists
+
+
+def _all_texts(node, out=None):
+    """応答中の表示文字列を全部集める（Premium判定用）。"""
+    if out is None:
+        out = []
+    if isinstance(node, dict):
+        for key in ("simpleText", "content"):
+            if isinstance(node.get(key), str):
+                out.append(node[key])
+        for run in node.get("runs") or []:
+            if isinstance(run, dict) and isinstance(run.get("text"), str):
+                out.append(run["text"])
+        for v in node.values():
+            _all_texts(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _all_texts(v, out)
+    return out
+
+
+_PREMIUM_YES = ("premium の特典", "premiumの特典", "premium benefits",
+                "メンバー特典", "premium メンバー", "premium member")
+_PREMIUM_NO = ("premium を試す", "premiumを試す", "try premium",
+               "premium に登録", "premiumに登録", "get premium",
+               "premium を入手", "premiumを入手")
+
+
+def detect_premium(data):
+    """アカウント応答からPremiumかどうかを推定する。不明ならNone。"""
+    texts = [t.lower() for t in _all_texts(data)]
+    joined = "\n".join(texts)
+    if any(marker in joined for marker in _PREMIUM_YES):
+        return True
+    if any(marker in joined for marker in _PREMIUM_NO):
+        return False
+    return None
+
+
+def parse_account_info(data):
+    """account/accounts_list等の応答からアカウント情報を取り出す。
+
+    戻り値: {"name", "handle", "premium"} または None（未ログイン等）。
+    """
+    found = {}
+
+    def walk(node):
+        if found.get("name"):
+            return
+        if isinstance(node, dict):
+            header = node.get("activeAccountHeaderRenderer")
+            if isinstance(header, dict):
+                found["name"] = _runs_text(header.get("accountName"))
+                found["handle"] = _runs_text(header.get("channelHandle"))
+                return
+            item = node.get("accountItemRenderer")
+            if isinstance(item, dict) and item.get("isSelected"):
+                found["name"] = _runs_text(item.get("accountName"))
+                found["handle"] = _runs_text(item.get("channelHandle"))
+                return
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    if not found.get("name"):
+        return None
+    return {"name": found["name"], "handle": found.get("handle") or "",
+            "premium": detect_premium(data)}
+
+
+def parse_video_state(data):
+    """next応答から高評価・チャンネル登録の現在状態を取り出す。"""
+    state = {"liked": None, "subscribed": None, "channel_id": None}
+
+    def walk(node):
+        if isinstance(node, dict):
+            like = node.get("likeButtonViewModel")
+            if isinstance(like, dict):
+                # toggleButtonViewModel配下のisToggled等を文字列検索で拾う
+                text = json.dumps(like)
+                if '"isToggled": true' in text or '"isToggled":true' in text:
+                    state["liked"] = True
+                elif state["liked"] is None:
+                    state["liked"] = False
+            toggle = node.get("toggleButtonRenderer")
+            if isinstance(toggle, dict):
+                target = str(toggle.get("targetId") or "")
+                if "like" in target.lower():
+                    state["liked"] = bool(toggle.get("isToggled"))
+            sub = node.get("subscribeButtonRenderer")
+            if isinstance(sub, dict):
+                state["subscribed"] = bool(sub.get("subscribed"))
+                if sub.get("channelId"):
+                    state["channel_id"] = sub["channelId"]
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return state
+
+
+# ---- 書き込み系ペイロード
+
+def like_body(video_id, remove=False):
+    return {"context": innertube_context(),
+            "target": {"videoId": video_id}}
+
+
+def subscribe_body(channel_id, unsubscribe=False):
+    return {"context": innertube_context(),
+            "channelIds": [channel_id]}
+
+
+def playlist_edit_body(playlist_id, video_id=None, add=True,
+                       set_video_id=None):
+    if add:
+        action = {"action": "ACTION_ADD_VIDEO", "addedVideoId": video_id}
+    else:
+        action = {"action": "ACTION_REMOVE_VIDEO"}
+        if set_video_id:
+            action["setVideoId"] = set_video_id
+        elif video_id:
+            action["removedVideoId"] = video_id
+    return {"context": innertube_context(),
+            "playlistId": playlist_id, "actions": [action]}
+
+
+def parse_playback_tracking_url(data):
+    """player応答からvideostatsPlaybackUrlを取り出す。無ければNone。"""
+    try:
+        url = (data["playbackTracking"]["videostatsPlaybackUrl"]["baseUrl"])
+        return url or None
+    except (KeyError, TypeError):
+        return None
+
+
+def make_cpn():
+    """再生報告用のClient Playback Nonce（16文字）。"""
+    alphabet = string.ascii_letters + string.digits + "-_"
+    return "".join(secrets.choice(alphabet) for _ in range(16))
