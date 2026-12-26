@@ -1402,6 +1402,19 @@ class MainWindow(QMainWindow):
             info,
             quality_cap=int(self.settings.get("quality_cap", 1080)),
             codec_pref=self.settings.get("codec_pref", "vp9"))
+        # 切り分け用: 選んだ形式と音声候補をコンソールへ出す
+        print("[yt-player] selected:",
+              (video or {}).get("format_id"),
+              (video or {}).get("protocol"),
+              "/",
+              (audio or {}).get("format_id"),
+              (audio or {}).get("protocol"),
+              (audio or {}).get("acodec"))
+        print("[yt-player] audio candidates:",
+              [(f.get("format_id"), f.get("protocol"), f.get("acodec"))
+               for f in info.get("formats") or []
+               if f.get("acodec") not in (None, "none")
+               and f.get("vcodec") in (None, "none")])
         headers = {}
         for fmt in (video, audio):
             if fmt and fmt.get("http_headers"):
