@@ -14,6 +14,7 @@ Musicモード・字幕一覧モードは段階3で実装予定。
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -907,6 +908,8 @@ class MainWindow(QMainWindow):
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
         self._audio_403_last_switch = 0.0
+        self._play_token = 0
+        self._waiting_playback = False
         self._last_pos = 0.0
         self._last_pos_time = 0.0
         self._fullscreen = False
@@ -1405,6 +1408,10 @@ class MainWindow(QMainWindow):
             self.notice("再生エンジン（libmpv）が初期化できていません。")
             return
         self._save_position()
+        # 待機中に別の動画を開いたら古いタイマーに再生させない
+        self._play_token += 1
+        token = self._play_token
+        self._waiting_playback = False
         self.current_entry = entry
         # 一覧・履歴が知っている尺を先に押さえる（総時間表示用）
         self._known_duration = float(entry.get("duration") or 0)
@@ -1427,7 +1434,7 @@ class MainWindow(QMainWindow):
                 url,
                 cookiefile=COOKIES_PATH if self.logged_in else None,
                 use_ad_context=use_ad),
-            self.on_resolved,
+            lambda info: self.on_resolved(info, token),
             lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
 
     def _play_target(self, target, audio_url=None):
@@ -1439,7 +1446,50 @@ class MainWindow(QMainWindow):
         else:
             self.player.play(target)
 
-    def on_resolved(self, info):
+    def _begin_playback(self, token, target, audio, info):
+        """mpvへ読み込んで再生を始める（available_at待機後にも呼ぶ）。"""
+        if token is not None and token != self._play_token:
+            return
+        self._waiting_playback = False
+        audio_url = audio["url"] if audio else None
+        self._current_target = target
+        self._current_audio_url = audio_url
+        self._audio_retry_done = False
+        self._audio_candidates = yt_core.audio_candidates(info) if audio else []
+        self._audio_candidate_index = 0
+        self._audio_retry_pos = 0.0
+        self._audio_403_last_switch = 0.0
+        self._last_pos = 0.0
+        self._last_pos_time = time.monotonic()
+        self._play_target(target, audio_url)
+        self.player.pause = False
+        self.play_btn.setText("⏸")
+        self.status_label.setText(info.get("title") or "")
+
+    def _wait_then_play(self, token, target, audio, info, wait):
+        """available_at までGUIを止めずに待ち、カウントダウンを出す。"""
+        remaining_ms = max(1, int(wait * 1000))
+
+        def tick():
+            nonlocal remaining_ms
+            if token != self._play_token or not self._waiting_playback:
+                return
+            if remaining_ms <= 0:
+                self._begin_playback(token, target, audio, info)
+                return
+            self.status_label.setText(
+                f"再生準備中…（あと{math.ceil(remaining_ms / 1000)}秒）")
+            step = min(250, remaining_ms)
+            remaining_ms -= step
+            QTimer.singleShot(step, tick)
+
+        tick()
+
+    def on_resolved(self, info, token=None):
+        if token is None:
+            token = self._play_token
+        if token != self._play_token:
+            return
         if info.get("entries"):  # プレイリスト等は先頭を再生
             entries = [e for e in info["entries"] if e]
             if entries:
@@ -1508,19 +1558,24 @@ class MainWindow(QMainWindow):
         # audio-fileはファイル単位のオプションなので、プロパティへ
         # 先に書くのではなくloadfileのオプションとして渡す
         # （先書きだと読み込み時にリセットされ無音になる）。
-        self._current_target = target
-        self._current_audio_url = audio["url"] if audio else None
-        self._audio_retry_done = False
-        self._audio_candidates = yt_core.audio_candidates(info) if audio else []
-        self._audio_candidate_index = 0
-        self._audio_retry_pos = 0.0
-        self._audio_403_last_switch = 0.0
-        self._last_pos = 0.0
-        self._last_pos_time = time.monotonic()
-        self._play_target(target, audio["url"] if audio else None)
-        self.player.pause = False
-        self.play_btn.setText("⏸")
-        self.status_label.setText(info.get("title") or "")
+        # TVHTML5等では広告スキップ待ちとして available_at（Unix秒）が
+        # フォーマットに付く。その時刻より前にmpvで開くとHTTP 403に
+        # なるため（mpv-player/mpv#18192）、時刻まで待ってから再生する。
+        wait = yt_core.playback_wait_seconds(video, audio, info)
+        print("[yt-player] available_at:",
+              "video=", (video or {}).get("available_at"),
+              "audio=", (audio or {}).get("available_at"),
+              "info=", info.get("available_at"),
+              f"wait={wait:.2f}")
+        if wait > 0:
+            self._waiting_playback = True
+            try:
+                self.player.pause = True
+            except Exception:  # noqa: BLE001
+                pass
+            self._wait_then_play(token, target, audio, info, wait)
+        else:
+            self._begin_playback(token, target, audio, info)
         self.panel.show_detail(info)
         self.panel.tabs.setCurrentIndex(1)  # 詳細タブへ
 
@@ -1618,7 +1673,7 @@ class MainWindow(QMainWindow):
             self.subtitle_label.setText("")
 
     def toggle_pause(self):
-        if self.player is None:
+        if self.player is None or self._waiting_playback:
             return
         self.player.pause = not self.player.pause
         self.play_btn.setText("▶" if self.player.pause else "⏸")
@@ -1693,6 +1748,8 @@ class MainWindow(QMainWindow):
 
     def on_tick(self):
         if self.player is None or self.current_info is None:
+            return
+        if self._waiting_playback:
             return
         duration = self._duration()
         pos = self._position()
@@ -1797,6 +1854,8 @@ class MainWindow(QMainWindow):
     def on_audio_error_403(self, message):
         """mpvログでHTTP 403を検知したら次の音声候補へ切り替える。"""
         if self.player is None or self.current_info is None:
+            return
+        if self._waiting_playback:
             return
         now = time.monotonic()
         if now - self._audio_403_last_switch < _AUDIO_403_COOLDOWN:
@@ -2174,6 +2233,9 @@ class MainWindow(QMainWindow):
         self.panel.feed_list.addItem(f"取得に失敗しました: {msg}")
 
     def closeEvent(self, event):
+        # 閉じた後に待機タイマーが再生を始めないようにする
+        self._play_token += 1
+        self._waiting_playback = False
         self._save_position()
         if self.panel.detached:
             self.panel.detached = False

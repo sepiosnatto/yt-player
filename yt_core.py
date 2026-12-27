@@ -7,6 +7,7 @@ PySide6 / yt-dlp / libmpv に依存しない部分だけを置く。
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -360,6 +361,40 @@ def audio_candidates(info):
         result.append(pick)
         seen_families.append((pick.get("acodec") or "").split(".")[0].lower())
     return result
+
+
+def playback_wait_seconds(video, audio, info=None, now=None,
+                          margin=0.25, max_wait=30.0):
+    """フォーマットの available_at（Unix秒）まで待つべき秒数を返す。
+
+    TVHTML5等では広告スキップ待ちとしてフォーマットに available_at が
+    入ってくることがあり、その時刻より前にmpvで開くとHTTP 403になる
+    （mpv-player/mpv#18192）。video / audio / info のうち数値として読める
+    available_at の最大値を使い、未来なら (最大値 - now) + margin を
+    max_wait で頭打ちにして返す。過去・未設定・不正値なら 0.0。
+    """
+    values = []
+    for src in (video, audio, info):
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("available_at")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        values.append(value)
+    if not values:
+        return 0.0
+    if now is None:
+        now = time.time()
+    latest = max(values)
+    if latest <= now:
+        return 0.0
+    return min(float(max_wait), (latest - now) + float(margin))
 
 
 def build_edl(video_url, audio_url):

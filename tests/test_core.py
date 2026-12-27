@@ -453,3 +453,57 @@ class TestInnerTubeParsers(unittest.TestCase):
                       yt_core.parse_playback_tracking_url(data))
         self.assertIsNone(yt_core.parse_playback_tracking_url({}))
         self.assertEqual(len(yt_core.make_cpn()), 16)
+
+
+class TestPlaybackWait(unittest.TestCase):
+    def test_none_and_empty(self):
+        self.assertEqual(yt_core.playback_wait_seconds(None, None), 0.0)
+        self.assertEqual(yt_core.playback_wait_seconds({}, {}, {}), 0.0)
+
+    def test_past_is_zero(self):
+        now = 1000.0
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": 999}, None, now=now), 0.0)
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": 1000}, None, now=now), 0.0)
+
+    def test_future_adds_margin(self):
+        now = 1000.0
+        self.assertAlmostEqual(yt_core.playback_wait_seconds(
+            {"available_at": 1005}, None, now=now, margin=0.25), 5.25)
+        # info の available_at も見る
+        self.assertAlmostEqual(yt_core.playback_wait_seconds(
+            None, None, {"available_at": 1003}, now=now, margin=0.25),
+            3.25)
+
+    def test_uses_max_of_video_audio_info(self):
+        now = 1000.0
+        self.assertAlmostEqual(yt_core.playback_wait_seconds(
+            {"available_at": 1002}, {"available_at": 1007},
+            {"available_at": 1004}, now=now, margin=0), 7.0)
+        self.assertAlmostEqual(yt_core.playback_wait_seconds(
+            {"available_at": 1009}, {"available_at": 1003}, None,
+            now=now, margin=0), 9.0)
+
+    def test_max_wait_cap(self):
+        now = 1000.0
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": 9999}, None, now=now, max_wait=30.0), 30.0)
+
+    def test_invalid_values_ignored(self):
+        now = 1000.0
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": "abc"}, None, now=now), 0.0)
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": None}, None, now=now), 0.0)
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": float("nan")}, None, now=now), 0.0)
+        self.assertEqual(yt_core.playback_wait_seconds(
+            {"available_at": True}, None, now=now), 0.0)
+        # 不正値と有効値が混ざったら有効値を使う
+        self.assertAlmostEqual(yt_core.playback_wait_seconds(
+            {"available_at": "x"}, {"available_at": 1004},
+            now=now, margin=0), 4.0)
+        # 数値文字列は数値として読む
+        self.assertAlmostEqual(yt_core.playback_wait_seconds(
+            {"available_at": "1006"}, None, now=now, margin=0), 6.0)
