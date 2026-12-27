@@ -110,17 +110,25 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         if not (cookiefile and not flat):
             raise
         info = None
-    if cookiefile and not flat and not _has_playable_formats(info):
+    if cookiefile and not flat and not _has_m3u8_video(info):
         # ログインCookie付きだとSABR-only実験に当たり、形式が
-        # ストーリーボードだけになることがある（実機確認済み）。
-        # その場合はCookieなしで取り直す。年齢制限・メンバー限定等で
-        # Cookieなしが失敗したら、元の結果／例外を優先する。
+        # ストーリーボードだけになったり、https形式だけになって
+        # mpvで403になったりする（実機確認済み）。
+        # その場合はCookieなしで取り直し、m3u8映像が取れたらそちらを使う。
+        # 年齢制限・メンバー限定等でCookieなしが失敗したら元の結果を優先する。
         retry_opts = dict(opts)
         retry_opts.pop("cookiefile", None)
         retry_opts.pop("extractor_args", None)
-        with yt_dlp.YoutubeDL(retry_opts) as ydl:
-            retry_info = ydl.extract_info(url, download=False)
-        if _has_playable_formats(retry_info):
+        try:
+            with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                retry_info = ydl.extract_info(url, download=False)
+        except Exception:
+            if info is None:
+                raise
+            return info
+        if _has_m3u8_video(retry_info):
+            return retry_info
+        if not _has_playable_formats(info) and _has_playable_formats(retry_info):
             return retry_info
         if info is None:
             return retry_info
@@ -136,6 +144,21 @@ def _has_playable_formats(info):
             continue
         for fmt in entry.get("formats") or []:
             if fmt.get("url") and fmt.get("vcodec") not in (None, "none"):
+                return True
+    return False
+
+
+def _has_m3u8_video(info):
+    if not info:
+        return False
+    entries = info.get("entries") or [info]
+    for entry in entries:
+        if not entry:
+            continue
+        for fmt in entry.get("formats") or []:
+            if (fmt.get("url")
+                    and fmt.get("vcodec") not in (None, "none")
+                    and "m3u8" in (fmt.get("protocol") or "")):
                 return True
     return False
 
@@ -1658,9 +1681,9 @@ class MainWindow(QMainWindow):
         if abs(pos - self._last_pos) > 0.25:
             self._last_pos = pos
             self._last_pos_time = now
-        stalled = (pos > 2 and now - self._last_pos_time > 6
+        stalled = (now - self._last_pos_time > 6
                    and not self.player.pause)
-        if (pos > 3 and self._current_target
+        if (self._current_target
                 and self._audio_candidate_index + 1
                 < len(self._audio_candidates)
                 and (stalled or pos > self._audio_retry_pos + 4)):
