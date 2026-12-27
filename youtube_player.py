@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,11 @@ COOKIES_PATH = os.path.join(DATA_DIR, "cookies.txt")
 ACCOUNT_PATH = os.path.join(DATA_DIR, "account.json")
 PROFILE_DIR = os.path.join(DATA_DIR, "webview2_profile")
 LOGIN_HELPER = os.path.join(BASE_DIR, "login_helper.py")
+
+# mpvのログから音声ストリームのHTTP 403を拾うためのパターン
+_HTTP_403_RE = re.compile(r"HTTP error 403|403 Forbidden", re.IGNORECASE)
+# 403で音声候補を続けざまに切り替えないためのクールダウン（秒）
+_AUDIO_403_COOLDOWN = 1.5
 
 # libmpv-2.dll をスクリプトと同じフォルダから読めるようにする
 os.environ["PATH"] = BASE_DIR + os.pathsep + os.environ.get("PATH", "")
@@ -875,6 +881,9 @@ class SettingsDialog(QDialog):
 # ------------------------------------------------------------------ メイン
 
 class MainWindow(QMainWindow):
+    # mpvのlog_handler（別スレッド）からメインスレッドへ403を伝える
+    audio_error_403 = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(yt_core.APP_NAME)
@@ -897,6 +906,7 @@ class MainWindow(QMainWindow):
         self._audio_candidates = []
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
+        self._audio_403_last_switch = 0.0
         self._last_pos = 0.0
         self._last_pos_time = 0.0
         self._fullscreen = False
@@ -1036,6 +1046,7 @@ class MainWindow(QMainWindow):
         self.timer.start()
         self._pos_save_counter = 0
 
+        self.audio_error_403.connect(self.on_audio_error_403)
         QTimer.singleShot(0, self.init_player)
 
 
@@ -1069,6 +1080,17 @@ class MainWindow(QMainWindow):
                 "2. libmpv-2.dll を youtube_player.py と同じフォルダに置く\n"
                 "   （Windows版mpvの開発用ビルド等から入手）")
             return
+
+        def _mpv_log(lvl, comp, msg):
+            print(f"[mpv:{comp}] {msg}", end="")
+            # 音声URLが403で開けないとき、切り替えはメインスレッドで行う。
+            # ここはmpv側のスレッドなのでSignalで渡すだけにする。
+            if _HTTP_403_RE.search(msg or ""):
+                try:
+                    self.audio_error_403.emit(msg.strip())
+                except RuntimeError:
+                    pass
+
         try:
             self.player = mpv.MPV(
                 wid=str(int(self.video_container.winId())),
@@ -1084,8 +1106,7 @@ class MainWindow(QMainWindow):
                 demuxer_max_bytes="500MiB",
                 demuxer_readahead_secs=120.0,
                 # 止まる原因の切り分け用にmpvのログをコンソールへ出す
-                log_handler=lambda lvl, comp, msg: print(
-                    f"[mpv:{comp}] {msg}", end=""),
+                log_handler=_mpv_log,
                 loglevel="info",
             )
         except Exception as e:  # noqa: BLE001
@@ -1448,6 +1469,15 @@ class MainWindow(QMainWindow):
         for fmt in (video, audio):
             if fmt and fmt.get("http_headers"):
                 headers.update(fmt["http_headers"])
+        # 切り分け用: 実際に送るHTTPヘッダーを出す。
+        # CookieやAuthorization等の機密になりうる値は絶対に出さない。
+        _secret_words = ("cookie", "authorization", "auth", "token",
+                         "secret", "visitor")
+        safe_headers = {
+            k: ("<redacted>"
+                if any(w in k.lower() for w in _secret_words) else v)
+            for k, v in headers.items()}
+        print("[yt-player] http headers:", safe_headers)
         if headers.get("User-Agent"):
             try:
                 self.player["user-agent"] = headers.pop("User-Agent")
@@ -1484,6 +1514,7 @@ class MainWindow(QMainWindow):
         self._audio_candidates = yt_core.audio_candidates(info) if audio else []
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
+        self._audio_403_last_switch = 0.0
         self._last_pos = 0.0
         self._last_pos_time = time.monotonic()
         self._play_target(target, audio["url"] if audio else None)
@@ -1692,21 +1723,10 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 audio_codec = None
             if stalled or not audio_codec:
-                self._audio_candidate_index += 1
-                candidate = self._audio_candidates[
-                    self._audio_candidate_index]
-                self._current_audio_url = candidate["url"]
-                self._audio_retry_pos = pos
-                self._last_pos = pos
-                self._last_pos_time = now
-                print("[yt-player] audio retry:",
-                      candidate.get("format_id"),
-                      candidate.get("acodec"))
-                self.pending_seek = pos
-                self._play_target(self._current_target,
-                                  self._current_audio_url)
-                self.player.pause = False
-                return
+                reason = "stalled" if stalled else "no_codec"
+                if self._switch_audio_candidate(
+                        reason, stalled=stalled, pos=pos, now=now):
+                    return
         is_live = bool(self.current_info.get("is_live"))
         seekable = True
         try:
@@ -1732,6 +1752,64 @@ class MainWindow(QMainWindow):
         if self._pos_save_counter >= 20:
             self._pos_save_counter = 0
             self._save_position()
+
+    # ---- 音声候補の切り替え（403 / 停止 / コーデック未取得）
+    def _switch_audio_candidate(self, reason, stalled=False, pos=None,
+                                now=None):
+        """今の音声候補を捨て、次の候補で読み直す。切り替えたらTrue。"""
+        if self.player is None or not self._current_target:
+            return False
+        if self._audio_candidate_index + 1 >= len(self._audio_candidates):
+            return False
+        if now is None:
+            now = time.monotonic()
+        if pos is None:
+            pos = self._position()
+        try:
+            audio_codec = self.player.audio_codec
+        except Exception:  # noqa: BLE001
+            audio_codec = None
+        failed = self._audio_candidates[self._audio_candidate_index]
+        self._audio_candidate_index += 1
+        candidate = self._audio_candidates[self._audio_candidate_index]
+        self._current_audio_url = candidate.get("url")
+        self._audio_retry_pos = pos
+        self._audio_403_last_switch = now
+        self._last_pos = pos
+        self._last_pos_time = now
+        print("[yt-player] audio switch:",
+              f"reason={reason}",
+              f"format_id={failed.get('format_id')}",
+              f"acodec={failed.get('acodec')}",
+              f"next_format_id={candidate.get('format_id')}",
+              f"next_acodec={candidate.get('acodec')}",
+              f"stalled={stalled}",
+              f"audio_codec={audio_codec}",
+              f"pos={pos:.2f}")
+        # 開始直後（数秒以内）なら頭から再生し直す。
+        # 続きから再生の保留中シークがあればそれは残す。
+        if pos > 3.0:
+            self.pending_seek = pos
+        self._play_target(self._current_target, self._current_audio_url)
+        self.player.pause = False
+        return True
+
+    def on_audio_error_403(self, message):
+        """mpvログでHTTP 403を検知したら次の音声候補へ切り替える。"""
+        if self.player is None or self.current_info is None:
+            return
+        now = time.monotonic()
+        if now - self._audio_403_last_switch < _AUDIO_403_COOLDOWN:
+            print("[yt-player] audio switch skipped:",
+                  "reason=403 cooldown",
+                  f"elapsed={now - self._audio_403_last_switch:.2f}")
+            return
+        if self._switch_audio_candidate("403", stalled=False, now=now):
+            return
+        print("[yt-player] audio switch skipped:",
+              "reason=403 no next candidate",
+              f"pos={self._position():.2f}",
+              f"message={message!r}")
 
     def _save_position(self):
         if self.current_info and self.player is not None:
