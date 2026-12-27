@@ -39,6 +39,12 @@ LOGIN_HELPER = os.path.join(BASE_DIR, "login_helper.py")
 _HTTP_403_RE = re.compile(r"HTTP error 403|403 Forbidden", re.IGNORECASE)
 # 403で音声候補を続けざまに切り替えないためのクールダウン（秒）
 _AUDIO_403_COOLDOWN = 1.5
+# 通信切断に耐えるための ffmpeg(avformat) 再接続オプション（nico-playerと同じ）。
+# 403等の4xxは無限リトライせず、音声候補の切り替え側（_switch_audio_candidate）に任せる。
+_STREAM_LAVF_RECONNECT = (
+    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,"
+    "reconnect_delay_max=5"
+)
 
 # libmpv-2.dll をスクリプトと同じフォルダから読めるようにする
 os.environ["PATH"] = BASE_DIR + os.pathsep + os.environ.get("PATH", "")
@@ -1108,6 +1114,11 @@ class MainWindow(QMainWindow):
                 cache_on_disk="no",
                 demuxer_max_bytes="500MiB",
                 demuxer_readahead_secs=120.0,
+                # 通信切断・読み込み待ちからの復帰（nico-playerと同じ設定）。
+                # stream_lavf_o に 4xx は入れない（403を無限リトライしないため）
+                network_timeout=30,
+                stream_lavf_o=_STREAM_LAVF_RECONNECT,
+                demuxer_lavf_o="max_reload=1000",
                 # 止まる原因の切り分け用にmpvのログをコンソールへ出す
                 log_handler=_mpv_log,
                 loglevel="info",
@@ -1121,6 +1132,45 @@ class MainWindow(QMainWindow):
             return
         self.player.volume = self.volume_slider.value()
         self.player.speed = float(self.speed_combo.currentData())
+
+    def _mpv_diag(self):
+        """停止・切り替え時の切り分け用にmpvの内部状態を読む。
+
+        読めないプロパティがあっても例外を外へ出さず None で埋める
+        （診断ログのせいで再生処理を止めない）。
+        """
+        def _get(name):
+            try:
+                return getattr(self.player, name)
+            except Exception:  # noqa: BLE001
+                return None
+
+        tracks = None
+        try:
+            raw_tracks = self.player.track_list
+        except Exception:  # noqa: BLE001
+            raw_tracks = None
+        if isinstance(raw_tracks, (list, tuple)):
+            tracks = []
+            for tr in raw_tracks:
+                if not isinstance(tr, dict):
+                    continue
+                # 長いURL等は含めず、切り分けに要る項目だけを抜く
+                tracks.append({
+                    "type": tr.get("type"),
+                    "id": tr.get("id"),
+                    "selected": tr.get("selected"),
+                    "codec": tr.get("codec"),
+                    "title": tr.get("title"),
+                    "external": tr.get("external"),
+                })
+        return {
+            "paused_for_cache": _get("paused_for_cache"),
+            "core_idle": _get("core_idle"),
+            "eof_reached": _get("eof_reached"),
+            "cache_dur": _get("demuxer_cache_duration"),
+            "tracks": tracks,
+        }
 
     def _mpv_error(self, message):
         self.status_label.setText("再生エンジンを初期化できませんでした。")
@@ -1843,6 +1893,14 @@ class MainWindow(QMainWindow):
               f"stalled={stalled}",
               f"audio_codec={audio_codec}",
               f"pos={pos:.2f}")
+        # 切り替え（読み直し）で状態が消える前に、止まった瞬間のmpv内部状態を残す
+        diag = self._mpv_diag()
+        print("[yt-player] mpv state:",
+              f"paused_for_cache={diag['paused_for_cache']}",
+              f"core_idle={diag['core_idle']}",
+              f"eof_reached={diag['eof_reached']}",
+              f"cache_dur={diag['cache_dur']}")
+        print("[yt-player] mpv tracks:", diag["tracks"])
         # 開始直後（数秒以内）なら頭から再生し直す。
         # 続きから再生の保留中シークがあればそれは残す。
         if pos > 3.0:
