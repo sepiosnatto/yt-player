@@ -180,6 +180,18 @@ class TestFormatSelect(unittest.TestCase):
     def test_no_formats(self):
         self.assertEqual(yt_core.select_formats({}, 1080, "vp9"), (None, None))
 
+    def test_audio_candidates_interleave_codecs(self):
+        info = {"formats": [
+            _fmt(acodec="opus", abr=128, url="opus-high",
+                 format_id="251"),
+            _fmt(acodec="opus", abr=64, url="opus-low",
+                 format_id="250"),
+            _fmt(acodec="mp4a.40.2", abr=128, url="aac",
+                 format_id="140"),
+        ]}
+        urls = [f["url"] for f in yt_core.audio_candidates(info)]
+        self.assertEqual(urls, ["opus-high", "aac", "opus-low"])
+
     def test_edl(self):
         edl = yt_core.build_edl("https://v.example/abc", "https://a.example/de")
         self.assertTrue(edl.startswith("edl://!new_stream;!no_clip;"))

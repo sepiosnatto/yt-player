@@ -319,6 +319,49 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
     return None, None
 
 
+def audio_candidates(info):
+    """音声形式を試す順に並べる。
+
+    先頭は通常の選択と同じ。次点以降はコーデック系統を交互にし、
+    Opusが開けないときに低ビットレートOpusを何度も試す前に
+    AACへ切り替えられるようにする。
+    """
+    audios = [f for f in info.get("formats") or []
+              if f.get("acodec") not in (None, "none")
+              and f.get("vcodec") in (None, "none") and f.get("url")]
+
+    def audio_key(f):
+        ac = (f.get("acodec") or "").lower()
+        fam = 0 if ac.startswith("opus") else 1 if ac.startswith("mp4a") else 2
+        note = " ".join(str(f.get(k) or "") for k in
+                        ("format_note", "format")).lower()
+        dubbed = 1 if "dubbed" in note else 0
+        original = 0 if "original" in note else 1
+        proto = 0 if "m3u8" in (f.get("protocol") or "") else 1
+        drc = 1 if str(f.get("format_id") or "").endswith("-drc") else 0
+        return (proto, drc, dubbed, original, fam,
+                -(f.get("abr") or f.get("tbr") or 0))
+
+    ordered = sorted(audios, key=audio_key)
+    result = []
+    seen_families = []
+    remaining = list(ordered)
+    while remaining:
+        pick = None
+        for f in remaining:
+            fam = (f.get("acodec") or "").split(".")[0].lower()
+            if fam not in seen_families:
+                pick = f
+                break
+        if pick is None:
+            seen_families = []
+            pick = remaining[0]
+        remaining.remove(pick)
+        result.append(pick)
+        seen_families.append((pick.get("acodec") or "").split(".")[0].lower())
+    return result
+
+
 def build_edl(video_url, audio_url):
     """映像・音声別ストリームをmpvへ渡すEDL URLを組み立てる。
 

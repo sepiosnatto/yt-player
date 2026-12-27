@@ -870,6 +870,9 @@ class MainWindow(QMainWindow):
         self._current_audio_url = None
         self._known_duration = 0.0
         self._audio_retry_done = False
+        self._audio_candidates = []
+        self._audio_candidate_index = 0
+        self._audio_retry_pos = 0.0
         self._fullscreen = False
         self._workers = {}  # worker -> (on_done, on_failed)
         # ログイン状態
@@ -1452,6 +1455,9 @@ class MainWindow(QMainWindow):
         self._current_target = target
         self._current_audio_url = audio["url"] if audio else None
         self._audio_retry_done = False
+        self._audio_candidates = yt_core.audio_candidates(info) if audio else []
+        self._audio_candidate_index = 0
+        self._audio_retry_pos = 0.0
         self._play_target(target, audio["url"] if audio else None)
         self.player.pause = False
         self.play_btn.setText("⏸")
@@ -1640,15 +1646,25 @@ class MainWindow(QMainWindow):
         if self.pending_seek and mpv_duration:
             self.player.seek(self.pending_seek, reference="absolute")
             self.pending_seek = 0.0
-        # 音声トラックが掴めていないまま数秒進んだら一度だけ読み直す
-        if (pos > 3 and not self._audio_retry_done
-                and self._current_target):
+        # 音声URLが403等で開けないと、aidだけ存在して無音のまま進む。
+        # 音声コーデックが掴めていなければ、次の音声候補で読み直す。
+        if (pos > 3 and pos > self._audio_retry_pos + 4
+                and self._current_target
+                and self._audio_candidate_index + 1
+                < len(self._audio_candidates)):
             try:
-                aid = self.player.aid
+                audio_codec = self.player.audio_codec
             except Exception:  # noqa: BLE001
-                aid = None
-            if aid in (None, False, "no"):
-                self._audio_retry_done = True
+                audio_codec = None
+            if not audio_codec:
+                self._audio_candidate_index += 1
+                candidate = self._audio_candidates[
+                    self._audio_candidate_index]
+                self._current_audio_url = candidate["url"]
+                self._audio_retry_pos = pos
+                print("[yt-player] audio retry:",
+                      candidate.get("format_id"),
+                      candidate.get("acodec"))
                 self.pending_seek = pos
                 self._play_target(self._current_target,
                                   self._current_audio_url)
