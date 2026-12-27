@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -873,6 +874,8 @@ class MainWindow(QMainWindow):
         self._audio_candidates = []
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
+        self._last_pos = 0.0
+        self._last_pos_time = 0.0
         self._fullscreen = False
         self._workers = {}  # worker -> (on_done, on_failed)
         # ログイン状態
@@ -1458,6 +1461,8 @@ class MainWindow(QMainWindow):
         self._audio_candidates = yt_core.audio_candidates(info) if audio else []
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
+        self._last_pos = 0.0
+        self._last_pos_time = time.monotonic()
         self._play_target(target, audio["url"] if audio else None)
         self.player.pause = False
         self.play_btn.setText("⏸")
@@ -1646,22 +1651,31 @@ class MainWindow(QMainWindow):
         if self.pending_seek and mpv_duration:
             self.player.seek(self.pending_seek, reference="absolute")
             self.pending_seek = 0.0
-        # 音声URLが403等で開けないと、aidだけ存在して無音のまま進む。
-        # 音声コーデックが掴めていなければ、次の音声候補で読み直す。
-        if (pos > 3 and pos > self._audio_retry_pos + 4
-                and self._current_target
+        # 音声URLが403等で開けないと、無音のまま進んだり同じ場所で
+        # 止まったりする。コーデック未取得、または再生位置が6秒以上
+        # 進まなければ、次の音声候補で読み直す。
+        now = time.monotonic()
+        if abs(pos - self._last_pos) > 0.25:
+            self._last_pos = pos
+            self._last_pos_time = now
+        stalled = (pos > 2 and now - self._last_pos_time > 6
+                   and not self.player.pause)
+        if (pos > 3 and self._current_target
                 and self._audio_candidate_index + 1
-                < len(self._audio_candidates)):
+                < len(self._audio_candidates)
+                and (stalled or pos > self._audio_retry_pos + 4)):
             try:
                 audio_codec = self.player.audio_codec
             except Exception:  # noqa: BLE001
                 audio_codec = None
-            if not audio_codec:
+            if stalled or not audio_codec:
                 self._audio_candidate_index += 1
                 candidate = self._audio_candidates[
                     self._audio_candidate_index]
                 self._current_audio_url = candidate["url"]
                 self._audio_retry_pos = pos
+                self._last_pos = pos
+                self._last_pos_time = now
                 print("[yt-player] audio retry:",
                       candidate.get("format_id"),
                       candidate.get("acodec"))
