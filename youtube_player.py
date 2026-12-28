@@ -535,7 +535,10 @@ class RightPanel(QWidget):
         row.addWidget(back_btn)
         lay.addLayout(row)
         self.subtitle_list = QListWidget()
-        self.subtitle_list.setWordWrap(True)
+        # 行の高さをそろえる。折り返しで高さがばらばらだと、
+        # 遠くへスクロールしたときの着地位置が大きくずれる。
+        self.subtitle_list.setWordWrap(False)
+        self.subtitle_list.setUniformItemSizes(True)
         self.subtitle_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff)
         self.subtitle_list.itemClicked.connect(
@@ -580,6 +583,7 @@ class RightPanel(QWidget):
                 item = QListWidgetItem(
                     f"{yt_core.format_time(cue.start)}  {cue.text}")
                 item.setData(Qt.UserRole, cue.start)
+                item.setToolTip(cue.text)
                 self.subtitle_list.addItem(item)
         finally:
             self._subtitle_programmatic_scroll = False
