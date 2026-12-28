@@ -590,8 +590,15 @@ class RightPanel(QWidget):
             if time.monotonic() >= self._subtitle_follow_until:
                 item = self.subtitle_list.item(index)
                 if item is not None:
-                    self.subtitle_list.scrollToItem(
-                        item, QListWidget.PositionAtCenter)
+                    # nico-playerと同じく、現在の字幕は一覧の下寄り
+                    # （上から約8割の位置）に置く
+                    rect = self.subtitle_list.visualItemRect(item)
+                    bar = self.subtitle_list.verticalScrollBar()
+                    viewport_h = self.subtitle_list.viewport().height()
+                    target = (bar.value() + rect.top()
+                              - int(viewport_h * 0.8))
+                    bar.setValue(max(bar.minimum(),
+                                     min(bar.maximum(), target)))
         finally:
             self._subtitle_programmatic_scroll = False
 
