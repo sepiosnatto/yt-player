@@ -62,8 +62,9 @@ try:
     from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
-        QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+        QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+        QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+        QMainWindow, QMenu,
         QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
         QStackedWidget, QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
         QWidget,
@@ -535,6 +536,13 @@ class RightPanel(QWidget):
         row.addWidget(back_btn)
         lay.addLayout(row)
         self.subtitle_list = QListWidget()
+        # スクロールバーの値をピクセル単位に固定する（既定のScrollPerItemは
+        # 値が行番号になり、ピクセルで計算した目標位置とずれる）。
+        self.subtitle_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollPerPixel)
+        # setCurrentRowでQtが勝手にスクロールしないようにする。
+        # 位置合わせはset_subtitle_current_rowだけに任せる。
+        self.subtitle_list.setAutoScroll(False)
         # 行の高さをそろえる。折り返しで高さがばらばらだと、
         # 遠くへスクロールしたときの着地位置が大きくずれる。
         self.subtitle_list.setWordWrap(False)
@@ -550,9 +558,9 @@ class RightPanel(QWidget):
 
     def _on_subtitle_list_scrolled(self, _value):
         # 手動スクロール中は自動追従を止め、5秒後に再開する。
-        # プログラム側スクロールの通知が遅れて届く場合があるため、
-        # 直後0.5秒以内の通知は手動扱いしない（シーク直後に
-        # 追従が止まってしまうのを防ぐ）。
+        # 自動追従のsetValueはフラグ中に同期で通知されるので無視される。
+        # 念のため直後0.5秒以内の通知も手動扱いしない（遅れて届く
+        # 通知があってもシーク直後に追従が止まらないようにする）。
         if self._subtitle_programmatic_scroll:
             return
         if time.monotonic() - self._subtitle_programmatic_at < 0.5:
@@ -574,6 +582,9 @@ class RightPanel(QWidget):
         self._subtitle_programmatic_scroll = True
         try:
             self.subtitle_list.clear()
+            # 空でも作り直し直後は現在行なし・追従ありに戻す。
+            self._subtitle_current_row = -1
+            self._subtitle_follow_until = 0.0
             if not cues:
                 self.subtitle_list_label.setText("字幕一覧")
                 self.subtitle_list.addItem("字幕がありません。")
@@ -587,34 +598,46 @@ class RightPanel(QWidget):
                 self.subtitle_list.addItem(item)
         finally:
             self._subtitle_programmatic_scroll = False
-        self._subtitle_current_row = -1
 
     def set_subtitle_current_row(self, index):
         if not self.subtitle_list_mode or index is None:
             return
-        if index == self._subtitle_current_row:
+        if index < 0 or index >= self.subtitle_list.count():
             return
-        self._subtitle_current_row = index
+        changed = index != self._subtitle_current_row
         follow = time.monotonic() >= self._subtitle_follow_until
+        # 同じ行のままでも、追従が再開したら位置を合わせ直す。
+        if not changed and not follow:
+            return
+        moved = False
         self._subtitle_programmatic_scroll = True
         try:
-            self.subtitle_list.setCurrentRow(index)
+            if changed:
+                self.subtitle_list.setCurrentRow(index)
+                self._subtitle_current_row = index
             if follow:
                 item = self.subtitle_list.item(index)
                 if item is not None:
-                    # nico-playerと同じく、現在の字幕は一覧の下寄りに置く。
-                    # 画面外の行はvisualItemRectが当てにならないため、
-                    # まず下端へ寄せてから少しだけ戻す。
-                    self.subtitle_list.scrollToItem(
-                        item, QListWidget.PositionAtBottom)
+                    # nico-playerと同じく、現在の字幕は上から約8割の
+                    # 位置に置く。ScrollPerPixelなのでスクロールバーの
+                    # 値はピクセル。今いるところとの差分だけ動かすので、
+                    # 何度呼んでも同じ着地になる。
                     bar = self.subtitle_list.verticalScrollBar()
-                    viewport_h = self.subtitle_list.viewport().height()
-                    bar.setValue(min(
-                        bar.maximum(),
-                        bar.value() + int(viewport_h * 0.15)))
+                    rect = self.subtitle_list.visualItemRect(item)
+                    target = yt_core.subtitle_scroll_value(
+                        bar.value(), bar.minimum(), bar.maximum(),
+                        rect.top(),
+                        self.subtitle_list.viewport().height())
+                    if target is not None and target != bar.value():
+                        bar.setValue(target)
+                        moved = True
         finally:
             self._subtitle_programmatic_scroll = False
-            self._subtitle_programmatic_at = time.monotonic()
+            # 実際にスクロールバーを動かしたときだけ記録する
+            # （ハイライトだけの更新にすると手動スクロールの検知を
+            # 握りつぶしてしまうため）。
+            if moved:
+                self._subtitle_programmatic_at = time.monotonic()
 
     # ---- ホーム（器）
     def _build_home(self):
@@ -1958,7 +1981,7 @@ class MainWindow(QMainWindow):
         if on:
             self.panel.show_subtitle_list(self.cues)
             self.panel.set_subtitle_current_row(
-                yt_core.cue_index_at(self.cues, self._position()))
+                yt_core.cue_row_at(self.cues, self._position()))
         else:
             self.panel.hide_subtitle_list()
 
@@ -2234,7 +2257,7 @@ class MainWindow(QMainWindow):
             self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
         if self.panel.subtitle_list_mode and self.cues:
             self.panel.set_subtitle_current_row(
-                yt_core.cue_index_at(self.cues, pos))
+                yt_core.cue_row_at(self.cues, pos))
         # 履歴の再生位置を定期保存（約5秒ごと）
         self._pos_save_counter += 1
         if self._pos_save_counter >= 20:

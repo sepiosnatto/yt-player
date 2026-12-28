@@ -700,6 +700,53 @@ class CueIndexTest(unittest.TestCase):
         self.assertIsNone(yt_core.cue_index_at(cues, 6.0))
         self.assertIsNone(yt_core.cue_index_at([], 1.0))
         self.assertEqual(yt_core.cue_at(cues, 11.0), "c")
+        # 間では字幕ラベルは空のまま
+        self.assertEqual(yt_core.cue_at(cues, 6.0), "")
+
+    def test_row_at_uses_last_started_cue(self):
+        cues = [yt_core.Cue(0, 2, "a"), yt_core.Cue(2, 4, "b"),
+                yt_core.Cue(10, 12, "c")]
+        self.assertEqual(yt_core.cue_row_at(cues, 0.5), 0)
+        self.assertEqual(yt_core.cue_row_at(cues, 4.0), 1)
+        # 字幕と字幕の間は直前の字幕を指す
+        self.assertEqual(yt_core.cue_row_at(cues, 6.0), 1)
+        self.assertEqual(yt_core.cue_row_at(cues, 10.0), 2)
+        # 最後の字幕が終わったあとも最後の字幕のまま
+        self.assertEqual(yt_core.cue_row_at(cues, 30.0), 2)
+        # 最初の字幕が始まる前と空リストはNone
+        self.assertIsNone(yt_core.cue_row_at(cues, -1.0))
+        self.assertIsNone(yt_core.cue_row_at([], 1.0))
+        self.assertIsNone(yt_core.cue_row_at(cues, None))
+
+
+class SubtitleScrollTest(unittest.TestCase):
+    def test_already_near_target_returns_none(self):
+        # viewport 400 -> desired 320。ずれ4px以内は動かさない
+        self.assertIsNone(yt_core.subtitle_scroll_value(
+            1000, 0, 5000, 320, 400))
+        self.assertIsNone(yt_core.subtitle_scroll_value(
+            1000, 0, 5000, 316, 400))
+        self.assertIsNone(yt_core.subtitle_scroll_value(
+            1000, 0, 5000, 324, 400))
+
+    def test_moves_by_pixel_difference(self):
+        # 現在行が上（120）にあるので、下に来るよう200px戻す
+        self.assertEqual(yt_core.subtitle_scroll_value(
+            1000, 0, 5000, 120, 400), 800)
+        # 現在行が下（600）にあるので、上に来るよう280px進める
+        self.assertEqual(yt_core.subtitle_scroll_value(
+            1000, 0, 5000, 600, 400), 1280)
+        # 何度呼んでも同じ着地になる（目標に着いたらNone）
+        self.assertIsNone(yt_core.subtitle_scroll_value(
+            800, 0, 5000, 320, 400))
+
+    def test_clamped_to_scrollbar_range(self):
+        # 先頭付近は最小値で止まる
+        self.assertEqual(yt_core.subtitle_scroll_value(
+            0, 0, 5000, 30, 400), 0)
+        # 末尾付近は最大値で止まる
+        self.assertEqual(yt_core.subtitle_scroll_value(
+            4990, 0, 5000, 420, 400), 5000)
 
 
 class SponsorBlockTest(unittest.TestCase):

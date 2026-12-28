@@ -575,8 +575,8 @@ def parse_subtitle_text(text, ext):
     return parse_vtt(text)
 
 
-def cue_index_at(cues, position):
-    """再生位置に対応する字幕の添字（なければNone）。字幕一覧の現在行用。"""
+def _last_started_cue_index(cues, position):
+    """positionまでに始まっている直近の字幕の添字（なければNone）。"""
     if not cues or position is None:
         return None
     lo, hi = 0, len(cues) - 1
@@ -588,9 +588,37 @@ def cue_index_at(cues, position):
             lo = mid + 1
         else:
             hi = mid - 1
+    return found
+
+
+def cue_index_at(cues, position):
+    """再生位置に対応する字幕の添字（なければNone）。"""
+    found = _last_started_cue_index(cues, position)
     if found is not None and position <= cues[found].end + 0.3:
         return found
     return None
+
+
+def cue_row_at(cues, position):
+    """すでに始まっている直近の字幕の添字（なければNone）。
+
+    字幕と字幕の間では直前の字幕を指す。字幕一覧の現在行用
+    （字幕ラベルは間で空にするcue_atのまま）。
+    """
+    return _last_started_cue_index(cues, position)
+
+
+def subtitle_scroll_value(current, minimum, maximum, item_top,
+                         viewport_height):
+    """字幕一覧の現在行を上から約8割に置くスクロールバー値（ピクセル）。
+
+    すでに目標位置にいる（ずれ4px以内）ときはNoneを返す。
+    """
+    desired_top = int(viewport_height * 0.8)
+    if abs(item_top - desired_top) <= 4:
+        return None
+    target = current + (item_top - desired_top)
+    return max(minimum, min(maximum, target))
 
 
 def cue_at(cues, position):
