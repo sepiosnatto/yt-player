@@ -339,6 +339,21 @@ def fetch_playlist_videos(cookies, playlist_id):
     return yt_core.parse_innertube_videos(data, limit=200)
 
 
+def edit_watch_later(cookies, entry, remove):
+    """あとで見るの追加／削除。削除時はsetVideoIdをWLから探して使う。"""
+    video_id = entry["id"]
+    set_video_id = entry.get("set_video_id")
+    if remove and not set_video_id:
+        for e in fetch_playlist_videos(cookies, "WL"):
+            if e["id"] == video_id and e.get("set_video_id"):
+                set_video_id = e["set_video_id"]
+                break
+    body = yt_core.playlist_edit_body(
+        "WL", video_id=video_id, add=not remove,
+        set_video_id=set_video_id)
+    return innertube_post("browse/edit_playlist", body, cookies)
+
+
 def fetch_video_state(cookies, video_id):
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
@@ -2126,19 +2141,21 @@ class MainWindow(QMainWindow):
             return
         video_id = entry["id"]
         remove = video_id in self.watch_later_ids
-        body = yt_core.playlist_edit_body(
-            "WL", video_id=video_id, add=not remove,
-            set_video_id=entry.get("set_video_id"))
         what = "あとで見るからの削除" if remove else "あとで見るへの追加"
+        cookies = dict(self.cookies)
+        entry = dict(entry)
 
-        def done():
+        def done(_result):
             if remove:
                 self.watch_later_ids.discard(video_id)
             else:
                 self.watch_later_ids.add(video_id)
+            self.status_label.setText(f"{what}が完了しました。")
             self._refresh_detail_buttons()
 
-        self._write_action("browse/edit_playlist", body, what, done)
+        self.run_worker(
+            lambda: edit_watch_later(cookies, entry, remove), done,
+            lambda msg: self._handle_innertube_error(msg, what))
 
     def show_playlist_picker(self, entry):
         if not entry or not entry.get("id"):

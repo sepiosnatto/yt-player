@@ -133,7 +133,7 @@ def main(argv=None):
     if args.mode == "check":
         window = webview.create_window(
             "YT-player ログイン状態を確認中…", START_URL,
-            width=480, height=360)
+            width=480, height=360, hidden=True)
     else:
         window = webview.create_window(
             "YouTubeログイン（YT-player）", START_URL,
