@@ -1241,6 +1241,12 @@ class MainWindow(QMainWindow):
         self._audio_403_last_switch = 0.0
         # 極低速スロットリング検知時のURL再取得は1再生につき1回だけ
         self._throttle_retry_done = False
+        # URL再取得（_retry_for_throttle）の実行中フラグ。
+        # True の間は on_tick の音声切替や 403 切替を走らせない。
+        self._throttle_retrying = False
+        # 直前に選ばれた映像・音声の format_id（低速リトライ時の除外用）
+        self._current_video_format_id = None
+        self._current_audio_format_id = None
         self._play_token = 0
         self._waiting_playback = False
         # クリックから再生開始までの計測（[yt-player] timing: ログ用）
@@ -1837,6 +1843,9 @@ class MainWindow(QMainWindow):
         self.pending_seek = 0.0
         # 再生を開始するたびに、スロットリング再取得の1回制限をリセット
         self._throttle_retry_done = False
+        self._throttle_retrying = False
+        self._current_video_format_id = None
+        self._current_audio_format_id = None
         if resume and entry.get("id"):
             self.pending_seek = yt_core.resume_position(
                 self.history.get(entry["id"]))
@@ -1868,6 +1877,8 @@ class MainWindow(QMainWindow):
         if token is not None and token != self._play_token:
             return
         self._waiting_playback = False
+        # 低速リトライの取り直しが再生開始まで到達したので解除する
+        self._throttle_retrying = False
         audio_url = audio["url"] if audio else None
         self._current_target = target
         self._current_audio_url = audio_url
@@ -1913,7 +1924,8 @@ class MainWindow(QMainWindow):
 
         tick()
 
-    def on_resolved(self, info, token=None):
+    def on_resolved(self, info, token=None, throttle_fallback=False,
+                    exclude_video_ids=None, exclude_audio_ids=None):
         if token is None:
             token = self._play_token
         if token != self._play_token:
@@ -1933,10 +1945,20 @@ class MainWindow(QMainWindow):
         if info.get("duration"):
             self._known_duration = max(
                 self._known_duration, float(info["duration"]))
+        if throttle_fallback:
+            video_ex = [str(x) for x in (exclude_video_ids or [])]
+            audio_ex = [str(x) for x in (exclude_audio_ids or [])]
+            print("[yt-player] throttle fallback: excluding video=",
+                  video_ex, "audio=", audio_ex)
         video, audio = yt_core.select_formats(
             info,
             quality_cap=int(self.settings.get("quality_cap", 1080)),
-            codec_pref=self.settings.get("codec_pref", "vp9"))
+            codec_pref=self.settings.get("codec_pref", "vp9"),
+            exclude_video_ids=exclude_video_ids,
+            exclude_audio_ids=exclude_audio_ids)
+        # 次に低速リトライが起きたときに除外できるよう、選んだIDを覚える
+        self._current_video_format_id = (video or {}).get("format_id")
+        self._current_audio_format_id = (audio or {}).get("format_id")
         # 切り分け用: 選んだ形式と音声候補をコンソールへ出す
         _proto, proto_desc = yt_core.resolve_video_proto(info)
         print("[yt-player] video proto pref:", proto_desc)
@@ -1994,6 +2016,7 @@ class MainWindow(QMainWindow):
         else:
             target = info.get("url") or info.get("webpage_url")
         if not target:
+            self._throttle_retrying = False
             self.status_label.setText("再生できるストリームが見つかりませんでした。")
             return
         # 音声はEDLではなくaudio-fileで別に渡す。
@@ -2449,7 +2472,7 @@ class MainWindow(QMainWindow):
         stalled = yt_core.is_audio_stalled(
             now - self._last_pos_time, paused=paused,
             paused_for_cache=paused_for_cache)
-        if self._current_target:
+        if self._current_target and not self._throttle_retrying:
             # 極低速スロットリング（通信速度が50KB/s未満）なら、音声候補の
             # 切り替えより前に、URLを別条件で1回だけ取り直して復旧を試す。
             # 音声候補が残り0個でも試せるよう、候補数とは別に判定する。
@@ -2528,6 +2551,15 @@ class MainWindow(QMainWindow):
         if not url:
             return False
         self._throttle_retry_done = True
+        # 取り直し中は on_tick の音声切替や on_audio_error_403 を止める
+        # （二重の読み直しを防ぐ）。解除は _begin_playback / failed で行う。
+        self._throttle_retrying = True
+        # 直前に使っていた映像・音声の format_id を引き継ぎ、
+        # 再取得後の選択では同じIDを避ける（同じ低速経路へ戻らないように）。
+        exclude_video_ids = ([self._current_video_format_id]
+                             if self._current_video_format_id else [])
+        exclude_audio_ids = ([self._current_audio_format_id]
+                             if self._current_audio_format_id else [])
         diag = diag or {}
         cd = diag.get("demuxer_cache_state") or {}
         print("[yt-player] throttle detected:",
@@ -2542,16 +2574,28 @@ class MainWindow(QMainWindow):
 
         def done(info):
             if token != self._play_token:
+                # 別動画に切り替わっている。_throttle_retrying は
+                # play_entry 側で新しい再生の値に戻っているので触らない。
                 return
             # 既存の on_resolved の流れで再生を再開する。
             # on_resolved は _throttle_retry_done を戻さない（1回制限を維持）。
-            self.on_resolved(info, token)
+            # 取得し直した候補から、直前と同じ映像・音声IDを除外して選ぶ。
+            try:
+                self.on_resolved(
+                    info, token, throttle_fallback=True,
+                    exclude_video_ids=exclude_video_ids,
+                    exclude_audio_ids=exclude_audio_ids)
+            except Exception:
+                # 想定外の失敗で切替が止まったままにならないように
+                self._throttle_retrying = False
+                raise
 
         def failed(_msg):
             if token != self._play_token:
                 return
             # 失敗しても元のプレーヤーはそのまま。次tick以降は通常の
             # 音声候補切り替えにフォールバックする。
+            self._throttle_retrying = False
             self.status_label.setText(
                 "ストリームの再取得に失敗しました。")
 
@@ -2631,6 +2675,11 @@ class MainWindow(QMainWindow):
         if self.player is None or self.current_info is None:
             return
         if self._waiting_playback:
+            return
+        if self._throttle_retrying:
+            # 低速リトライでURLを取り直している最中は切替を重ねない
+            print("[yt-player] audio switch skipped:",
+                  "reason=throttle retry in progress")
             return
         now = time.monotonic()
         if now - self._audio_403_last_switch < _AUDIO_403_COOLDOWN:

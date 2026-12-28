@@ -401,6 +401,100 @@ class TestFormatSelect(unittest.TestCase):
         self.assertIn("media_type=audio;%20%https://a.example/de", edl)
 
 
+class FormatExcludeTest(unittest.TestCase):
+    """低速リトライ時に同じ format_id を除いて選び直すための除外引数"""
+
+    def setUp(self):
+        self.info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 format_id="248", protocol="https", url="v-248"),
+            _fmt(vcodec="avc1.640028", height=1080, tbr=2500,
+                 format_id="137", protocol="https", url="v-137"),
+            _fmt(vcodec="av01.0.08M.08", height=1080, tbr=2500,
+                 format_id="399", protocol="https", url="v-399"),
+            _fmt(vcodec="avc1.64001F", height=720, tbr=1500,
+                 format_id="136", protocol="https", url="v-136"),
+            _fmt(acodec="opus", abr=160, format_id="251",
+                 protocol="https", url="a-251"),
+            _fmt(acodec="mp4a.40.2", abr=128, format_id="140",
+                 protocol="https", url="a-140"),
+            _fmt(acodec="opus", abr=64, format_id="250",
+                 protocol="https", url="a-250"),
+        ]}
+        self.clean_env = {yt_core.VIDEO_PROTO_ENV: "",
+                          yt_core.PREFER_HTTPS_ENV: ""}
+
+    def _select(self, **kw):
+        with mock.patch.dict(os.environ, self.clean_env):
+            return yt_core.select_formats(self.info, 1080, "vp9", **kw)
+
+    def test_default_none_keeps_previous_behavior(self):
+        # 引数未指定なら従来どおり VP9(248) / Opus(251) が先頭
+        video, audio = self._select()
+        self.assertEqual(video["format_id"], "248")
+        self.assertEqual(audio["format_id"], "251")
+        # 明示 None と空リストでも同じ
+        for kw in ({"exclude_video_ids": None,
+                    "exclude_audio_ids": None},
+                   {"exclude_video_ids": [], "exclude_audio_ids": []}):
+            video, audio = self._select(**kw)
+            self.assertEqual(video["format_id"], "248")
+            self.assertEqual(audio["format_id"], "251")
+
+    def test_excludes_same_video_and_audio_ids(self):
+        # 248(VP9) と 251(Opus 160k) を除外すると 137(H.264) に変わり、
+        # 音声は Opus 優先のまま次点の 250(Opus 64k) になる
+        video, audio = self._select(exclude_video_ids=["248"],
+                                    exclude_audio_ids=["251"])
+        self.assertEqual(video["format_id"], "137")
+        self.assertEqual(audio["format_id"], "250")
+        # Opus を全部除外すれば AAC(140) に変わる
+        _, audio = self._select(exclude_audio_ids=["251", "250"])
+        self.assertEqual(audio["format_id"], "140")
+        # 137 も除外すれば次点の 399(AV1)
+        video, _ = self._select(exclude_video_ids=["248", "137"])
+        self.assertEqual(video["format_id"], "399")
+
+    def test_exclude_compares_format_id_as_string(self):
+        # 数値で渡されても文字列の format_id と一致させて除外する
+        video, audio = self._select(exclude_video_ids=[248],
+                                    exclude_audio_ids=[251, 250])
+        self.assertEqual(video["format_id"], "137")
+        self.assertEqual(audio["format_id"], "140")
+
+    def test_safety_valve_restores_original_when_all_excluded(self):
+        # 映像・音声とも全件除外されても再生不能にせず元の候補から選ぶ
+        video, audio = self._select(
+            exclude_video_ids=["248", "137", "399", "136"],
+            exclude_audio_ids=["251", "140", "250"])
+        self.assertEqual(video["format_id"], "248")
+        self.assertEqual(audio["format_id"], "251")
+
+    def test_safety_valve_applies_per_side(self):
+        # 音声だけ全件除外された場合、音声だけ元に戻し映像は除外を続ける
+        video, audio = self._select(
+            exclude_video_ids=["248"],
+            exclude_audio_ids=["251", "140", "250"])
+        self.assertEqual(video["format_id"], "137")
+        self.assertEqual(audio["format_id"], "251")
+
+    def test_falls_back_to_combined_when_video_only_all_excluded(self):
+        # 映像単体を全件除外しても、一体型(18)が残っていればそれで再生する
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, format_id="248",
+                 protocol="https", url="v-248"),
+            _fmt(vcodec="avc1.42001E", acodec="mp4a.40.2", height=360,
+                 format_id="18", protocol="https", url="v-18"),
+            _fmt(acodec="opus", abr=160, format_id="251",
+                 protocol="https", url="a-251"),
+        ]}
+        with mock.patch.dict(os.environ, self.clean_env):
+            video, audio = yt_core.select_formats(
+                info, 1080, "vp9", exclude_video_ids=["248"])
+        self.assertEqual(video["format_id"], "18")
+        self.assertIsNone(audio)
+
+
 class TestSubtitles(unittest.TestCase):
     def test_parse_json3(self):
         text = json.dumps({"events": [

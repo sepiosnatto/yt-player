@@ -382,7 +382,21 @@ def player_clients_pref(env=None):
     return [c.strip() for c in text.split(",") if c.strip()]
 
 
-def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
+def _exclude_format_ids(items, exclude_ids):
+    """format_id が exclude_ids に含まれる候補を除く。
+
+    除いた結果が0件になる場合は、再生不能を防ぐ安全弁として
+    除外せず元の候補をそのまま返す。
+    """
+    if not exclude_ids:
+        return items
+    excluded = {str(x) for x in exclude_ids}
+    kept = [f for f in items if str(f.get("format_id")) not in excluded]
+    return kept if kept else items
+
+
+def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None,
+                   exclude_video_ids=None, exclude_audio_ids=None):
     """yt-dlpのinfoから映像・音声フォーマットを選ぶ。
 
     戻り値: (video_format, audio_format) 。一体型しかなければ
@@ -392,6 +406,10 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
     None なら環境変数から決める。既定（"auto"）は音声候補に合わせて
     映像と音声のプロトコルを揃える（音声が https のみなら映像も https）。
     指定したプロトコルの映像が無ければ、もう一方のプロトコルも許容する。
+    exclude_video_ids / exclude_audio_ids は低速スロットリングで詰まった
+    フォーマットID（文字列比較）を候補から外すための任意引数。
+    既定の None では従来と完全に同じ選択になる。除外した結果その側の
+    候補が0件になる場合は、安全弁として除外せず元の候補から選ぶ。
     """
     formats = info.get("formats") or []
     rank = _CODEC_RANK.get(codec_pref, _CODEC_RANK["vp9"])
@@ -400,9 +418,11 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
 
     videos = [f for f in formats
               if f.get("vcodec") not in (None, "none") and f.get("url")]
+    videos = _exclude_format_ids(videos, exclude_video_ids)
     audios = [f for f in formats
               if f.get("acodec") not in (None, "none")
               and f.get("vcodec") in (None, "none") and f.get("url")]
+    audios = _exclude_format_ids(audios, exclude_audio_ids)
     combined = [f for f in videos if f.get("acodec") not in (None, "none")]
     video_only = [f for f in videos if f.get("acodec") in (None, "none")]
 
