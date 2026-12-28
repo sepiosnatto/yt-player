@@ -137,11 +137,15 @@ InnerTube（おすすめ・登録・高評価など）の両方に使います�
 ## 環境変数
 
 - `YT_PLAYER_CLIENT`（任意）: yt-dlp の `youtube:player_client` を
-  指定します。未指定時は yt-dlp の既定のままです。
-  PowerShell の例: `$env:YT_PLAYER_CLIENT = "tv_downgraded"` と設定してから
+  指定します。**既定は `tv_downgraded`** で、起動ログに
+  `[yt-player] player_client: tv_downgraded` と出ます。
+  yt-dlp の既定（複数クライアント）に戻したいときは
+  `default` / `auto`（大文字小文字不問）または空文字を指定します。
+  PowerShell の例: `$env:YT_PLAYER_CLIENT = "default"` にしてから
   `py youtube_player.py` で起動。カンマ区切りで複数も指定できます
-  （例: `web,tv`）。解除は `Remove-Item Env:YT_PLAYER_CLIENT`。
-  指定時は起動ログに `[yt-player] player_client: tv_downgraded` と出ます。
+  （例: `web,tv`）。
+  解除は `Remove-Item Env:YT_PLAYER_CLIENT`（解除すると既定の
+  `tv_downgraded` に戻ります）。
   Cookieなしリトライ時は従来どおり `extractor_args` を外して取り直します。
 
 ## テスト

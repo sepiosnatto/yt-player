@@ -161,8 +161,9 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         opts["extractor_args"] = {
             "youtube": {"use_ad_playback_context": ["true"]}}
     if not flat:
-        # 環境変数 YT_PLAYER_CLIENT があれば youtube:player_client を絞る
-        # （use_ad_playback_context とは同居させる）。未指定時は既定のまま。
+        # 通常再生は youtube:player_client を既定で tv_downgraded に絞る
+        # （use_ad_playback_context とは同居させる）。
+        # 環境変数 YT_PLAYER_CLIENT=default/auto/空文字で yt-dlp 既定に戻せる。
         player_clients = yt_core.player_clients_pref()
         if player_clients:
             opts.setdefault("extractor_args", {}).setdefault(

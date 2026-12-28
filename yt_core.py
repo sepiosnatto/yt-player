@@ -355,20 +355,31 @@ def resolve_video_proto(info, pref=None, env=None):
 
 
 PLAYER_CLIENT_ENV = "YT_PLAYER_CLIENT"
+# 通常再生で使う youtube:player_client の既定値。
+# tv_downgraded 単体だと yt-dlp の既定（複数クライアント）より deno の
+# 実行が1回で済み、取得候補（画質・形式）は実機比較で同一だった。
+DEFAULT_PLAYER_CLIENTS = ("tv_downgraded",)
 
 
 def player_clients_pref(env=None):
     """yt-dlp の youtube:player_client を環境変数から読む。
 
+    YT_PLAYER_CLIENT が未設定なら DEFAULT_PLAYER_CLIENTS（tv_downgraded）を返す。
     YT_PLAYER_CLIENT=tv_downgraded のように1つ、または
     YT_PLAYER_CLIENT=web,tv のようにカンマ区切りで複数指定できる。
     各項目は前後の空白を除き、空の項目は捨てる。
-    未指定・空のときは []（yt-dlp の既定のままにする）。
+    "default" / "auto"（大文字小文字不問）または空文字・空白のみなら
+    []（yt-dlp の既定のままにする逃げ道）。
     """
     if env is None:
         env = os.environ
+    if PLAYER_CLIENT_ENV not in env:
+        return list(DEFAULT_PLAYER_CLIENTS)
     raw = env.get(PLAYER_CLIENT_ENV) or ""
-    return [c.strip() for c in str(raw).split(",") if c.strip()]
+    text = str(raw).strip()
+    if text.lower() in ("", "default", "auto"):
+        return []
+    return [c.strip() for c in text.split(",") if c.strip()]
 
 
 def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
