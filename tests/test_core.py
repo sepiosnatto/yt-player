@@ -172,7 +172,8 @@ class TestFormatSelect(unittest.TestCase):
         self.assertEqual(video["url"], "v-vp9-720")
 
     def test_default_prefers_m3u8_video(self):
-        # 環境変数なし（既定）は従来どおり m3u8 映像を優先する
+        # 環境変数なし（既定 auto）: 音声にも m3u8 があるので
+        # 従来どおり m3u8 映像・音声で揃える
         info = {"formats": [
             _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
                  url="v-https", format_id="137", protocol="https"),
@@ -188,8 +189,71 @@ class TestFormatSelect(unittest.TestCase):
         with mock.patch.dict(os.environ, clean):
             video, audio = yt_core.select_formats(info, 1080, "vp9")
         self.assertEqual(video["url"], "v-m3u8")
-        # 音声は https 優先時も m3u8 優先のまま
         self.assertEqual(audio["url"], "a-m3u8")
+
+    def test_default_aligns_https_when_audio_is_https_only(self):
+        # HVScH48KGGA と同じケース: 映像は m3u8 / https 両方あるが、
+        # 音声は https のみ。既定（auto）で https + https に揃う。
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-https", format_id="248", protocol="https"),
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-m3u8", format_id="614", protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=160, url="a-https", format_id="251",
+                 protocol="https"),
+        ]}
+        clean = {yt_core.VIDEO_PROTO_ENV: "",
+                 yt_core.PREFER_HTTPS_ENV: ""}
+        with mock.patch.dict(os.environ, clean):
+            video, audio = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-https")
+        self.assertEqual(video["protocol"], "https")
+        self.assertEqual(audio["url"], "a-https")
+        self.assertEqual(audio["protocol"], "https")
+
+    def test_explicit_m3u8_allows_m3u8_video_with_https_only_audio(self):
+        # YT_PLAYER_VIDEO_PROTO=m3u8 の明示指定は音声が https のみでも優先
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080,
+                 url="v-https", format_id="248", protocol="https"),
+            _fmt(vcodec="vp09.00.40.08", height=1080,
+                 url="v-m3u8", format_id="614", protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=160, url="a-https", format_id="251",
+                 protocol="https"),
+        ]}
+        env = {yt_core.VIDEO_PROTO_ENV: "m3u8",
+               yt_core.PREFER_HTTPS_ENV: ""}
+        with mock.patch.dict(os.environ, env):
+            video, audio = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-m3u8")
+        self.assertEqual(video["protocol"], "m3u8_native")
+        self.assertEqual(audio["url"], "a-https")
+
+    def test_auto_falls_back_to_other_protocol_when_target_missing(self):
+        clean = {yt_core.VIDEO_PROTO_ENV: "",
+                 yt_core.PREFER_HTTPS_ENV: ""}
+        # 音声が https のみ（auto -> https）でも、https 映像が無ければ
+        # m3u8 映像にフォールバックする
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080,
+                 url="v-m3u8", format_id="614", protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=160, url="a-https", format_id="251",
+                 protocol="https"),
+        ]}
+        with mock.patch.dict(os.environ, clean):
+            video, _ = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-m3u8")
+        # 逆に音声が m3u8 のみ（auto -> m3u8）でも、m3u8 映像が無ければ
+        # https 映像にフォールバックする
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080,
+                 url="v-https", format_id="137", protocol="https"),
+            _fmt(acodec="opus", abr=128, url="a-m3u8", format_id="251",
+                 protocol="m3u8_native"),
+        ]}
+        with mock.patch.dict(os.environ, clean):
+            video, _ = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-https")
 
     def test_https_video_pref_env_selects_https(self):
         # YT_PLAYER_VIDEO_PROTO=https で https 映像を優先する
@@ -214,21 +278,25 @@ class TestFormatSelect(unittest.TestCase):
 
     def test_prefer_https_flag_env_selects_https(self):
         # YT_PLAYER_PREFER_HTTPS_VIDEO=1 の別名でも https 映像を優先
+        # （音声に m3u8 があっても https 映像）
         info = {"formats": [
             _fmt(vcodec="vp09.00.40.08", height=1080,
                  url="v-https", format_id="137", protocol="https"),
             _fmt(vcodec="vp09.00.40.08", height=1080,
                  url="v-m3u8", format_id="614", protocol="m3u8_native"),
-            _fmt(acodec="opus", abr=128, url="a-opus"),
+            _fmt(acodec="opus", abr=128, url="a-m3u8", format_id="251",
+                 protocol="m3u8_native"),
         ]}
         env = {yt_core.VIDEO_PROTO_ENV: "",
                yt_core.PREFER_HTTPS_ENV: "1"}
         with mock.patch.dict(os.environ, env):
-            video, _ = yt_core.select_formats(info, 1080, "vp9")
+            video, audio = yt_core.select_formats(info, 1080, "vp9")
         self.assertEqual(video["url"], "v-https")
+        self.assertEqual(audio["url"], "a-m3u8")
 
     def test_video_proto_pref_values(self):
-        self.assertEqual(yt_core.video_proto_pref({}), "m3u8")
+        # 未指定は auto（音声候補に合わせて自動で揃える）
+        self.assertEqual(yt_core.video_proto_pref({}), "auto")
         self.assertEqual(yt_core.video_proto_pref(
             {yt_core.VIDEO_PROTO_ENV: "m3u8"}), "m3u8")
         self.assertEqual(yt_core.video_proto_pref(
@@ -241,9 +309,36 @@ class TestFormatSelect(unittest.TestCase):
         self.assertEqual(yt_core.video_proto_pref(
             {yt_core.VIDEO_PROTO_ENV: "m3u8",
              yt_core.PREFER_HTTPS_ENV: "1"}), "m3u8")
-        # 知らない値は既定（m3u8）に落とす
+        # 知らない値は既定（auto）に落とす
         self.assertEqual(yt_core.video_proto_pref(
-            {yt_core.VIDEO_PROTO_ENV: "ftp"}), "m3u8")
+            {yt_core.VIDEO_PROTO_ENV: "ftp"}), "auto")
+
+    def test_resolve_video_proto_auto_and_log(self):
+        both = {"formats": [
+            _fmt(vcodec="vp09", height=1080, url="v",
+                 protocol="m3u8_native"),
+            _fmt(acodec="opus", url="a1", protocol="m3u8_native"),
+        ]}
+        self.assertTrue(yt_core.audio_has_m3u8(both))
+        self.assertEqual(yt_core.resolve_video_proto(both, env={}),
+                         ("m3u8", "auto -> m3u8"))
+        https_only = {"formats": [
+            _fmt(vcodec="vp09", height=1080, url="v", protocol="https"),
+            _fmt(acodec="opus", url="a1", protocol="https"),
+        ]}
+        self.assertFalse(yt_core.audio_has_m3u8(https_only))
+        self.assertEqual(
+            yt_core.resolve_video_proto(https_only, env={}),
+            ("https", "auto -> https (audio has no m3u8)"))
+        # 明示指定は環境変数の出どころ付きで返す
+        self.assertEqual(
+            yt_core.resolve_video_proto(
+                both, env={yt_core.VIDEO_PROTO_ENV: "https"}),
+            ("https", "https (env YT_PLAYER_VIDEO_PROTO='https')"))
+        self.assertEqual(
+            yt_core.resolve_video_proto(
+                both, env={yt_core.PREFER_HTTPS_ENV: "1"}),
+            ("https", "https (env YT_PLAYER_PREFER_HTTPS_VIDEO='1')"))
 
     def test_combined_only(self):
         info = {"formats": [_fmt(vcodec="avc1", acodec="mp4a",

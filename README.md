@@ -140,21 +140,31 @@ GUI不要部分（Shorts判定、RSSパース、履歴・設定、字幕パー�
 py -m unittest discover -s tests -v
 ```
 
-## 切り分け用の環境変数（映像プロトコル）
+## 映像プロトコル（既定は音声に自動で揃える）
 
-既定は従来どおり m3u8（HLS）映像を優先します。
-https（DASH）映像を試したいときだけ、PowerShell で
-1行の環境変数付きで起動してください。
+既定では、映像と音声のプロトコルが揃うように映像を自動で選びます。
+
+- 音声候補に m3u8（HLS）がある場合: 映像も m3u8 を優先
+- 音声候補が https（DASH）のみの場合: 映像も https を優先
+  （例: `614 m3u8_native` ではなく `248 https` / `251 https opus` に揃う）
+- 優先したプロトコルの映像が無い場合は、もう一方のプロトコルにフォールバックします。
+
+手動で固定したいとき（切り分け用）は、PowerShell で
+環境変数付きで起動してください。
 
 ```
 $env:YT_PLAYER_VIDEO_PROTO="https"; py -3.12 youtube_player.py
+$env:YT_PLAYER_VIDEO_PROTO="m3u8"; py -3.12 youtube_player.py
 ```
 
-- `YT_PLAYER_VIDEO_PROTO=https`: https 映像を優先（音声は従来どおり m3u8 優先）
-- 未設定 / `m3u8`: m3u8 映像を優先（既定）
+- `YT_PLAYER_VIDEO_PROTO=https`: 音声に m3u8 があっても https 映像を優先
+- `YT_PLAYER_VIDEO_PROTO=m3u8`: 音声が https のみでも m3u8 映像を優先
 - `YT_PLAYER_PREFER_HTTPS_VIDEO=1` でも https 優先
+- 未設定 / `auto`: 音声に合わせて自動で揃える（既定）
 - 解除: `Remove-Item Env:YT_PLAYER_VIDEO_PROTO`
 
 起動後のコンソールに `[yt-player] video proto pref:` と
 `[yt-player] video candidates:`（format_id / protocol / vcodec / height の先頭8件）が
 出るので、どれが選ばれたか確認できます。
+`video proto pref` は既定時 `auto -> https (audio has no m3u8)` /
+`auto -> m3u8`、明示指定時は `https (env YT_PLAYER_VIDEO_PROTO='https')` のように出ます。

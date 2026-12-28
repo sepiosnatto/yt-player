@@ -268,12 +268,14 @@ PREFER_HTTPS_ENV = "YT_PLAYER_PREFER_HTTPS_VIDEO"
 
 
 def video_proto_pref(env=None):
-    """映像プロトコルの優先設定を環境変数から読む（切り分け用）。
+    """映像プロトコルの明示設定を環境変数から読む。
 
-    YT_PLAYER_VIDEO_PROTO=https で https（DASH）映像を優先する。
-    m3u8 / 未設定なら従来どおり m3u8（HLS）優先。
-    YT_PLAYER_PREFER_HTTPS_VIDEO=1 でも https 優先にできる。
-    戻り値は "m3u8" か "https"。
+    YT_PLAYER_VIDEO_PROTO=https / m3u8 で明示指定できる。
+    YT_PLAYER_PREFER_HTTPS_VIDEO=1 は https 明示の別名。
+    未指定・知らない値のときは "auto"（既定）。
+    "auto" では音声候補に合わせて映像のプロトコルを自動で揃える
+    （音声に m3u8 があれば m3u8、無ければ https）。
+    戻り値は "auto" | "m3u8" | "https"。
     """
     if env is None:
         env = os.environ
@@ -285,7 +287,68 @@ def video_proto_pref(env=None):
     flag = (env.get(PREFER_HTTPS_ENV) or "").strip().lower()
     if flag in ("1", "true", "yes", "on"):
         return "https"
-    return "m3u8"
+    return "auto"
+
+
+def _audio_track_formats(info):
+    """プロトコル判定に使う音声側のフォーマットを返す。
+
+    音声単体（acodecあり・vcodecなし）があればそれを使い、
+    無ければ音声付きの一体型フォーマットを見る。
+    """
+    formats = [f for f in (info or {}).get("formats") or []
+               if f.get("acodec") not in (None, "none") and f.get("url")]
+    audio_only = [f for f in formats if f.get("vcodec") in (None, "none")]
+    return audio_only or formats
+
+
+def audio_has_m3u8(info):
+    """音声側の候補に m3u8（HLS）プロトコルのものがあるか。"""
+    return any("m3u8" in (f.get("protocol") or "")
+               for f in _audio_track_formats(info))
+
+
+def resolve_video_proto(info, pref=None, env=None):
+    """映像プロトコルの優先先と、ログ用の説明を返す。
+
+    pref が "auto"（または None で環境変数も未指定）のときは
+    音声側に合わせる: 音声に m3u8 があれば "m3u8"、
+    音声候補があって m3u8 が無ければ "https"。
+    音声側の候補が分からないときは従来どおり "m3u8"。
+    pref / 環境変数の明示指定は "auto" より優先する。
+    戻り値は (proto, desc)。proto は "m3u8" | "https"、
+    desc は "auto -> https (audio has no m3u8)" や
+    "https (env YT_PLAYER_VIDEO_PROTO='https')" のような表示用文字列。
+    """
+    explicit_arg = pref is not None
+    if pref is None:
+        pref = video_proto_pref(env)
+    p = str(pref).strip().lower()
+    if p in ("https", "http", "dash"):
+        proto = "https"
+    elif p in ("m3u8", "hls"):
+        proto = "m3u8"
+    else:
+        audio_formats = _audio_track_formats(info)
+        if not audio_formats:
+            return "m3u8", "auto -> m3u8 (no audio candidates)"
+        if any("m3u8" in (f.get("protocol") or "") for f in audio_formats):
+            return "m3u8", "auto -> m3u8"
+        return "https", "auto -> https (audio has no m3u8)"
+    if explicit_arg:
+        source = "explicit"
+    else:
+        if env is None:
+            env = os.environ
+        raw_proto = (env.get(VIDEO_PROTO_ENV) or "").strip()
+        raw_flag = (env.get(PREFER_HTTPS_ENV) or "").strip()
+        if raw_proto:
+            source = f"env {VIDEO_PROTO_ENV}={raw_proto!r}"
+        elif raw_flag:
+            source = f"env {PREFER_HTTPS_ENV}={raw_flag!r}"
+        else:
+            source = "explicit"
+    return proto, f"{proto} ({source})"
 
 
 def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
@@ -294,14 +357,15 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
     戻り値: (video_format, audio_format) 。一体型しかなければ
     (combined_format, None)。ライブ等でformatsが無い場合は (None, None)
     で、呼び出し側は info["url"] をそのまま使う。
-    video_proto は映像のプロトコル優先（"m3u8" | "https"）。
-    None なら環境変数から決める（既定は "m3u8"）。
+    video_proto は映像のプロトコル優先（"m3u8" | "https" | "auto"）。
+    None なら環境変数から決める。既定（"auto"）は音声候補に合わせて
+    映像と音声のプロトコルを揃える（音声が https のみなら映像も https）。
+    指定したプロトコルの映像が無ければ、もう一方のプロトコルも許容する。
     """
     formats = info.get("formats") or []
     rank = _CODEC_RANK.get(codec_pref, _CODEC_RANK["vp9"])
-    if video_proto is None:
-        video_proto = video_proto_pref()
-    prefer_https = str(video_proto).strip().lower() in ("https", "http", "dash")
+    video_proto_eff, _proto_desc = resolve_video_proto(info, video_proto)
+    prefer_https = video_proto_eff == "https"
 
     videos = [f for f in formats
               if f.get("vcodec") not in (None, "none") and f.get("url")]
@@ -316,9 +380,9 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
         over = 1 if height > quality_cap else 0
         # 上限以下では高い方、上限超えしかなければ低い方を優先
         height_score = -height if not over else height
-        # 既定は m3u8（HLS）をhttps（DASH）より優先する。https形式は
-        # 同じ場所で止まりシークも戻る実機報告があったため。
-        # YT_PLAYER_VIDEO_PROTO=https のときだけ https 映像を優先する
+        # 優先プロトコル側を0、もう一方を1にする（もう一方も候補に残る）。
+        # 自動（auto）では音声側に合わせ、音声にm3u8があればm3u8優先、
+        # 音声がhttpsのみならhttps優先になる。
         is_m3u8 = "m3u8" in (f.get("protocol") or "")
         proto = (1 if is_m3u8 else 0) if prefer_https else (0 if is_m3u8 else 1)
         return (over, height_score,
