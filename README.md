@@ -134,6 +134,16 @@ InnerTube（おすすめ・登録・高評価など）の両方に使います�
 - 履歴・設定・登録チャンネル・Cookieは `data/` フォルダに
   保存されます。
 
+## 環境変数
+
+- `YT_PLAYER_CLIENT`（任意）: yt-dlp の `youtube:player_client` を
+  指定します。未指定時は yt-dlp の既定のままです。
+  PowerShell の例: `$env:YT_PLAYER_CLIENT = "tv_downgraded"` と設定してから
+  `py youtube_player.py` で起動。カンマ区切りで複数も指定できます
+  （例: `web,tv`）。解除は `Remove-Item Env:YT_PLAYER_CLIENT`。
+  指定時は起動ログに `[yt-player] player_client: tv_downgraded` と出ます。
+  Cookieなしリトライ時は従来どおり `extractor_args` を外して取り直します。
+
 ## テスト
 
 GUI不要部分（Shorts判定、RSSパース、履歴・設定、字幕パース、

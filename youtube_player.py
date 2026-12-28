@@ -160,6 +160,15 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # （付けるとPremium形式が消えるため。判定はyt_core側）
         opts["extractor_args"] = {
             "youtube": {"use_ad_playback_context": ["true"]}}
+    if not flat:
+        # 環境変数 YT_PLAYER_CLIENT があれば youtube:player_client を絞る
+        # （use_ad_playback_context とは同居させる）。未指定時は既定のまま。
+        player_clients = yt_core.player_clients_pref()
+        if player_clients:
+            opts.setdefault("extractor_args", {}).setdefault(
+                "youtube", {})["player_client"] = player_clients
+            print("[yt-player] player_client:",
+                  ",".join(player_clients), flush=True)
 
     def _attach_timing(obj, elapsed, retried, retry_elapsed, retry_failed):
         """計測用の所要秒数を返す辞書へ添える（型は辞書のまま）。

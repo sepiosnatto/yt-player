@@ -354,6 +354,23 @@ def resolve_video_proto(info, pref=None, env=None):
     return proto, f"{proto} ({source})"
 
 
+PLAYER_CLIENT_ENV = "YT_PLAYER_CLIENT"
+
+
+def player_clients_pref(env=None):
+    """yt-dlp の youtube:player_client を環境変数から読む。
+
+    YT_PLAYER_CLIENT=tv_downgraded のように1つ、または
+    YT_PLAYER_CLIENT=web,tv のようにカンマ区切りで複数指定できる。
+    各項目は前後の空白を除き、空の項目は捨てる。
+    未指定・空のときは []（yt-dlp の既定のままにする）。
+    """
+    if env is None:
+        env = os.environ
+    raw = env.get(PLAYER_CLIENT_ENV) or ""
+    return [c.strip() for c in str(raw).split(",") if c.strip()]
+
+
 def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
     """yt-dlpのinfoから映像・音声フォーマットを選ぶ。
 

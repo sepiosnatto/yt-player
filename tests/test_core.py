@@ -13,6 +13,34 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import yt_core  # noqa: E402
 
 
+class PlayerClientsPrefTest(unittest.TestCase):
+    def test_unset_and_empty(self):
+        self.assertEqual(yt_core.player_clients_pref({}), [])
+        self.assertEqual(yt_core.player_clients_pref(
+            {yt_core.PLAYER_CLIENT_ENV: ""}), [])
+        self.assertEqual(yt_core.player_clients_pref(
+            {yt_core.PLAYER_CLIENT_ENV: "   "}), [])
+
+    def test_single(self):
+        self.assertEqual(yt_core.player_clients_pref(
+            {yt_core.PLAYER_CLIENT_ENV: "tv_downgraded"}),
+            ["tv_downgraded"])
+        self.assertEqual(yt_core.player_clients_pref(
+            {yt_core.PLAYER_CLIENT_ENV: " web "}), ["web"])
+
+    def test_multiple_comma_with_spaces(self):
+        self.assertEqual(yt_core.player_clients_pref(
+            {yt_core.PLAYER_CLIENT_ENV: "web, tv , android_vr,"}),
+            ["web", "tv", "android_vr"])
+
+    def test_reads_os_environ_when_env_omitted(self):
+        with mock.patch.dict(os.environ, {yt_core.PLAYER_CLIENT_ENV: "web"}):
+            self.assertEqual(yt_core.player_clients_pref(), ["web"])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(yt_core.PLAYER_CLIENT_ENV, None)
+            self.assertEqual(yt_core.player_clients_pref(), [])
+
+
 class TestShorts(unittest.TestCase):
     def test_shorts_url(self):
         self.assertTrue(yt_core.is_shorts_entry(
