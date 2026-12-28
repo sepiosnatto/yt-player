@@ -1453,8 +1453,9 @@ class MainWindow(QMainWindow):
                 stream_lavf_o=_STREAM_LAVF_RECONNECT,
                 demuxer_lavf_o="max_reload=1000",
                 # 止まる原因の切り分け用にmpvのログをコンソールへ出す
+                # （既定は info。YT_PLAYER_MPV_LOGLEVEL=v 等で詳細にできる）
                 log_handler=_mpv_log,
-                loglevel="info",
+                loglevel=yt_core.mpv_loglevel(),
             )
         except Exception as e:  # noqa: BLE001
             self._mpv_error(
@@ -1497,12 +1498,29 @@ class MainWindow(QMainWindow):
                     "title": tr.get("title"),
                     "external": tr.get("external"),
                 })
+        cache_state = None
+        try:
+            raw_cache_state = self.player.demuxer_cache_state
+        except Exception:  # noqa: BLE001
+            raw_cache_state = None
+        # 数値・bool のみを安全に抜く（URLやCookie等の文字列は出さない）
+        try:
+            cache_state = yt_core.extract_mpv_cache_diag(raw_cache_state)
+        except Exception:  # noqa: BLE001
+            cache_state = None
         return {
             "paused_for_cache": _get("paused_for_cache"),
             "core_idle": _get("core_idle"),
             "eof_reached": _get("eof_reached"),
             "cache_dur": _get("demuxer_cache_duration"),
             "tracks": tracks,
+            # 通信停止かデコード詰まりかの切り分け用（追加）
+            "cache_speed": _get("cache_speed"),
+            "video_codec": _get("video_codec"),
+            "audio_codec": _get("audio_codec"),
+            "pause": _get("pause"),
+            "demuxer_via_network": _get("demuxer_via_network"),
+            "demuxer_cache_state": cache_state,
         }
 
     def _mpv_error(self, message):
@@ -2508,6 +2526,19 @@ class MainWindow(QMainWindow):
               f"eof_reached={diag['eof_reached']}",
               f"cache_dur={diag['cache_dur']}")
         print("[yt-player] mpv tracks:", diag["tracks"])
+        cd = diag.get("demuxer_cache_state") or {}
+        print("[yt-player] mpv diag2:",
+              f"pause={diag['pause']}",
+              f"cache_speed={diag['cache_speed']}",
+              f"raw_input_rate={cd.get('raw_input_rate')}",
+              f"fw_bytes={cd.get('fw_bytes')}",
+              f"underrun={cd.get('underrun')}",
+              f"eof={cd.get('eof')}",
+              f"cache_end={cd.get('cache_end')}",
+              f"reader_pts={cd.get('reader_pts')}",
+              f"video_codec={diag['video_codec']}",
+              f"audio_codec={diag['audio_codec']}",
+              f"net={diag['demuxer_via_network']}")
         # 開始直後（数秒以内）なら頭から再生し直す。
         # 続きから再生の保留中シークがあればそれは残す。
         if pos > 3.0:

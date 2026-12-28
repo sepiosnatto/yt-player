@@ -753,6 +753,58 @@ def format_ytdl_log_line(elapsed, delta, level, message, max_len=200):
     return (f"[yt-player] ydl {elapsed:.2f}s (+{delta:.2f}s){tag}: {text}")
 
 
+# ------------------------------------------------------------ mpv診断ログ
+
+MPV_LOGLEVEL_ENV = "YT_PLAYER_MPV_LOGLEVEL"
+
+# demuxer_cache_state から抜く項目（出力名, mpv側のキー）。
+# 数値・bool のみを出し、URL・Cookie等の文字列は絶対に出さない。
+_MPV_CACHE_DIAG_KEYS = (
+    ("raw_input_rate", "raw-input-rate"),
+    ("fw_bytes", "fw-bytes"),
+    ("underrun", "underrun"),
+    ("eof", "eof"),
+    ("cache_end", "cache-end"),
+    ("reader_pts", "reader-pts"),
+)
+
+
+def mpv_loglevel(env=None):
+    """mpv の loglevel を環境変数 YT_PLAYER_MPV_LOGLEVEL から読む。
+
+    未設定・空文字・空白のみなら "info"（既定）。
+    指定があれば（例: "v"）その値をそのまま使う。
+    """
+    if env is None:
+        env = os.environ
+    raw = env.get(MPV_LOGLEVEL_ENV)
+    if raw is None:
+        return "info"
+    text = str(raw).strip()
+    return text or "info"
+
+
+def extract_mpv_cache_diag(state):
+    """mpv の demuxer_cache_state から数値・bool のみを安全に抜き出す。
+
+    返り値は固定キーの辞書。読めない項目・辞書でない場合は None。
+    文字列（URLやCookieを含みうる）は値の型で弾き、絶対に返さない。
+    """
+    out = {key: None for key, _ in _MPV_CACHE_DIAG_KEYS}
+    if not isinstance(state, dict):
+        return out
+    for key, src in _MPV_CACHE_DIAG_KEYS:
+        try:
+            val = state.get(src)
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(val, bool):
+            out[key] = val
+        elif isinstance(val, (int, float)) and math.isfinite(val):
+            out[key] = val
+    return out
+
+
 def build_edl(video_url, audio_url):
     """映像・音声別ストリームをmpvへ渡すEDL URLを組み立てる。
 

@@ -147,6 +147,12 @@ InnerTube（おすすめ・登録・高評価など）の両方に使います�
   解除は `Remove-Item Env:YT_PLAYER_CLIENT`（解除すると既定の
   `tv_downgraded` に戻ります）。
   Cookieなしリトライ時は従来どおり `extractor_args` を外して取り直します。
+- `YT_PLAYER_MPV_LOGLEVEL`（任意）: mpv の loglevel を指定します。
+  既定は `info` のままです。原因調査で詳細ログを見たいときは
+  PowerShell で `$env:YT_PLAYER_MPV_LOGLEVEL = "v"` にしてから
+  `py youtube_player.py` で起動します（解除は
+  `Remove-Item Env:YT_PLAYER_MPV_LOGLEVEL`）。通常時の音声切り替えでは
+  環境変数なしでも `[yt-player] mpv diag2:` 行が出ます。
 
 ## テスト
 

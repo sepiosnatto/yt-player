@@ -1076,3 +1076,67 @@ class YtdlTimingLogTest(unittest.TestCase):
         self.assertEqual(
             err, "[yt-player] ydl 0.96s (+0.02s) ERROR: [youtube] abc: Sign in")
         self.assertNotIn("ERROR: ERROR", err)
+
+
+class MpvDiagTest(unittest.TestCase):
+    def test_extract_cache_diag_keeps_numbers_and_bools(self):
+        state = {
+            "raw-input-rate": 12345,
+            "fw-bytes": 4096,
+            "underrun": True,
+            "eof": False,
+            "cache-end": 12.5,
+            "reader-pts": 3.25,
+            # 以下は出してはいけない（文字列・未知キー）
+            "cache-start": 1.0,
+            "url": "https://example.com/video?sig=secret",
+            "filename": "C:\\Users\\natto\\secret.txt",
+        }
+        got = yt_core.extract_mpv_cache_diag(state)
+        self.assertEqual(got, {
+            "raw_input_rate": 12345,
+            "fw_bytes": 4096,
+            "underrun": True,
+            "eof": False,
+            "cache_end": 12.5,
+            "reader_pts": 3.25,
+        })
+        self.assertNotIn("example.com", repr(got))
+        self.assertNotIn("secret", repr(got))
+
+    def test_extract_cache_diag_drops_string_values(self):
+        state = {
+            "raw-input-rate": "12345",
+            "fw-bytes": "https://example.com/?token=abc",
+            "underrun": "yes",
+            "eof": None,
+            "cache-end": float("nan"),
+            "reader-pts": float("inf"),
+        }
+        got = yt_core.extract_mpv_cache_diag(state)
+        self.assertEqual(got, {
+            "raw_input_rate": None,
+            "fw_bytes": None,
+            "underrun": None,
+            "eof": None,
+            "cache_end": None,
+            "reader_pts": None,
+        })
+
+    def test_extract_cache_diag_handles_non_dict(self):
+        for bad in (None, "text", [], 5):
+            got = yt_core.extract_mpv_cache_diag(bad)
+            self.assertEqual(set(got.keys()), {
+                "raw_input_rate", "fw_bytes", "underrun", "eof",
+                "cache_end", "reader_pts",
+            })
+            self.assertTrue(all(v is None for v in got.values()))
+
+    def test_mpv_loglevel_defaults_to_info(self):
+        self.assertEqual(yt_core.mpv_loglevel({}), "info")
+        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": ""}), "info")
+        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": "  "}), "info")
+        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": "v"}), "v")
+        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": " debug "}), "debug")
+        with mock.patch.dict(os.environ, {"YT_PLAYER_MPV_LOGLEVEL": "v"}):
+            self.assertEqual(yt_core.mpv_loglevel(), "v")
