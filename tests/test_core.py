@@ -983,6 +983,60 @@ class AudioStalledTest(unittest.TestCase):
         self.assertFalse(yt_core.is_audio_stalled("bad"))
 
 
+class ThrottledTest(unittest.TestCase):
+    def test_threshold_constant(self):
+        self.assertEqual(yt_core.THROTTLE_SPEED_BPS, 50_000)
+
+    def test_real_log_values_are_throttled(self):
+        # 実機ログ: 14875 / 19831 B/s の極低速
+        self.assertTrue(yt_core.is_throttled(14875, 14875))
+        self.assertTrue(yt_core.is_throttled(19831, 19831))
+        self.assertTrue(yt_core.is_throttled(14875, 19831))
+
+    def test_both_none_is_false(self):
+        self.assertFalse(yt_core.is_throttled())
+        self.assertFalse(yt_core.is_throttled(None, None))
+
+    def test_one_valid_low_is_true(self):
+        self.assertTrue(yt_core.is_throttled(14875, None))
+        self.assertTrue(yt_core.is_throttled(None, 14875))
+        self.assertTrue(yt_core.is_throttled(0, None))
+        self.assertTrue(yt_core.is_throttled(None, 0))
+
+    def test_one_high_is_false(self):
+        self.assertFalse(yt_core.is_throttled(14875, 60000))
+        self.assertFalse(yt_core.is_throttled(60000, 14875))
+        self.assertFalse(yt_core.is_throttled(60000, None))
+        self.assertFalse(yt_core.is_throttled(None, 60000))
+
+    def test_boundary_50000_is_false(self):
+        self.assertFalse(yt_core.is_throttled(50000, 50000))
+        self.assertFalse(yt_core.is_throttled(50000, None))
+        self.assertTrue(yt_core.is_throttled(49999.9, 49999.9))
+
+    def test_custom_threshold(self):
+        self.assertTrue(yt_core.is_throttled(
+            14875, None, threshold_bps=20000))
+        self.assertFalse(yt_core.is_throttled(
+            14875, None, threshold_bps=10000))
+
+    def test_negative_nan_bool_and_non_numeric_ignored(self):
+        # bool は数値扱いしない（True=1 で誤検知しない）
+        self.assertFalse(yt_core.is_throttled(True, None))
+        self.assertFalse(yt_core.is_throttled(False, None))
+        self.assertFalse(yt_core.is_throttled(True, True))
+        # 負値・NaN・inf は無視（片方が有効な低速なら True）
+        self.assertFalse(yt_core.is_throttled(-1, None))
+        self.assertFalse(yt_core.is_throttled(float("nan"), None))
+        self.assertFalse(yt_core.is_throttled(float("inf"), None))
+        self.assertTrue(yt_core.is_throttled(-1, 14875))
+        self.assertTrue(yt_core.is_throttled(float("nan"), 14875))
+        self.assertTrue(yt_core.is_throttled(True, 14875))
+        # 文字列など非数値は無視
+        self.assertFalse(yt_core.is_throttled("14875", None))
+        self.assertTrue(yt_core.is_throttled("14875", 14875))
+
+
 class YtdlTimingLogTest(unittest.TestCase):
     def test_enabled_default_and_env_off(self):
         self.assertTrue(yt_core.ytdl_timing_enabled(None))

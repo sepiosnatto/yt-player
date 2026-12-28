@@ -141,7 +141,7 @@ class YtdlTimingLogger:
 
 
 def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
-                use_ad_context=False):
+                use_ad_context=False, player_clients=None):
     import yt_dlp
     opts = {
         "quiet": True,
@@ -164,7 +164,11 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # 通常再生は youtube:player_client を既定で tv_downgraded に絞る
         # （use_ad_playback_context とは同居させる）。
         # 環境変数 YT_PLAYER_CLIENT=default/auto/空文字で yt-dlp 既定に戻せる。
-        player_clients = yt_core.player_clients_pref()
+        # 引数 player_clients が None なら環境変数／既定値に従う。
+        # [] を渡すと player_client を付けず yt-dlp 既定で取得する
+        # （スロットリング時の再取得フォールバック用）。
+        if player_clients is None:
+            player_clients = yt_core.player_clients_pref()
         if player_clients:
             opts.setdefault("extractor_args", {}).setdefault(
                 "youtube", {})["player_client"] = player_clients
@@ -1235,6 +1239,8 @@ class MainWindow(QMainWindow):
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
         self._audio_403_last_switch = 0.0
+        # 極低速スロットリング検知時のURL再取得は1再生につき1回だけ
+        self._throttle_retry_done = False
         self._play_token = 0
         self._waiting_playback = False
         # クリックから再生開始までの計測（[yt-player] timing: ログ用）
@@ -1829,6 +1835,8 @@ class MainWindow(QMainWindow):
             self._known_duration = max(
                 self._known_duration, float(hist.get("duration") or 0))
         self.pending_seek = 0.0
+        # 再生を開始するたびに、スロットリング再取得の1回制限をリセット
+        self._throttle_retry_done = False
         if resume and entry.get("id"):
             self.pending_seek = yt_core.resume_position(
                 self.history.get(entry["id"]))
@@ -2441,19 +2449,29 @@ class MainWindow(QMainWindow):
         stalled = yt_core.is_audio_stalled(
             now - self._last_pos_time, paused=paused,
             paused_for_cache=paused_for_cache)
-        if (self._current_target
-                and self._audio_candidate_index + 1
-                < len(self._audio_candidates)
-                and (stalled or pos > self._audio_retry_pos + 4)):
-            try:
-                audio_codec = self.player.audio_codec
-            except Exception:  # noqa: BLE001
-                audio_codec = None
-            if stalled or not audio_codec:
-                reason = "stalled" if stalled else "no_codec"
-                if self._switch_audio_candidate(
-                        reason, stalled=stalled, pos=pos, now=now):
-                    return
+        if self._current_target:
+            # 極低速スロットリング（通信速度が50KB/s未満）なら、音声候補の
+            # 切り替えより前に、URLを別条件で1回だけ取り直して復旧を試す。
+            # 音声候補が残り0個でも試せるよう、候補数とは別に判定する。
+            if stalled and not self._throttle_retry_done:
+                diag = self._mpv_diag()
+                cd = diag.get("demuxer_cache_state") or {}
+                if yt_core.is_throttled(
+                        diag.get("cache_speed"), cd.get("raw_input_rate")):
+                    if self._retry_for_throttle(pos, diag):
+                        return
+            if (self._audio_candidate_index + 1
+                    < len(self._audio_candidates)
+                    and (stalled or pos > self._audio_retry_pos + 4)):
+                try:
+                    audio_codec = self.player.audio_codec
+                except Exception:  # noqa: BLE001
+                    audio_codec = None
+                if stalled or not audio_codec:
+                    reason = "stalled" if stalled else "no_codec"
+                    if self._switch_audio_candidate(
+                            reason, stalled=stalled, pos=pos, now=now):
+                        return
         is_live = bool(self.current_info.get("is_live"))
         seekable = True
         try:
@@ -2484,6 +2502,67 @@ class MainWindow(QMainWindow):
         if self._pos_save_counter >= 20:
             self._pos_save_counter = 0
             self._save_position()
+
+    # ---- 極低速スロットリング時の自動復旧
+    def _retry_for_throttle(self, pos, diag=None):
+        """極低速スロットリングを検知したら、URLを1回だけ別条件で取り直す。
+
+        今の _play_token を引き継ぐので、取得中にユーザーが別動画をクリック
+        しても on_resolved 側の token 不一致で安全に破棄される。
+        1再生につき最大1回（_throttle_retry_done）に制限する。
+        URL・Cookie等の機密はログに出さない。
+        """
+        if self.player is None or self.current_info is None:
+            return False
+        if self._throttle_retry_done:
+            return False
+        url = None
+        entry = self.current_entry or {}
+        if entry.get("url"):
+            url = entry["url"]
+        elif entry.get("id"):
+            url = f"https://www.youtube.com/watch?v={entry['id']}"
+        else:
+            info = self.current_info or {}
+            url = info.get("webpage_url") or info.get("original_url")
+        if not url:
+            return False
+        self._throttle_retry_done = True
+        diag = diag or {}
+        cd = diag.get("demuxer_cache_state") or {}
+        print("[yt-player] throttle detected:",
+              f"cache_speed={diag.get('cache_speed')}",
+              f"raw_input_rate={cd.get('raw_input_rate')}",
+              f"pos={pos:.2f}",
+              "-> re-extracting URL (fallback)", flush=True)
+        self.status_label.setText("低速のためストリームを取り直しています…")
+        if pos > 3.0:
+            self.pending_seek = pos
+        token = self._play_token
+
+        def done(info):
+            if token != self._play_token:
+                return
+            # 既存の on_resolved の流れで再生を再開する。
+            # on_resolved は _throttle_retry_done を戻さない（1回制限を維持）。
+            self.on_resolved(info, token)
+
+        def failed(_msg):
+            if token != self._play_token:
+                return
+            # 失敗しても元のプレーヤーはそのまま。次tick以降は通常の
+            # 音声候補切り替えにフォールバックする。
+            self.status_label.setText(
+                "ストリームの再取得に失敗しました。")
+
+        self.run_worker(
+            lambda: ydl_extract(
+                url,
+                cookiefile=None,
+                use_ad_context=False,
+                player_clients=[]),
+            done, failed)
+        return True
 
     # ---- 音声候補の切り替え（403 / 停止 / コーデック未取得）
     def _switch_audio_candidate(self, reason, stalled=False, pos=None,

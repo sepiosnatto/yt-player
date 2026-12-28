@@ -554,6 +554,39 @@ def needs_cookieless_retry(info):
     return not has_playable_formats(info)
 
 
+# 極低速スロットリング判定のしきい値（バイト/秒）。
+# 実機ログで 14875 / 19831 B/s まで絞られていたため、50 KB/s 未満を
+# 「音声URLの差し替えでは直らない極低速」とみなす。
+THROTTLE_SPEED_BPS = 50_000
+
+
+def is_throttled(cache_speed=None, raw_input_rate=None,
+                 threshold_bps=THROTTLE_SPEED_BPS):
+    """mpvの通信速度から、極低速スロットリング状態かを判定する。
+
+    cache_speed と raw_input_rate のうち、bool でない有限の数値
+    （0 以上）だけを使う。有効な値が1つも無ければ False（不明時は誤判定しない）。
+    有効な値がすべて threshold_bps 未満なら True、1つでも以上なら False。
+    例: 14875 / 19831 は True（両方50KB/s未満）、0 も超低速として True。
+    """
+    valid = []
+    for value in (cache_speed, raw_input_rate):
+        if isinstance(value, bool):
+            continue
+        if not isinstance(value, (int, float)):
+            continue
+        if not math.isfinite(value) or value < 0:
+            continue
+        valid.append(value)
+    if not valid:
+        return False
+    try:
+        threshold = float(threshold_bps)
+    except (TypeError, ValueError):
+        threshold = float(THROTTLE_SPEED_BPS)
+    return all(value < threshold for value in valid)
+
+
 def is_audio_stalled(elapsed, paused=False, paused_for_cache=False,
                      stall_secs=6.0, cache_stall_secs=20.0):
     """再生位置が進まない時間から、音声URLが死んだとみなすか判定する。
