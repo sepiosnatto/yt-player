@@ -913,3 +913,134 @@ class CommentParseTest(unittest.TestCase):
             "continuationItemRenderer": {"continuationEndpoint": {
                 "continuationCommand": {"token": "SORT"}}}}}}
         self.assertIsNone(yt_core.parse_comments(data)["continuation"])
+
+
+class AudioStalledTest(unittest.TestCase):
+    def test_normal_stall_after_6s(self):
+        self.assertFalse(yt_core.is_audio_stalled(5.9))
+        self.assertFalse(yt_core.is_audio_stalled(6.0))
+        self.assertTrue(yt_core.is_audio_stalled(6.1))
+        self.assertTrue(yt_core.is_audio_stalled(100))
+
+    def test_paused_never_stalled(self):
+        self.assertFalse(yt_core.is_audio_stalled(5.0, paused=True))
+        self.assertFalse(yt_core.is_audio_stalled(999, paused=True))
+        self.assertFalse(yt_core.is_audio_stalled(
+            999, paused=True, paused_for_cache=True))
+
+    def test_paused_for_cache_waits_until_20s(self):
+        # バッファリング待ちは6秒では切らず、20秒を超えたときだけ切る
+        self.assertFalse(yt_core.is_audio_stalled(
+            6.1, paused_for_cache=True))
+        self.assertFalse(yt_core.is_audio_stalled(
+            19.9, paused_for_cache=True))
+        self.assertFalse(yt_core.is_audio_stalled(
+            20.0, paused_for_cache=True))
+        self.assertTrue(yt_core.is_audio_stalled(
+            20.1, paused_for_cache=True))
+
+    def test_custom_thresholds(self):
+        self.assertFalse(yt_core.is_audio_stalled(
+            3.9, paused_for_cache=True, cache_stall_secs=4.0))
+        self.assertTrue(yt_core.is_audio_stalled(
+            4.1, paused_for_cache=True, cache_stall_secs=4.0))
+        self.assertTrue(yt_core.is_audio_stalled(3.1, stall_secs=3.0))
+
+    def test_bad_elapsed_is_false(self):
+        self.assertFalse(yt_core.is_audio_stalled(None))
+        self.assertFalse(yt_core.is_audio_stalled("bad"))
+
+
+class YtdlTimingLogTest(unittest.TestCase):
+    def test_enabled_default_and_env_off(self):
+        self.assertTrue(yt_core.ytdl_timing_enabled(None))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(yt_core.YTDL_TIMING_ENV, None)
+            self.assertTrue(yt_core.ytdl_timing_enabled())
+        for v in ("0", "false", "OFF", " no "):
+            self.assertFalse(yt_core.ytdl_timing_enabled(v))
+        for v in ("1", "true", "on", "yes", ""):
+            self.assertTrue(yt_core.ytdl_timing_enabled(v))
+
+    def test_mask_url_and_secrets(self):
+        line = ("[youtube] Extracting URL: "
+                "https://www.youtube.com/watch?v=abc123&sig=SECRETSIG")
+        masked = yt_core.mask_ytdl_log_text(line)
+        self.assertIn("<url>", masked)
+        self.assertNotIn("SECRETSIG", masked)
+        self.assertNotIn("https://", masked)
+
+        for secret in ("sig=AAAA", "signature=BBBB", "lsig=CCCC",
+                       "n=DDDD", "token=EEEE", "pot=FFFF"):
+            out = yt_core.mask_ytdl_log_text(f"some message {secret}&x=1")
+            self.assertNotIn(secret.split("=")[1], out)
+            self.assertIn("<redacted>", out)
+
+    def test_mask_proxy_credentials_and_long_token(self):
+        out = yt_core.mask_ytdl_log_text(
+            "Proxy map: //user:pass@127.0.0.1:8080")
+        self.assertNotIn("pass", out)
+        long_tok = "A" * 80
+        out = yt_core.mask_ytdl_log_text(f"challenge {long_tok} done")
+        self.assertNotIn(long_tok, out)
+        self.assertIn("<redacted>", out)
+
+    def test_mask_cookie_header_whole(self):
+        out = yt_core.mask_ytdl_log_text(
+            "Cookie: SID=abc123; HSID=def456; SSID=ghi789")
+        self.assertNotIn("abc123", out)
+        self.assertNotIn("def456", out)
+        self.assertNotIn("ghi789", out)
+        self.assertIn("<redacted>", out)
+
+    def test_mask_truncates_and_never_raises(self):
+        out = yt_core.mask_ytdl_log_text("ab cd " * 100, max_len=50)
+        self.assertLessEqual(len(out), 50)
+        self.assertTrue(out.endswith("…"))
+        self.assertEqual(yt_core.mask_ytdl_log_text(None), "None")
+
+    def test_should_log_filters_noise(self):
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "debug", "[debug] params: {'quiet': True}"))
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "debug", "[debug] Proxy map: {'pickle_forward': '...'}"))
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "debug", "[debug] Encodings: locale UTF-8"))
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "debug", "[debug] Loaded 1744 extractors"))
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "error", '  File "/x/common.py", line 764, in extract'))
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "error", "    ie_result = self._real_extract(url)"))
+        self.assertFalse(yt_core.should_log_ytdl_line(
+            "debug", "    ^^^^^^"))
+
+    def test_should_log_keeps_stages_and_warnings(self):
+        self.assertTrue(yt_core.should_log_ytdl_line(
+            "debug", "[youtube] aqz-KE-bpKQ: Downloading webpage"))
+        self.assertTrue(yt_core.should_log_ytdl_line(
+            "debug", "[debug] [youtube] Downloading player e03ac44d"))
+        self.assertTrue(yt_core.should_log_ytdl_line(
+            "debug", "[debug] [youtube] [jsc] JS Challenge Providers: deno"))
+        self.assertTrue(yt_core.should_log_ytdl_line(
+            "warning", "[youtube] No supported JavaScript runtime"))
+        self.assertTrue(yt_core.should_log_ytdl_line(
+            "error", "ERROR: [youtube] aqz-KE-bpKQ: Sign in to confirm"))
+
+    def test_format_line(self):
+        line = yt_core.format_ytdl_log_line(
+            0.42, 0.41, "debug", "[youtube] Downloading webpage")
+        self.assertEqual(
+            line, "[yt-player] ydl 0.42s (+0.41s): [youtube] Downloading webpage")
+        warn = yt_core.format_ytdl_log_line(
+            1.85, 1.43, "warning", "WARN https://example.com/x?sig=abc")
+        self.assertIn("1.85s (+1.43s) WARNING:", warn)
+        self.assertNotIn("example.com", warn)
+        self.assertNotIn("abc", warn)
+        self.assertEqual(
+            yt_core.format_ytdl_log_line(0.1, 0.1, "debug", ""), "")
+        err = yt_core.format_ytdl_log_line(
+            0.96, 0.02, "error", "ERROR: [youtube] abc: Sign in")
+        self.assertEqual(
+            err, "[yt-player] ydl 0.96s (+0.02s) ERROR: [youtube] abc: Sign in")
+        self.assertNotIn("ERROR: ERROR", err)

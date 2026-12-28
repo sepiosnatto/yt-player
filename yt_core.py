@@ -526,6 +526,28 @@ def needs_cookieless_retry(info):
     return not has_playable_formats(info)
 
 
+def is_audio_stalled(elapsed, paused=False, paused_for_cache=False,
+                     stall_secs=6.0, cache_stall_secs=20.0):
+    """再生位置が進まない時間から、音声URLが死んだとみなすか判定する。
+
+    - paused（一時停止）中は止まっていても切り替えない。
+    - paused_for_cache（バッファリング待ち）中は、単なる読み込み待ちを
+      音声URLの死亡と誤判定しないよう、cache_stall_secs（既定20秒）を
+      超えて進まない場合だけ True にする。
+    - それ以外は従来どおり stall_secs（既定6秒）を超えたら True。
+    時間は秒（float可）。数値として読めない elapsed は False 扱い。
+    """
+    try:
+        elapsed = float(elapsed)
+    except (TypeError, ValueError):
+        return False
+    if paused:
+        return False
+    if paused_for_cache:
+        return elapsed > cache_stall_secs
+    return elapsed > stall_secs
+
+
 def min_available_at_seconds(info, now=None):
     """再生可能な全フォーマットの中で最も早い available_at が今から何秒後か。
 
@@ -562,6 +584,145 @@ def min_available_at_seconds(info, now=None):
     if earliest is None:
         return None, 0
     return earliest - now, count
+
+
+# ---------------------------------------------------------------- yt-dlp工程ログ
+
+YTDL_TIMING_ENV = "YT_PLAYER_DEBUG_YTDLP_TIMING"
+
+# ログ行から消す機密・長大な値。
+# URLは全体を <url> に置き換える（クエリの q= や署名、プロキシの
+# user:pass@ もまとめて消える）。
+_YTDL_LOG_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_YTDL_LOG_PROXY_CRED_RE = re.compile(r"//[^/\s:@]+:[^/\s@]+@")
+# Cookie / Authorization 等のヘッダは行の残りを丸ごと隠す
+_YTDL_LOG_HEADER_SECRET_RE = re.compile(
+    r"(?i)\b(set-cookie|cookie|authorization)\s*:\s*.*$")
+_YTDL_LOG_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"(sig|signature|lsig|sigfunc|n|token|access_token|refresh_token|"
+    r"id_token|pot|po_token|cookie|authorization|set-cookie|"
+    r"cpn|sts|sid|sparams|password|passwd)"
+    r"\s*[=:]\s*([^\s&;'\"]+)")
+# 長い不透明トークン（署名・nチャレンジ等の値）は種類を問わず隠す
+_YTDL_LOG_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{64,}={0,2}")
+
+# 工程ログとして出さないノイズ（環境ダンプやtraceback等）
+_YTDL_LOG_NOISE_RES = (
+    re.compile(r"\[debug\]\s*params:", re.IGNORECASE),
+    re.compile(r"\[debug\]\s*Proxy map:", re.IGNORECASE),
+    re.compile(r"\[debug\]\s*(Encodings|Python \d|exe versions|Optional "
+               r"libraries|Request Handlers|Plugin directories|"
+               r"Loaded \d+ extractors|yt-dlp version)", re.IGNORECASE),
+    re.compile(r'^\s*File "'),
+    re.compile(r"^(Traceback\b|During handling\b|The above exception\b)"),
+    re.compile(r"^[\s\^~]+$"),
+)
+
+# 工程が分かる行を拾うキーワード（debug/info向け）
+_YTDL_LOG_INTEREST_RE = re.compile(
+    r"(?i)(\[youtube\]|downloading|extracting|solving|deno|decrypt|"
+    r"cache|player|challenge|js runtime|\[jsc\]|\[pot\]|po token|"
+    r"webpage|api json|manifest|signature|nsig)")
+
+
+def ytdl_timing_enabled(value=None):
+    """yt-dlp工程別タイムスタンプログを出すか。
+
+    環境変数 YT_PLAYER_DEBUG_YTDLP_TIMING が無ければ ON（既定）。
+    "0" / "false" / "off" / "no"（大文字小文字は問わない）で OFF。
+    value を渡すと環境変数の代わりにその値で判定する（テスト用）。
+    """
+    if value is None:
+        value = os.environ.get(YTDL_TIMING_ENV)
+    if value is None:
+        return True
+    text = str(value).strip().lower()
+    if text == "":
+        return True
+    return text not in ("0", "false", "off", "no")
+
+
+def mask_ytdl_log_text(text, max_len=200):
+    """yt-dlpのログ1行からURL・署名・Cookie等の機密値を隠して短くする。
+
+    失敗しても例外は出さず、空文字か伏せ字を返す（ログで処理を落とさない）。
+    """
+    try:
+        s = str(text).replace("\r", " ").replace("\n", " ")
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        s = _YTDL_LOG_URL_RE.sub("<url>", s)
+        s = _YTDL_LOG_PROXY_CRED_RE.sub("//<redacted>@", s)
+        s = _YTDL_LOG_HEADER_SECRET_RE.sub(
+            lambda m: f"{m.group(1)}: <redacted>", s)
+        s = _YTDL_LOG_KV_SECRET_RE.sub(
+            lambda m: f"{m.group(1)}=<redacted>", s)
+        s = _YTDL_LOG_LONG_TOKEN_RE.sub("<redacted>", s)
+    except Exception:  # noqa: BLE001
+        return "<log>"
+    s = re.sub(r"\s+", " ", s).strip()
+    max_len = max(16, int(max_len))
+    if len(s) > max_len:
+        s = s[:max_len - 1] + "…"
+    return s
+
+
+def should_log_ytdl_line(level, line):
+    """yt-dlpのloggerに届いた1行を、工程ログとして出すか判定する。
+
+    warning / error は残す（ただしtracebackの行は除く）。
+    debug / info は extract の工程が分かる行だけ残し、
+    パラメータダンプ等のノイズは落とす。
+    """
+    try:
+        raw = str(line or "")
+    except Exception:  # noqa: BLE001
+        return False
+    if not raw.strip():
+        return False
+    lv = str(level or "").lower()
+    if lv in ("warning", "error"):
+        # verbose時のtracebackは行頭が空白（File "..." やソース行）。
+        # メッセージ本体（ERROR: ... / [youtube] ...）は行頭が空白でない。
+        if raw[0].isspace():
+            return False
+        text = raw.strip()
+        for pat in _YTDL_LOG_NOISE_RES:
+            if pat.search(text):
+                return False
+        return True
+    text = raw.strip()
+    for pat in _YTDL_LOG_NOISE_RES:
+        if pat.search(text):
+            return False
+    return bool(_YTDL_LOG_INTEREST_RE.search(text))
+
+
+def format_ytdl_log_line(elapsed, delta, level, message, max_len=200):
+    """工程ログ1行を組み立てる。
+
+    例: ``[yt-player] ydl 0.42s (+0.41s): [youtube] Downloading webpage``
+    warning / error は経過の後ろに WARN / ERROR を付ける。
+    メッセージは mask_ytdl_log_text で機密を隠し切り詰める。
+    """
+    text = mask_ytdl_log_text(message, max_len=max_len)
+    if not text:
+        return ""
+    try:
+        elapsed = float(elapsed)
+        delta = float(delta)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+        delta = 0.0
+    lv = str(level or "debug").lower()
+    if lv == "error" and text.upper().startswith("ERROR:"):
+        text = text[len("ERROR:"):].lstrip()
+    elif lv == "warning" and text.upper().startswith("WARNING:"):
+        text = text[len("WARNING:"):].lstrip()
+    tag = "" if lv in ("debug", "info") else f" {lv.upper()}"
+    return (f"[yt-player] ydl {elapsed:.2f}s (+{delta:.2f}s){tag}: {text}")
 
 
 def build_edl(video_url, audio_url):

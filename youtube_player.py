@@ -99,6 +99,47 @@ class Worker(QObject):
         threading.Thread(target=run, daemon=True).start()
 
 
+class YtdlTimingLogger:
+    """yt-dlpの各メッセージを、extract開始からの経過秒つきで1行ずつ出す。
+
+    選別と機密のマスクは yt_core.should_log_ytdl_line /
+    yt_core.format_ytdl_log_line に任せる。ここで起きた例外は握りつぶし、
+    yt-dlp の取得を絶対に落とさない。
+    """
+
+    def __init__(self, t0):
+        self._t0 = t0
+        self._last = t0
+
+    def _emit(self, level, message):
+        try:
+            now = time.perf_counter()
+            elapsed = now - self._t0
+            delta = now - self._last
+            self._last = now
+            for line in str(message).splitlines():
+                if not yt_core.should_log_ytdl_line(level, line):
+                    continue
+                text = yt_core.format_ytdl_log_line(
+                    elapsed, delta, level, line)
+                if text:
+                    print(text, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def debug(self, message):
+        self._emit("debug", message)
+
+    def info(self, message):
+        self._emit("info", message)
+
+    def warning(self, message):
+        self._emit("warning", message)
+
+    def error(self, message):
+        self._emit("error", message)
+
+
 def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
                 use_ad_context=False):
     import yt_dlp
@@ -139,6 +180,14 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         return obj
 
     t0 = time.perf_counter()
+    if not flat and yt_core.ytdl_timing_enabled():
+        # 再生取得のときだけ、extractの各工程を経過秒つきで出す
+        # （既定ON。YT_PLAYER_DEBUG_YTDLP_TIMING=0 でOFF）。
+        # verbose が無いと yt-dlp の debug 行（player取得・JS解読の
+        # 進捗など）が logger に届かないため付ける。大量に出る
+        # パラメータダンプ等は logger 側で選別して捨てる。
+        opts["logger"] = YtdlTimingLogger(t0)
+        opts["verbose"] = True
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -2350,8 +2399,20 @@ class MainWindow(QMainWindow):
         if abs(pos - self._last_pos) > 0.25:
             self._last_pos = pos
             self._last_pos_time = now
-        stalled = (now - self._last_pos_time > 6
-                   and not self.player.pause)
+        # バッファリング待ち（paused_for_cache）中は、読み込みに時間が
+        # かかっただけの状態を音声URLの死亡（stalled）と誤判定しない。
+        # 一時停止中も切り替えない。判定は yt_core.is_audio_stalled。
+        try:
+            paused = bool(self.player.pause)
+        except Exception:  # noqa: BLE001
+            paused = False
+        try:
+            paused_for_cache = bool(self.player.paused_for_cache)
+        except Exception:  # noqa: BLE001
+            paused_for_cache = False
+        stalled = yt_core.is_audio_stalled(
+            now - self._last_pos_time, paused=paused,
+            paused_for_cache=paused_for_cache)
         if (self._current_target
                 and self._audio_candidate_index + 1
                 < len(self._audio_candidates)
