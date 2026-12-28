@@ -100,9 +100,15 @@ InnerTube（おすすめ・登録・高評価など）の両方に使います�
   - Shortsは自動ループ（設定でオフ可）
 - キーワード検索（InnerTube直接取得で先頭30件程度）
   - 検索結果の頭に「Shortsを含める」チェックボックス（既定オフ）
-- 詳細タブ: タイトル、チャンネル名、説明（折りたたみ）、チャプター
+- 詳細タブ: タイトル、チャンネル名、説明（折りたたみ）、チャプター、
+  通常コメント（続き読み込みボタン付き）
 - 字幕バー `[言語選択▼][CC][現在の字幕][一覧]`
   - 取れない字幕トラックは次の候補へ自動で落とします
+  - 「一覧」で右パネル全体が字幕一覧になり、現在行の強調・
+    自動スクロール・行クリックでシークできます
+- SponsorBlock: スポンサー区間などを自動スキップ
+  （設定→再生でON/OFFとカテゴリ選択。区間取得のため動画IDが
+  sponsor.ajay.app へ送られます）
 - 再生操作: 再生/一時停止（スペースキー可）、シークバー
   （総時間は最初から全体表示）、音量、再生速度、全画面（Escで戻る）
 - 設定画面: 基本／再生／字幕・歌詞／アプリ情報
@@ -110,9 +116,7 @@ InnerTube（おすすめ・登録・高評価など）の両方に使います�
 ## まだできないこと（段階3で実装予定）
 
 - Musicモード、歌詞スクロール（「Music」ボタンは案内のみ）
-- 字幕一覧モード（字幕バーの「一覧」は案内のみ）
-- ライブチャット表示・投稿、SponsorBlock
-- コメント表示
+- ライブチャット表示・投稿
 - サムネイル表示（一覧はテキストのみ）
 - ハンドル（@名前）からのチャンネル登録（チャンネルIDかURLで登録）
 - 再生リストの新規作成・削除、ブランドアカウント選択
@@ -139,32 +143,3 @@ GUI不要部分（Shorts判定、RSSパース、履歴・設定、字幕パー�
 ```
 py -m unittest discover -s tests -v
 ```
-
-## 映像プロトコル（既定は音声に自動で揃える）
-
-既定では、映像と音声のプロトコルが揃うように映像を自動で選びます。
-
-- 音声候補に m3u8（HLS）がある場合: 映像も m3u8 を優先
-- 音声候補が https（DASH）のみの場合: 映像も https を優先
-  （例: `614 m3u8_native` ではなく `248 https` / `251 https opus` に揃う）
-- 優先したプロトコルの映像が無い場合は、もう一方のプロトコルにフォールバックします。
-
-手動で固定したいとき（切り分け用）は、PowerShell で
-環境変数付きで起動してください。
-
-```
-$env:YT_PLAYER_VIDEO_PROTO="https"; py -3.12 youtube_player.py
-$env:YT_PLAYER_VIDEO_PROTO="m3u8"; py -3.12 youtube_player.py
-```
-
-- `YT_PLAYER_VIDEO_PROTO=https`: 音声に m3u8 があっても https 映像を優先
-- `YT_PLAYER_VIDEO_PROTO=m3u8`: 音声が https のみでも m3u8 映像を優先
-- `YT_PLAYER_PREFER_HTTPS_VIDEO=1` でも https 優先
-- 未設定 / `auto`: 音声に合わせて自動で揃える（既定）
-- 解除: `Remove-Item Env:YT_PLAYER_VIDEO_PROTO`
-
-起動後のコンソールに `[yt-player] video proto pref:` と
-`[yt-player] video candidates:`（format_id / protocol / vcodec / height の先頭8件）が
-出るので、どれが選ばれたか確認できます。
-`video proto pref` は既定時 `auto -> https (audio has no m3u8)` /
-`auto -> m3u8`、明示指定時は `https (env YT_PLAYER_VIDEO_PROTO='https')` のように出ます。

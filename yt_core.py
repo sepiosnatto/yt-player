@@ -13,8 +13,8 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
-APP_NAME = "YT-player（段階2試作）"
-APP_VERSION = "0.2.0-stage2"
+APP_NAME = "YT-player（段階3試作）"
+APP_VERSION = "0.3.0-stage3"
 
 # ---------------------------------------------------------------- 設定
 
@@ -31,6 +31,9 @@ DEFAULT_SETTINGS = {
     "speed": 1.0,
     # Premium判定の上書き: "auto" | "premium" | "non_premium"
     "premium_override": "auto",
+    "sponsorblock_enabled": True,    # SponsorBlock自動スキップ
+    # 既定はスポンサー系のみ（intro/outro等は本編の味付けを消しやすい）
+    "sponsorblock_categories": ["sponsor", "selfpromo"],
 }
 
 
@@ -572,22 +575,28 @@ def parse_subtitle_text(text, ext):
     return parse_vtt(text)
 
 
-def cue_at(cues, position):
-    """再生位置に対応する字幕テキスト（なければ空文字）。"""
+def cue_index_at(cues, position):
+    """再生位置に対応する字幕の添字（なければNone）。字幕一覧の現在行用。"""
     if not cues or position is None:
-        return ""
+        return None
     lo, hi = 0, len(cues) - 1
     found = None
     while lo <= hi:
         mid = (lo + hi) // 2
         if cues[mid].start <= position:
-            found = cues[mid]
+            found = mid
             lo = mid + 1
         else:
             hi = mid - 1
-    if found and position <= found.end + 0.3:
-        return found.text
-    return ""
+    if found is not None and position <= cues[found].end + 0.3:
+        return found
+    return None
+
+
+def cue_at(cues, position):
+    """再生位置に対応する字幕テキスト（なければ空文字）。"""
+    idx = cue_index_at(cues, position)
+    return cues[idx].text if idx is not None else ""
 
 
 @dataclass
@@ -1276,3 +1285,214 @@ def make_cpn():
     """再生報告用のClient Playback Nonce（16文字）。"""
     alphabet = string.ascii_letters + string.digits + "-_"
     return "".join(secrets.choice(alphabet) for _ in range(16))
+
+
+# ---------------------------------------------------------------- 段階3前半: SponsorBlock / コメント
+
+SPONSORBLOCK_CATEGORIES = (
+    ("sponsor", "スポンサー"),
+    ("selfpromo", "自己宣伝"),
+    ("interaction", "登録・いいねの呼びかけ"),
+    ("intro", "イントロ"),
+    ("outro", "アウトロ"),
+    ("preview", "予告・まとめ"),
+)
+
+
+def sponsorblock_category_label(category):
+    return dict(SPONSORBLOCK_CATEGORIES).get(category, category or "")
+
+
+@dataclass
+class SponsorSegment:
+    start: float
+    end: float
+    category: str
+    uuid: str = ""
+
+
+def sponsorblock_url(video_id, categories):
+    """SponsorBlock APIのURL。カテゴリはJSON配列をURLエンコードして渡す。"""
+    import urllib.parse
+    cats = [c for c, _label in SPONSORBLOCK_CATEGORIES if c in (categories or [])]
+    query = urllib.parse.urlencode({
+        "videoID": video_id,
+        "categories": json.dumps(cats),
+    })
+    return f"https://sponsor.ajay.app/api/skipSegments?{query}"
+
+
+def parse_sponsor_segments(data, categories=None):
+    """skipSegments応答をSponsorSegmentリストにする。不正な区間は捨てる。"""
+    allowed = None
+    if categories is not None:
+        allowed = {c for c, _label in SPONSORBLOCK_CATEGORIES
+                   if c in categories}
+    segments = []
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        category = item.get("category") or ""
+        if allowed is not None and category not in allowed:
+            continue
+        span = item.get("segment") or []
+        if len(span) != 2:
+            continue
+        try:
+            start, end = float(span[0]), float(span[1])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start) and math.isfinite(end)):
+            continue
+        if start < 0 or end <= start:
+            continue
+        segments.append(SponsorSegment(
+            start, end, category, str(item.get("UUID") or "")))
+    segments.sort(key=lambda s: s.start)
+    return segments
+
+
+def sponsor_segment_at(segments, position):
+    """再生位置が入っている区間（なければNone）。終端ちょうどは含めない。"""
+    if position is None:
+        return None
+    for seg in segments or []:
+        if seg.start <= position < seg.end:
+            return seg
+    return None
+
+
+def _comment_continuation_token(data):
+    """next応答からコメント継続トークンを取り出す。
+
+    コメント欄（itemSectionRenderer）配下を優先し、並び替えメニューの
+    トークンは拾わない。見つからなければNone。
+    """
+    found = []
+
+    def token_of(node):
+        try:
+            return (node["continuationItemRenderer"]["continuationEndpoint"]
+                    ["continuationCommand"]["token"])
+        except (KeyError, TypeError):
+            return None
+
+    def walk(node, in_comments):
+        if found:
+            return
+        if isinstance(node, dict):
+            section = node.get("itemSectionRenderer")
+            if isinstance(section, dict):
+                ident = str(section.get("sectionIdentifier")
+                            or section.get("targetId") or "")
+                if "comment" in ident.lower():
+                    in_comments = True
+            if in_comments:
+                token = token_of(node)
+                if token:
+                    found.append(token)
+                    return
+            for key, value in node.items():
+                if key == "sortMenu":
+                    continue
+                walk(value, in_comments)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, in_comments)
+
+    walk(data, False)
+    if found:
+        return found[0]
+    # コメント欄の目印が無い形では、並び替えメニュー以外から拾う
+    def walk_any(node):
+        if found:
+            return
+        if isinstance(node, dict):
+            token = token_of(node)
+            if token:
+                found.append(token)
+                return
+            for key, value in node.items():
+                if key == "sortMenu":
+                    continue
+                walk_any(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk_any(value)
+
+    walk_any(data)
+    return found[0] if found else None
+
+
+def _comment_from_renderer(renderer):
+    text = _runs_text(renderer.get("contentText"))
+    if not text:
+        return None
+    return {
+        "author": _runs_text(renderer.get("authorText")),
+        "text": text,
+        "published": _runs_text(renderer.get("publishedTimeText")),
+        "likes": _runs_text(renderer.get("voteCount")),
+        "replies": "",
+        "pinned": bool(renderer.get("pinnedCommentBadge")),
+        "is_creator": bool(renderer.get("authorIsChannelOwner")),
+    }
+
+
+def _comment_from_entity(payload):
+    props = payload.get("properties") or {}
+    content = props.get("content") or {}
+    text = content.get("content") if isinstance(content, dict) else ""
+    if not text:
+        return None
+    author = payload.get("author") or {}
+    toolbar = payload.get("toolbar") or {}
+    return {
+        "author": author.get("displayName") or "",
+        "text": text,
+        "published": props.get("publishedTime") or "",
+        "likes": (toolbar.get("likeCountNotliked")
+                  or toolbar.get("likeCountLiked") or ""),
+        "replies": toolbar.get("replyCount") or "",
+        "pinned": bool((payload.get("pinnedText") or {}).get("content"))
+        if isinstance(payload.get("pinnedText"), dict) else False,
+        "is_creator": bool(author.get("isCreator")),
+    }
+
+
+def parse_comments(data):
+    """InnerTube next応答からコメントと継続トークンを取り出す。
+
+    旧形式（commentRenderer）と新形式（frameworkUpdates内の
+    commentEntityPayload）の両方に対応する。
+    戻り値: {"comments": [...], "continuation": token or None}
+    """
+    comments = []
+    seen = set()
+
+    def add(comment):
+        if not comment:
+            return
+        key = (comment["author"], comment["text"], comment["published"])
+        if key in seen:
+            return
+        seen.add(key)
+        comments.append(comment)
+
+    def walk(node):
+        if isinstance(node, dict):
+            renderer = node.get("commentRenderer")
+            if isinstance(renderer, dict):
+                add(_comment_from_renderer(renderer))
+            payload = node.get("commentEntityPayload")
+            if isinstance(payload, dict):
+                add(_comment_from_entity(payload))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data)
+    return {"comments": comments,
+            "continuation": _comment_continuation_token(data)}

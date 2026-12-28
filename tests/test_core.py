@@ -689,3 +689,95 @@ class PremiumGuideTest(unittest.TestCase):
         data = {"items": [{"guideEntryRenderer": {
             "formattedTitle": {"simpleText": "ホーム"}}}]}
         self.assertIsNone(yt_core.detect_premium_guide(data))
+
+
+class CueIndexTest(unittest.TestCase):
+    def test_index(self):
+        cues = [yt_core.Cue(0, 2, "a"), yt_core.Cue(2, 4, "b"),
+                yt_core.Cue(10, 12, "c")]
+        self.assertEqual(yt_core.cue_index_at(cues, 0.5), 0)
+        self.assertEqual(yt_core.cue_index_at(cues, 3.0), 1)
+        self.assertIsNone(yt_core.cue_index_at(cues, 6.0))
+        self.assertIsNone(yt_core.cue_index_at([], 1.0))
+        self.assertEqual(yt_core.cue_at(cues, 11.0), "c")
+
+
+class SponsorBlockTest(unittest.TestCase):
+    DATA = [
+        {"segment": [30.0, 45.5], "category": "sponsor", "UUID": "u1"},
+        {"segment": [5.0, 8.0], "category": "intro", "UUID": "u2"},
+        {"segment": [50.0, 40.0], "category": "sponsor", "UUID": "bad"},
+        {"segment": ["x", 9], "category": "sponsor", "UUID": "bad2"},
+        {"segment": [60.0, 61.0], "category": "unknown_cat", "UUID": "u3"},
+    ]
+
+    def test_parse_filters_and_sorts(self):
+        segs = yt_core.parse_sponsor_segments(
+            self.DATA, ["sponsor", "intro"])
+        self.assertEqual([s.uuid for s in segs], ["u2", "u1"])
+        self.assertEqual(segs[1].category, "sponsor")
+
+    def test_segment_at(self):
+        segs = yt_core.parse_sponsor_segments(self.DATA, ["sponsor"])
+        self.assertIsNotNone(yt_core.sponsor_segment_at(segs, 30.0))
+        self.assertIsNotNone(yt_core.sponsor_segment_at(segs, 45.4))
+        self.assertIsNone(yt_core.sponsor_segment_at(segs, 45.5))
+        self.assertIsNone(yt_core.sponsor_segment_at(segs, 10.0))
+        self.assertIsNone(yt_core.sponsor_segment_at([], 30.0))
+
+    def test_url(self):
+        url = yt_core.sponsorblock_url("abc123", ["sponsor", "bogus"])
+        self.assertIn("videoID=abc123", url)
+        self.assertIn("sponsor", url)
+        self.assertNotIn("bogus", url)
+
+
+class CommentParseTest(unittest.TestCase):
+    def test_comment_renderer_and_token(self):
+        data = {"contents": {"itemSectionRenderer": {
+            "sectionIdentifier": "comment-item-section",
+            "contents": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "authorText": {"simpleText": "@alice"},
+                    "publishedTimeText": {"runs": [{"text": "2日前"}]},
+                    "contentText": {"runs": [{"text": "いい動画"}]},
+                    "voteCount": {"simpleText": "123"},
+                    "authorIsChannelOwner": True,
+                }}}},
+                {"continuationItemRenderer": {"continuationEndpoint": {
+                    "continuationCommand": {"token": "TOKEN1"}}}},
+            ]}}}
+        result = yt_core.parse_comments(data)
+        self.assertEqual(result["continuation"], "TOKEN1")
+        self.assertEqual(len(result["comments"]), 1)
+        c = result["comments"][0]
+        self.assertEqual(c["author"], "@alice")
+        self.assertEqual(c["text"], "いい動画")
+        self.assertEqual(c["likes"], "123")
+        self.assertTrue(c["is_creator"])
+
+    def test_comment_entity_payload(self):
+        data = {"frameworkUpdates": {"entityBatchUpdate": {"mutations": [
+            {"payload": {"commentEntityPayload": {
+                "properties": {
+                    "content": {"content": "新形式のコメント"},
+                    "publishedTime": "1時間前",
+                },
+                "author": {"displayName": "@bob", "isCreator": False},
+                "toolbar": {"likeCountNotliked": "4", "replyCount": "2"},
+            }}},
+        ]}}}
+        result = yt_core.parse_comments(data)
+        self.assertEqual(len(result["comments"]), 1)
+        c = result["comments"][0]
+        self.assertEqual(c["author"], "@bob")
+        self.assertEqual(c["text"], "新形式のコメント")
+        self.assertEqual(c["likes"], "4")
+        self.assertEqual(c["replies"], "2")
+        self.assertIsNone(result["continuation"])
+
+    def test_sort_menu_token_not_picked(self):
+        data = {"commentsHeaderRenderer": {"sortMenu": {
+            "continuationItemRenderer": {"continuationEndpoint": {
+                "continuationCommand": {"token": "SORT"}}}}}}
+        self.assertIsNone(yt_core.parse_comments(data)["continuation"])

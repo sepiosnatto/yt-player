@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""YouTube用簡易再生ツール 段階2試作（ログイン連携）。
+"""YouTube用簡易再生ツール 段階3試作（ログイン連携＋字幕一覧等）。
 
 左に再生画面（libmpv埋め込み）、右にホーム／詳細／検索／マイページ。
 ログインは別プロセスの login_helper.py（pywebview/WebView2）で行い、
 Cookieを data/cookies.txt に保存してyt-dlpとInnerTubeの両方に使う。
-Musicモード・字幕一覧モードは段階3で実装予定。
+字幕一覧モード・SponsorBlock・通常コメント表示を実装済み。
+Musicモード・ライブチャットは段階3後半で実装予定。
 
 起動（Windows）:
     py -m pip install -r requirements.txt
@@ -64,7 +65,8 @@ try:
         QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
         QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
         QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
-        QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout, QWidget,
+        QStackedWidget, QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
+        QWidget,
     )
 except ImportError:
     print("PySide6 が見つかりません。先に次を実行してください:\n"
@@ -367,6 +369,44 @@ def fetch_video_state(cookies, video_id):
     return yt_core.parse_video_state(data)
 
 
+def fetch_sponsor_segments(video_id, categories):
+    """SponsorBlockからスキップ区間を取る。404・失敗時は空（静かに無効）。"""
+    if not video_id or not categories:
+        return []
+    req = urllib.request.Request(
+        yt_core.sponsorblock_url(video_id, categories),
+        headers={"User-Agent": "YT-player"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - 404（区間なし）含め静かに無効化
+        return []
+    return yt_core.parse_sponsor_segments(data, categories)
+
+
+def fetch_comments(cookies, video_id, continuation=None):
+    """通常コメントを取る（ログイン不要。あればCookieも使う）。
+
+    continuationが無ければnext応答から継続トークンを取り、
+    続けてコメント本体を取得する。
+    """
+    if continuation:
+        data = innertube_post(
+            "next", {"context": yt_core.innertube_context(),
+                     "continuation": continuation}, cookies)
+        return yt_core.parse_comments(data)
+    data = innertube_post(
+        "next", {"context": yt_core.innertube_context(),
+                 "videoId": video_id}, cookies)
+    result = yt_core.parse_comments(data)
+    if result["comments"] or not result["continuation"]:
+        return result
+    data = innertube_post(
+        "next", {"context": yt_core.innertube_context(),
+                 "continuation": result["continuation"]}, cookies)
+    return yt_core.parse_comments(data)
+
+
 def report_playback(cookies, video_id):
     """再生開始をYouTube側へ報告する（履歴・おすすめ学習用）。
 
@@ -457,13 +497,21 @@ class RightPanel(QWidget):
         layout.addLayout(top)
 
         self.tabs = QTabWidget()
-        layout.addWidget(self.tabs, 1)
         self.tabs.addTab(self._build_home(), "ホーム")
         self.tabs.addTab(self._build_detail(), "詳細")
         self.tabs.addTab(self._build_search(), "検索")
         self.tabs.addTab(self._build_mypage(), "マイページ")
         # 未ログインなので初期タブはマイページ
         self.tabs.setCurrentIndex(3)
+        # 字幕一覧モードは右パネル全体を差し替える（タブの状態は保持）
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.tabs)
+        self.stack.addWidget(self._build_subtitle_list())
+        layout.addWidget(self.stack, 1)
+        self.subtitle_list_mode = False
+        self._subtitle_follow_until = 0.0
+        self._subtitle_programmatic_scroll = False
+        self._subtitle_current_row = -1
 
     def closeEvent(self, event):
         # 分離ウィンドウを閉じたら、消さずにメインへ戻す
@@ -472,6 +520,80 @@ class RightPanel(QWidget):
             self.detach_requested.emit()
         else:
             super().closeEvent(event)
+
+    # ---- 字幕一覧モード
+    def _build_subtitle_list(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.subtitle_list_label = QLabel("字幕一覧")
+        back_btn = QPushButton("戻る")
+        back_btn.clicked.connect(lambda: self.host.set_subtitle_list_mode(False))
+        row.addWidget(self.subtitle_list_label, 1)
+        row.addWidget(back_btn)
+        lay.addLayout(row)
+        self.subtitle_list = QListWidget()
+        self.subtitle_list.setWordWrap(True)
+        self.subtitle_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.subtitle_list.itemClicked.connect(
+            self.host.on_subtitle_line_clicked)
+        self.subtitle_list.verticalScrollBar().valueChanged.connect(
+            self._on_subtitle_list_scrolled)
+        lay.addWidget(self.subtitle_list, 1)
+        return page
+
+    def _on_subtitle_list_scrolled(self, _value):
+        # 手動スクロール中は自動追従を止め、5秒後に再開する
+        if not self._subtitle_programmatic_scroll:
+            self._subtitle_follow_until = time.monotonic() + 5.0
+
+    def show_subtitle_list(self, cues):
+        self.subtitle_list_mode = True
+        self._subtitle_current_row = -1
+        self._subtitle_follow_until = 0.0
+        self.refresh_subtitle_list(cues)
+        self.stack.setCurrentIndex(1)
+
+    def hide_subtitle_list(self):
+        self.subtitle_list_mode = False
+        self.stack.setCurrentIndex(0)
+
+    def refresh_subtitle_list(self, cues):
+        self._subtitle_programmatic_scroll = True
+        try:
+            self.subtitle_list.clear()
+            if not cues:
+                self.subtitle_list_label.setText("字幕一覧")
+                self.subtitle_list.addItem("字幕がありません。")
+                return
+            self.subtitle_list_label.setText(f"字幕一覧（{len(cues)}行）")
+            for cue in cues:
+                item = QListWidgetItem(
+                    f"{yt_core.format_time(cue.start)}  {cue.text}")
+                item.setData(Qt.UserRole, cue.start)
+                self.subtitle_list.addItem(item)
+        finally:
+            self._subtitle_programmatic_scroll = False
+        self._subtitle_current_row = -1
+
+    def set_subtitle_current_row(self, index):
+        if not self.subtitle_list_mode or index is None:
+            return
+        if index == self._subtitle_current_row:
+            return
+        self._subtitle_current_row = index
+        self._subtitle_programmatic_scroll = True
+        try:
+            self.subtitle_list.setCurrentRow(index)
+            if time.monotonic() >= self._subtitle_follow_until:
+                item = self.subtitle_list.item(index)
+                if item is not None:
+                    self.subtitle_list.scrollToItem(
+                        item, QListWidget.PositionAtCenter)
+        finally:
+            self._subtitle_programmatic_scroll = False
 
     # ---- ホーム（器）
     def _build_home(self):
@@ -564,9 +686,19 @@ class RightPanel(QWidget):
         lay.addWidget(self.chapter_list)
 
         lay.addWidget(QLabel("コメント"))
-        self.comment_label = QLabel("コメント表示は段階3以降で実装予定です。")
-        self.comment_label.setWordWrap(True)
-        lay.addWidget(self.comment_label)
+        self.comment_status = QLabel("（動画を選ぶとコメントが出ます）")
+        self.comment_status.setWordWrap(True)
+        lay.addWidget(self.comment_status)
+        self.comment_list = QListWidget()
+        self.comment_list.setWordWrap(True)
+        self.comment_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.comment_list.setMinimumHeight(360)
+        lay.addWidget(self.comment_list)
+        self.comment_more_btn = QPushButton("コメントをさらに読み込む")
+        self.comment_more_btn.setVisible(False)
+        self.comment_more_btn.clicked.connect(self.host.load_more_comments)
+        lay.addWidget(self.comment_more_btn)
         lay.addStretch(1)
         scroll.setWidget(page)
         return scroll
@@ -861,6 +993,30 @@ class SettingsDialog(QDialog):
         self.search_shorts_chk.toggled.connect(
             lambda v: self.host.update_setting("search_include_shorts", v))
         lay.addWidget(self.search_shorts_chk)
+
+        self.sponsor_chk = QCheckBox(
+            "SponsorBlockでスポンサー区間を自動スキップする")
+        self.sponsor_chk.setChecked(
+            bool(self.host.settings.get("sponsorblock_enabled", True)))
+        self.sponsor_chk.toggled.connect(
+            lambda v: self.host.set_sponsorblock_enabled(v))
+        lay.addWidget(self.sponsor_chk)
+        enabled_cats = self.host.settings.get(
+            "sponsorblock_categories") or []
+        self.sponsor_cat_chks = {}
+        for category, label in yt_core.SPONSORBLOCK_CATEGORIES:
+            chk = QCheckBox(f"　{label}（{category}）")
+            chk.setChecked(category in enabled_cats)
+            chk.toggled.connect(
+                lambda v, c=category:
+                self.host.set_sponsorblock_category(c, v))
+            self.sponsor_cat_chks[category] = chk
+            lay.addWidget(chk)
+        note = QLabel(
+            "区間情報の取得のため、動画IDが sponsor.ajay.app へ"
+            "送られます。")
+        note.setWordWrap(True)
+        lay.addWidget(note)
         lay.addStretch(1)
         return page
 
@@ -900,8 +1056,8 @@ class SettingsDialog(QDialog):
         lay.addWidget(QLabel(yt_core.APP_NAME))
         lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
         lay.addWidget(QLabel(
-            "段階2試作です。Musicモードと字幕一覧モード、\n"
-            "ライブチャットは段階3で実装予定です。"))
+            "段階3試作です。字幕一覧・SponsorBlock・コメント表示は\n"
+            "実装済み。Musicモードとライブチャットは後半で実装予定です。"))
         lay.addStretch(1)
         return page
 
@@ -950,6 +1106,11 @@ class MainWindow(QMainWindow):
         self._liked = None
         self._subscribed = None
         self._login_busy = False
+        # SponsorBlock / コメント
+        self._sponsor_segments = []
+        self._sponsor_skipped = set()
+        self._comment_continuation = None
+        self._comment_video_id = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1002,9 +1163,10 @@ class MainWindow(QMainWindow):
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setMinimumHeight(34)
         self._apply_subtitle_font()
-        list_btn = QPushButton("一覧")
-        list_btn.clicked.connect(
-            lambda: self.notice("字幕一覧モードは段階3で実装予定です。"))
+        self.subtitle_list_btn = QPushButton("一覧")
+        self.subtitle_list_btn.setCheckable(True)
+        self.subtitle_list_btn.toggled.connect(self.set_subtitle_list_mode)
+        list_btn = self.subtitle_list_btn
         sub_bar.addWidget(self.lang_combo)
         sub_bar.addWidget(self.cc_btn)
         sub_bar.addWidget(self.subtitle_label, 1)
@@ -1668,6 +1830,16 @@ class MainWindow(QMainWindow):
             is_shorts=is_shorts, is_live=bool(info.get("is_live")))
         self._refresh_history()
         self._setup_subtitles(info)
+        self._load_sponsor_segments()
+        if info.get("is_live"):
+            self._comment_video_id = info.get("id")
+            self.panel.comment_list.clear()
+            self.panel.comment_more_btn.setVisible(False)
+            self.panel.comment_status.setText(
+                "ライブ配信中は通常コメントではなくライブチャットです"
+                "（段階3後半で実装予定）。")
+        else:
+            self._load_comments(info.get("id"))
         # Premium形式が見えたらPremium確定として記録する
         if self.logged_in and any(
                 yt_core.is_premium_format(f)
@@ -1702,6 +1874,8 @@ class MainWindow(QMainWindow):
     def _setup_subtitles(self, info):
         self.cues = []
         self.subtitle_label.setText("")
+        if self.panel.subtitle_list_mode:
+            self.panel.refresh_subtitle_list(self.cues)
         self.subtitle_tracks = yt_core.list_subtitle_tracks(info)
         self.lang_combo.blockSignals(True)
         self.lang_combo.clear()
@@ -1729,6 +1903,8 @@ class MainWindow(QMainWindow):
         def done(result):
             track, cues = result
             self.cues = cues
+            if self.panel.subtitle_list_mode:
+                self.panel.refresh_subtitle_list(self.cues)
             if track is not None and track in self.subtitle_tracks:
                 self.lang_combo.blockSignals(True)
                 self.lang_combo.setCurrentIndex(
@@ -1751,6 +1927,155 @@ class MainWindow(QMainWindow):
         self.cc_on = on
         if not on:
             self.subtitle_label.setText("")
+
+    # ---- 字幕一覧モード
+    def set_subtitle_list_mode(self, on):
+        if self.subtitle_list_btn.isChecked() != on:
+            self.subtitle_list_btn.blockSignals(True)
+            self.subtitle_list_btn.setChecked(on)
+            self.subtitle_list_btn.blockSignals(False)
+        if on:
+            self.panel.show_subtitle_list(self.cues)
+            self.panel.set_subtitle_current_row(
+                yt_core.cue_index_at(self.cues, self._position()))
+        else:
+            self.panel.hide_subtitle_list()
+
+    def on_subtitle_line_clicked(self, item):
+        start = item.data(Qt.UserRole)
+        if self.player is not None and start is not None:
+            self.player.seek(float(start), reference="absolute")
+
+    # ---- SponsorBlock
+    def set_sponsorblock_enabled(self, on):
+        self.update_setting("sponsorblock_enabled", bool(on))
+        self._load_sponsor_segments()
+
+    def set_sponsorblock_category(self, category, on):
+        cats = list(self.settings.get("sponsorblock_categories") or [])
+        if on and category not in cats:
+            cats.append(category)
+        elif not on and category in cats:
+            cats.remove(category)
+        # 定義順にそろえて保存する
+        cats = [c for c, _label in yt_core.SPONSORBLOCK_CATEGORIES
+                if c in cats]
+        self.update_setting("sponsorblock_categories", cats)
+        self._load_sponsor_segments()
+
+    def _load_sponsor_segments(self):
+        self._sponsor_segments = []
+        self._sponsor_skipped = set()
+        info = self.current_info or {}
+        video_id = info.get("id")
+        if (not self.settings.get("sponsorblock_enabled", True)
+                or not video_id or info.get("is_live")):
+            return
+        categories = list(
+            self.settings.get("sponsorblock_categories") or [])
+
+        def done(segments):
+            if (self.current_info or {}).get("id") != video_id:
+                return
+            self._sponsor_segments = segments
+            if segments:
+                print("[yt-player] sponsorblock segments:",
+                      [(round(s.start, 1), round(s.end, 1), s.category)
+                       for s in segments])
+
+        self.run_worker(
+            lambda: fetch_sponsor_segments(video_id, categories),
+            done, lambda _msg: None)
+
+    def _check_sponsor_skip(self, pos):
+        if not self._sponsor_segments or self.player is None:
+            return
+        def key(seg):
+            return seg.uuid or f"{seg.start}-{seg.end}-{seg.category}"
+
+        # 区間より前へ戻ったら再びスキップできるようにする
+        for seg in self._sponsor_segments:
+            if pos < seg.start - 2.0:
+                self._sponsor_skipped.discard(key(seg))
+        seg = yt_core.sponsor_segment_at(self._sponsor_segments, pos)
+        if seg is None or key(seg) in self._sponsor_skipped:
+            return
+        self._sponsor_skipped.add(key(seg))
+        self.player.seek(seg.end + 0.05, reference="absolute")
+        self.status_label.setText(
+            "SponsorBlock: "
+            f"{yt_core.sponsorblock_category_label(seg.category)}区間を"
+            f"スキップしました（{yt_core.format_time(seg.start)}–"
+            f"{yt_core.format_time(seg.end)}）")
+
+    # ---- 通常コメント
+    def _load_comments(self, video_id, continuation=None, append=False):
+        if not video_id:
+            return
+        self._comment_video_id = video_id
+        if not append:
+            self.panel.comment_list.clear()
+            self._comment_continuation = None
+            self.panel.comment_more_btn.setVisible(False)
+            self.panel.comment_status.setText("コメントを取得中…")
+        else:
+            self.panel.comment_more_btn.setEnabled(False)
+        cookies = dict(self.cookies) if self.logged_in else {}
+
+        def done(result):
+            if self._comment_video_id != video_id:
+                return
+            comments = result.get("comments") or []
+            for comment in comments:
+                self.panel.comment_list.addItem(
+                    self._comment_item_text(comment))
+            self._comment_continuation = result.get("continuation")
+            total = self.panel.comment_list.count()
+            if total:
+                self.panel.comment_status.setText(
+                    f"コメント {total}件を表示中")
+            else:
+                self.panel.comment_status.setText(
+                    "コメントがありません（無効化されている可能性）。")
+            self.panel.comment_more_btn.setVisible(
+                bool(self._comment_continuation))
+            self.panel.comment_more_btn.setEnabled(True)
+
+        def failed(msg):
+            if self._comment_video_id != video_id:
+                return
+            self.panel.comment_status.setText(
+                f"コメントを取得できませんでした: {msg}")
+            self.panel.comment_more_btn.setVisible(
+                bool(self._comment_continuation))
+            self.panel.comment_more_btn.setEnabled(True)
+
+        self.run_worker(
+            lambda: fetch_comments(cookies, video_id, continuation),
+            done, failed)
+
+    @staticmethod
+    def _comment_item_text(comment):
+        head = comment.get("author") or "（名前なし）"
+        meta = []
+        if comment.get("is_creator"):
+            meta.append("投稿者")
+        if comment.get("pinned"):
+            meta.append("固定")
+        if comment.get("published"):
+            meta.append(comment["published"])
+        if comment.get("likes"):
+            meta.append(f"高評価 {comment['likes']}")
+        if comment.get("replies"):
+            meta.append(f"返信 {comment['replies']}")
+        if meta:
+            head += "（" + " / ".join(meta) + "）"
+        return f"{head}\n{comment.get('text') or ''}"
+
+    def load_more_comments(self):
+        if self._comment_video_id and self._comment_continuation:
+            self._load_comments(self._comment_video_id,
+                                self._comment_continuation, append=True)
 
     def toggle_pause(self):
         if self.player is None or self._waiting_playback:
@@ -1882,8 +2207,13 @@ class MainWindow(QMainWindow):
         else:
             self.time_label.setText(
                 f"{yt_core.format_time(pos)} / {yt_core.format_time(duration)}")
+        if not self.player.pause:
+            self._check_sponsor_skip(pos)
         if self.cc_on and self.cues:
             self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
+        if self.panel.subtitle_list_mode and self.cues:
+            self.panel.set_subtitle_current_row(
+                yt_core.cue_index_at(self.cues, pos))
         # 履歴の再生位置を定期保存（約5秒ごと）
         self._pos_save_counter += 1
         if self._pos_save_counter >= 20:
