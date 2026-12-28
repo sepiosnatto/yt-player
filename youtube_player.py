@@ -511,6 +511,7 @@ class RightPanel(QWidget):
         self.subtitle_list_mode = False
         self._subtitle_follow_until = 0.0
         self._subtitle_programmatic_scroll = False
+        self._subtitle_programmatic_at = 0.0
         self._subtitle_current_row = -1
 
     def closeEvent(self, event):
@@ -545,9 +546,15 @@ class RightPanel(QWidget):
         return page
 
     def _on_subtitle_list_scrolled(self, _value):
-        # 手動スクロール中は自動追従を止め、5秒後に再開する
-        if not self._subtitle_programmatic_scroll:
-            self._subtitle_follow_until = time.monotonic() + 5.0
+        # 手動スクロール中は自動追従を止め、5秒後に再開する。
+        # プログラム側スクロールの通知が遅れて届く場合があるため、
+        # 直後0.5秒以内の通知は手動扱いしない（シーク直後に
+        # 追従が止まってしまうのを防ぐ）。
+        if self._subtitle_programmatic_scroll:
+            return
+        if time.monotonic() - self._subtitle_programmatic_at < 0.5:
+            return
+        self._subtitle_follow_until = time.monotonic() + 5.0
 
     def show_subtitle_list(self, cues):
         self.subtitle_list_mode = True
@@ -581,26 +588,32 @@ class RightPanel(QWidget):
     def set_subtitle_current_row(self, index):
         if not self.subtitle_list_mode or index is None:
             return
-        if index == self._subtitle_current_row:
-            return
+        changed = index != self._subtitle_current_row
         self._subtitle_current_row = index
+        follow = time.monotonic() >= self._subtitle_follow_until
+        if not changed and not follow:
+            return
         self._subtitle_programmatic_scroll = True
         try:
-            self.subtitle_list.setCurrentRow(index)
-            if time.monotonic() >= self._subtitle_follow_until:
+            if changed:
+                self.subtitle_list.setCurrentRow(index)
+            if follow:
                 item = self.subtitle_list.item(index)
                 if item is not None:
                     # nico-playerと同じく、現在の字幕は一覧の下寄り
-                    # （上から約8割の位置）に置く
+                    # （上から約8割の位置）に置く。同じ行でも
+                    # 位置がずれていたら直す（シーク直後の取りこぼし対策）。
                     rect = self.subtitle_list.visualItemRect(item)
-                    bar = self.subtitle_list.verticalScrollBar()
                     viewport_h = self.subtitle_list.viewport().height()
-                    target = (bar.value() + rect.top()
-                              - int(viewport_h * 0.8))
-                    bar.setValue(max(bar.minimum(),
-                                     min(bar.maximum(), target)))
+                    desired_top = int(viewport_h * 0.8)
+                    if abs(rect.top() - desired_top) > 4:
+                        bar = self.subtitle_list.verticalScrollBar()
+                        target = bar.value() + rect.top() - desired_top
+                        bar.setValue(max(bar.minimum(),
+                                         min(bar.maximum(), target)))
         finally:
             self._subtitle_programmatic_scroll = False
+            self._subtitle_programmatic_at = time.monotonic()
 
     # ---- ホーム（器）
     def _build_home(self):
