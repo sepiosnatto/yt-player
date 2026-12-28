@@ -119,6 +119,26 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # （付けるとPremium形式が消えるため。判定はyt_core側）
         opts["extractor_args"] = {
             "youtube": {"use_ad_playback_context": ["true"]}}
+
+    def _attach_timing(obj, elapsed, retried, retry_elapsed, retry_failed):
+        """計測用の所要秒数を返す辞書へ添える（型は辞書のまま）。
+
+        キーは診断用で、on_resolved が読んだら pop する。
+        値に URL・Cookie・署名などは入れない。
+        """
+        try:
+            if isinstance(obj, dict):
+                obj["_yt_player_extract_timing"] = {
+                    "elapsed": elapsed,
+                    "retried": retried,
+                    "retry_elapsed": retry_elapsed,
+                    "retry_failed": retry_failed,
+                }
+        except Exception:  # noqa: BLE001
+            pass
+        return obj
+
+    t0 = time.perf_counter()
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -126,29 +146,50 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         if not (cookiefile and not flat):
             raise
         info = None
-    if cookiefile and not flat and not _has_m3u8_video(info):
-        # ログインCookie付きだとSABR-only実験に当たり、形式が
-        # ストーリーボードだけになったり、https形式だけになって
-        # mpvで403になったりする（実機確認済み）。
-        # その場合はCookieなしで取り直し、m3u8映像が取れたらそちらを使う。
-        # 年齢制限・メンバー限定等でCookieなしが失敗したら元の結果を優先する。
+    first_elapsed = time.perf_counter() - t0
+    if cookiefile and not flat and yt_core.needs_cookieless_retry(info):
+        # Cookie付きの取得で再生できる形式が1つも無いとき
+        # （取得失敗で info が None、または SABR-only 実験等で
+        # ストーリーボードだけになったとき）は Cookie なしで取り直し、
+        # 再生できる形式が取れたらそちらを使う。
+        # HLS（m3u8）映像が無いだけでは取り直さない。以前は m3u8 が無いと
+        # mpv で 403 になると観察していたが、403 の原因は広告待ちの
+        # available_at で、待機処理と「音声に合わせて映像のプロトコルを
+        # 自動で揃える」処理が入って以来 https のみでも再生できる。
+        # 再取得は再生可能な形式が1つも無いときの保険に留める。
+        # 年齢制限・メンバー限定等で Cookie なしが失敗したら元の結果を優先する。
         retry_opts = dict(opts)
         retry_opts.pop("cookiefile", None)
         retry_opts.pop("extractor_args", None)
+        t1 = time.perf_counter()
         try:
             with yt_dlp.YoutubeDL(retry_opts) as ydl:
                 retry_info = ydl.extract_info(url, download=False)
         except Exception:
+            retry_elapsed = time.perf_counter() - t1
+            total = first_elapsed + retry_elapsed
             if info is None:
                 raise
-            return info
-        if _has_m3u8_video(retry_info):
-            return retry_info
-        if not _has_playable_formats(info) and _has_playable_formats(retry_info):
-            return retry_info
+            return _attach_timing(info, total, True, retry_elapsed, True)
+        retry_elapsed = time.perf_counter() - t1
+        total = first_elapsed + retry_elapsed
+        if yt_core.has_playable_formats(retry_info):
+            return _attach_timing(retry_info, total, True, retry_elapsed, False)
         if info is None:
-            return retry_info
-    return info
+            return _attach_timing(retry_info, total, True, retry_elapsed, False)
+        return _attach_timing(info, total, True, retry_elapsed, False)
+    return _attach_timing(info, first_elapsed, False, None, False)
+
+
+def _preload_yt_dlp():
+    """初回クリック時のモジュール読み込み待ちを減らすため、裏で import だけ済ませる。
+
+    daemon スレッドで動かし、失敗しても黙って続行する。
+    """
+    try:
+        import yt_dlp  # noqa: F401
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _has_playable_formats(info):
@@ -1137,6 +1178,10 @@ class MainWindow(QMainWindow):
         self._audio_403_last_switch = 0.0
         self._play_token = 0
         self._waiting_playback = False
+        # クリックから再生開始までの計測（[yt-player] timing: ログ用）
+        self._play_click_time = None   # play_entry の時刻（monotonic）
+        self._play_load_start = None   # _begin_playback の時刻（monotonic）
+        self._first_frame_logged = False
         self._last_pos = 0.0
         self._last_pos_time = 0.0
         self._fullscreen = False
@@ -1283,6 +1328,8 @@ class MainWindow(QMainWindow):
         self._pos_save_counter = 0
 
         self.audio_error_403.connect(self.on_audio_error_403)
+        # 初回クリック時の待ちを減らすため、yt-dlp の import を裏で先に済ませる
+        threading.Thread(target=_preload_yt_dlp, daemon=True).start()
         QTimer.singleShot(0, self.init_player)
 
 
@@ -1684,6 +1731,14 @@ class MainWindow(QMainWindow):
         if self.player is None:
             self.notice("再生エンジン（libmpv）が初期化できていません。")
             return
+        # 計測開始（クリック時刻）と、前の動画の計測状態のリセット。
+        # 別の動画を開いたときに古い計測値を出さないため、毎回ここで初期化する。
+        try:
+            self._play_click_time = time.monotonic()
+            self._play_load_start = None
+            self._first_frame_logged = False
+        except Exception:  # noqa: BLE001
+            pass
         self._save_position()
         # 待機中に別の動画を開いたら古いタイマーに再生させない
         self._play_token += 1
@@ -1738,27 +1793,38 @@ class MainWindow(QMainWindow):
         self._audio_403_last_switch = 0.0
         self._last_pos = 0.0
         self._last_pos_time = time.monotonic()
+        # 最初の映像までの計測の読み込み開始時刻
+        try:
+            self._play_load_start = time.monotonic()
+            self._first_frame_logged = False
+        except Exception:  # noqa: BLE001
+            pass
         self._play_target(target, audio_url)
         self.player.pause = False
         self.play_btn.setText("⏸")
         self.status_label.setText(info.get("title") or "")
 
     def _wait_then_play(self, token, target, audio, info, wait):
-        """available_at までGUIを止めずに待ち、カウントダウンを出す。"""
-        remaining_ms = max(1, int(wait * 1000))
+        """available_at までGUIを止めずに待ち、カウントダウンを出す。
+
+        残り時間を毎tick引き算すると遅延が蓄積するので、目標時刻
+        （壁時計 time.time() 基準）を先に決め、それを過ぎたかで判定する。
+        """
+        try:
+            deadline = time.time() + max(0.0, float(wait))
+        except Exception:  # noqa: BLE001
+            deadline = time.time() + 1.0
 
         def tick():
-            nonlocal remaining_ms
             if token != self._play_token or not self._waiting_playback:
                 return
-            if remaining_ms <= 0:
+            remaining = deadline - time.time()
+            if remaining <= 0:
                 self._begin_playback(token, target, audio, info)
                 return
             self.status_label.setText(
-                f"再生準備中…（あと{math.ceil(remaining_ms / 1000)}秒）")
-            step = min(250, remaining_ms)
-            remaining_ms -= step
-            QTimer.singleShot(step, tick)
+                f"再生準備中…（あと{math.ceil(remaining)}秒）")
+            QTimer.singleShot(250, tick)
 
         tick()
 
@@ -1767,6 +1833,13 @@ class MainWindow(QMainWindow):
             token = self._play_token
         if token != self._play_token:
             return
+        # 取得の計測値は entries[0] への差し替え前に読んで取り除く
+        extract_timing = None
+        try:
+            if isinstance(info, dict):
+                extract_timing = info.pop("_yt_player_extract_timing", None)
+        except Exception:  # noqa: BLE001
+            extract_timing = None
         if info.get("entries"):  # プレイリスト等は先頭を再生
             entries = [e for e in info["entries"] if e]
             if entries:
@@ -1848,11 +1921,51 @@ class MainWindow(QMainWindow):
         # フォーマットに付く。その時刻より前にmpvで開くとHTTP 403に
         # なるため（mpv-player/mpv#18192）、時刻まで待ってから再生する。
         wait = yt_core.playback_wait_seconds(video, audio, info)
+        # 再生可能な全フォーマットのうち最も早い available_at が何秒後か。
+        # 待ちが短い別形式を選べば速くなるかの判断材料（診断用）。
+        try:
+            min_at, min_n = yt_core.min_available_at_seconds(info)
+            if min_at is None:
+                min_text = "min_all_formats=none"
+            else:
+                min_text = f"min_all_formats={min_at:+.2f}s (n={min_n})"
+        except Exception:  # noqa: BLE001
+            min_text = "min_all_formats=none"
         print("[yt-player] available_at:",
               "video=", (video or {}).get("available_at"),
               "audio=", (audio or {}).get("available_at"),
               "info=", info.get("available_at"),
-              f"wait={wait:.2f}")
+              f"wait={wait:.2f} | {min_text}")
+        # 取得〜待機までの計測（[yt-player] timing: で始まる行にまとめる）
+        try:
+            elapsed = None
+            retried = False
+            retry_elapsed = None
+            retry_failed = False
+            if isinstance(extract_timing, dict):
+                elapsed = extract_timing.get("elapsed")
+                retried = bool(extract_timing.get("retried"))
+                retry_elapsed = extract_timing.get("retry_elapsed")
+                retry_failed = bool(extract_timing.get("retry_failed"))
+            extract_text = (f"{float(elapsed):.2f}s"
+                            if elapsed is not None else "?s")
+            if retried and retry_elapsed is not None:
+                note = ("cookieless, failed" if retry_failed
+                        else "cookieless")
+                retry_text = f"+{float(retry_elapsed):.2f}s ({note})"
+            elif retried:
+                retry_text = "cookieless"
+            else:
+                retry_text = "none"
+            since_click = (time.monotonic() - self._play_click_time
+                           if self._play_click_time is not None else None)
+            since_text = (f"{since_click:.2f}s"
+                          if since_click is not None else "?s")
+            print(f"[yt-player] timing: extract={extract_text} "
+                  f"(retry={retry_text}) | since_click={since_text} | "
+                  f"ad_wait={wait:.2f}s | first_frame_pending")
+        except Exception:  # noqa: BLE001
+            pass
         if wait > 0:
             self._waiting_playback = True
             try:
@@ -2202,6 +2315,25 @@ class MainWindow(QMainWindow):
             return
         duration = self._duration()
         pos = self._position()
+        # 最初の映像までの計測: 読み込み開始後に再生位置が0より大きくなった
+        # 最初のtickで1回だけ出す（on_tick は250ms刻みなので±0.25秒の誤差あり）。
+        # play_entry のたびに状態をリセットし、古い計測値は出さない。
+        try:
+            if (not self._first_frame_logged
+                    and self._play_load_start is not None and pos > 0):
+                self._first_frame_logged = True
+                now_m = time.monotonic()
+                load_s = now_m - self._play_load_start
+                if self._play_click_time is not None:
+                    click_s = now_m - self._play_click_time
+                    print(f"[yt-player] timing: "
+                          f"load→first_frame={load_s:.2f}s | "
+                          f"click→first_frame={click_s:.2f}s")
+                else:
+                    print(f"[yt-player] timing: "
+                          f"load→first_frame={load_s:.2f}s")
+        except Exception:  # noqa: BLE001
+            pass
         # 続きから再生のシークは尺が取れてから一度だけ
         mpv_duration = 0.0
         try:

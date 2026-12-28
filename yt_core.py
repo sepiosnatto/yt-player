@@ -496,6 +496,74 @@ def playback_wait_seconds(video, audio, info=None, now=None,
     return min(float(max_wait), (latest - now) + float(margin))
 
 
+def has_playable_formats(info):
+    """再生に使える形式（url があり vcodec が none でないもの）が
+    1つでもあるか。youtube_player._has_playable_formats と同じ判定。
+    プレイリスト等で entries を持つ辞書は各エントリーを見る。
+    """
+    if not info or not isinstance(info, dict):
+        return False
+    entries = info.get("entries") or [info]
+    for entry in entries:
+        if not entry or not isinstance(entry, dict):
+            continue
+        for fmt in entry.get("formats") or []:
+            if not isinstance(fmt, dict):
+                continue
+            if fmt.get("url") and fmt.get("vcodec") not in (None, "none"):
+                return True
+    return False
+
+
+def needs_cookieless_retry(info):
+    """Cookie付きの取得結果を、Cookieなしで取り直す必要があるか。
+
+    取得自体が失敗して info が None のとき、またはストーリーボードだけ等で
+    再生できる形式が1つも無いときに True。HLS（m3u8）映像が無いだけなら
+    取り直さない（音声に合わせたプロトコル自動揃えと available_at 待機が
+    入った現在、403の原因は available_at 待ちで、https のみでも再生できる）。
+    """
+    return not has_playable_formats(info)
+
+
+def min_available_at_seconds(info, now=None):
+    """再生可能な全フォーマットの中で最も早い available_at が今から何秒後か。
+
+    対象は url を持ち、vcodec / acodec のどちらも none（欠落を含む）では
+    ない形式。戻り値は (seconds, count)。seconds は最も早い available_at
+    から now を引いた秒数（過去なら負の値）、数値の available_at を持つ
+    対象形式が無ければ None。count は比較に使った対象形式の件数。
+    待ち時間が短い別の形式を選べば速くなるかを判断するための診断用。
+    """
+    if not isinstance(info, dict):
+        return None, 0
+    if now is None:
+        now = time.time()
+    earliest = None
+    count = 0
+    for fmt in info.get("formats") or []:
+        if not isinstance(fmt, dict) or not fmt.get("url"):
+            continue
+        if (fmt.get("vcodec") in (None, "none")
+                and fmt.get("acodec") in (None, "none")):
+            continue
+        raw = fmt.get("available_at")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        count += 1
+        if earliest is None or value < earliest:
+            earliest = value
+    if earliest is None:
+        return None, 0
+    return earliest - now, count
+
+
 def build_edl(video_url, audio_url):
     """映像・音声別ストリームをmpvへ渡すEDL URLを組み立てる。
 

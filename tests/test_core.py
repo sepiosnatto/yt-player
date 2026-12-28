@@ -679,6 +679,91 @@ class TestPlaybackWait(unittest.TestCase):
             {"available_at": "1006"}, None, now=now, margin=0), 6.0)
 
 
+class CookielessRetryTest(unittest.TestCase):
+    def test_https_video_and_audio_no_retry(self):
+        # m3u8映像が無くても、httpsの映像と音声があれば取り直さない
+        info = {"formats": [
+            {"url": "https://x/v", "vcodec": "avc1.6400",
+             "acodec": "none", "protocol": "https"},
+            {"url": "https://x/a", "vcodec": "none",
+             "acodec": "mp4a.40.2", "protocol": "https"},
+        ]}
+        self.assertTrue(yt_core.has_playable_formats(info))
+        self.assertFalse(yt_core.needs_cookieless_retry(info))
+
+    def test_m3u8_video_no_retry(self):
+        info = {"formats": [
+            {"url": "https://x/v", "vcodec": "vp9",
+             "acodec": "none", "protocol": "m3u8_native"},
+        ]}
+        self.assertFalse(yt_core.needs_cookieless_retry(info))
+
+    def test_storyboard_only_needs_retry(self):
+        info = {"formats": [
+            {"url": "https://x/sb", "vcodec": "none",
+             "acodec": "none", "protocol": "mhtml"},
+        ]}
+        self.assertFalse(yt_core.has_playable_formats(info))
+        self.assertTrue(yt_core.needs_cookieless_retry(info))
+
+    def test_empty_or_none_needs_retry(self):
+        self.assertTrue(yt_core.needs_cookieless_retry(None))
+        self.assertTrue(yt_core.needs_cookieless_retry({}))
+        self.assertTrue(yt_core.needs_cookieless_retry({"formats": []}))
+
+    def test_entries_checked(self):
+        ok = {"entries": [None, {"formats": [
+            {"url": "u", "vcodec": "vp9"}]}]}
+        self.assertFalse(yt_core.needs_cookieless_retry(ok))
+        bad = {"entries": [{"formats": [
+            {"url": "u", "vcodec": "none"}]}]}
+        self.assertTrue(yt_core.needs_cookieless_retry(bad))
+
+
+class MinAvailableAtTest(unittest.TestCase):
+    def test_earliest_among_playable(self):
+        info = {"formats": [
+            {"url": "u1", "vcodec": "avc1", "acodec": "none",
+             "available_at": 1010},
+            {"url": "u2", "vcodec": "none", "acodec": "mp4a",
+             "available_at": 1004},
+            # ストーリーボード（vcodec/acodecともnone）は対象外
+            {"url": "u3", "vcodec": "none", "acodec": "none",
+             "available_at": 1001},
+            # urlが無いものは対象外
+            {"url": "", "vcodec": "avc1", "available_at": 1001},
+            # 数値として読めないものは対象外
+            {"url": "u4", "vcodec": "vp9", "available_at": "bad"},
+        ]}
+        secs, n = yt_core.min_available_at_seconds(info, now=1000.0)
+        self.assertAlmostEqual(secs, 4.0)
+        self.assertEqual(n, 2)
+
+    def test_none_when_no_available_at(self):
+        info = {"formats": [{"url": "u", "vcodec": "avc1"}]}
+        self.assertEqual(
+            yt_core.min_available_at_seconds(info, now=1000.0), (None, 0))
+        self.assertEqual(yt_core.min_available_at_seconds(None), (None, 0))
+
+    def test_past_is_negative(self):
+        info = {"formats": [
+            {"url": "u", "vcodec": "avc1", "available_at": 998},
+        ]}
+        secs, n = yt_core.min_available_at_seconds(info, now=1000.0)
+        self.assertAlmostEqual(secs, -2.0)
+        self.assertEqual(n, 1)
+
+    def test_invalid_values_ignored(self):
+        info = {"formats": [
+            {"url": "u1", "vcodec": "avc1", "available_at": True},
+            {"url": "u2", "vcodec": "avc1", "available_at": float("nan")},
+            {"url": "u3", "vcodec": "avc1", "available_at": "1006"},
+        ]}
+        secs, n = yt_core.min_available_at_seconds(info, now=1000.0)
+        self.assertAlmostEqual(secs, 6.0)
+        self.assertEqual(n, 1)
+
+
 class PremiumGuideTest(unittest.TestCase):
     def test_guide_premium_link_means_non_premium(self):
         data = {"items": [{"guideEntryRenderer": {
