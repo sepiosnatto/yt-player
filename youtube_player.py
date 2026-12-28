@@ -302,18 +302,11 @@ def fetch_account(cookies):
 def fetch_home(cookies, shorts=False):
     """ホームのおすすめ。通常とShortsは混ぜない。"""
     if shorts:
-        entries = []
-        try:
-            data = innertube_browse(cookies, "FEshorts")
-            entries = [e for e in yt_core.parse_innertube_videos(data)
-                       if e["is_shorts"]]
-        except InnerTubeError:
-            entries = []
-        if not entries:
-            data = innertube_browse(cookies, "FEwhat_to_watch")
-            entries = [e for e in yt_core.parse_innertube_videos(data)
-                       if e["is_shorts"]]
-        return entries
+        # FEshortsはWEBクライアントではHTTP 400になる（2026-12-28実測）。
+        # ホーム応答内のShorts棚から抜き出す。
+        data = innertube_browse(cookies, "FEwhat_to_watch")
+        return [e for e in yt_core.parse_innertube_videos(data, limit=120)
+                if e["is_shorts"]]
     data = innertube_browse(cookies, "FEwhat_to_watch")
     return [e for e in yt_core.parse_innertube_videos(data)
             if not e["is_shorts"]]
