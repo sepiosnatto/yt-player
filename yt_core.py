@@ -1157,6 +1157,18 @@ def detect_premium(data):
     return None
 
 
+def detect_premium_guide(data):
+    """guide応答からPremiumかどうかを推定する。不明ならNone。
+
+    左ナビの「YouTube Premium」は未加入者への案内として出る
+    （2026-12-28、非Premiumアカウントで実測）。
+    """
+    texts = [t.strip() for t in _all_texts(data)]
+    if any(t.lower() == "youtube premium" for t in texts):
+        return False
+    return detect_premium(data)
+
+
 def parse_account_info(data):
     """account/accounts_list等の応答からアカウント情報を取り出す。
 

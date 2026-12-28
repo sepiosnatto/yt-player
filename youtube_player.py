@@ -293,10 +293,23 @@ def fetch_account(cookies):
             continue
         account = yt_core.parse_account_info(data)
         if account:
+            if account.get("premium") is None:
+                account["premium"] = _premium_from_guide(cookies)
             return account
         if premium is None:
             premium = yt_core.detect_premium(data)
+    if premium is None:
+        premium = _premium_from_guide(cookies)
     return {"name": "ログイン中", "handle": "", "premium": premium}
+
+
+def _premium_from_guide(cookies):
+    try:
+        data = innertube_post(
+            "guide", {"context": yt_core.innertube_context()}, cookies)
+    except InnerTubeError:
+        return None
+    return yt_core.detect_premium_guide(data)
 
 
 def fetch_home(cookies, shorts=False):

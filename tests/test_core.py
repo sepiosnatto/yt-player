@@ -677,3 +677,15 @@ class TestPlaybackWait(unittest.TestCase):
         # 数値文字列は数値として読む
         self.assertAlmostEqual(yt_core.playback_wait_seconds(
             {"available_at": "1006"}, None, now=now, margin=0), 6.0)
+
+
+class PremiumGuideTest(unittest.TestCase):
+    def test_guide_premium_link_means_non_premium(self):
+        data = {"items": [{"guideEntryRenderer": {
+            "formattedTitle": {"simpleText": "YouTube Premium"}}}]}
+        self.assertIs(yt_core.detect_premium_guide(data), False)
+
+    def test_guide_without_marker_is_unknown(self):
+        data = {"items": [{"guideEntryRenderer": {
+            "formattedTitle": {"simpleText": "ホーム"}}}]}
+        self.assertIsNone(yt_core.detect_premium_guide(data))
