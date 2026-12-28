@@ -263,15 +263,45 @@ def is_premium_format(fmt):
     return "premium" in note
 
 
-def select_formats(info, quality_cap=1080, codec_pref="vp9"):
+VIDEO_PROTO_ENV = "YT_PLAYER_VIDEO_PROTO"
+PREFER_HTTPS_ENV = "YT_PLAYER_PREFER_HTTPS_VIDEO"
+
+
+def video_proto_pref(env=None):
+    """映像プロトコルの優先設定を環境変数から読む（切り分け用）。
+
+    YT_PLAYER_VIDEO_PROTO=https で https（DASH）映像を優先する。
+    m3u8 / 未設定なら従来どおり m3u8（HLS）優先。
+    YT_PLAYER_PREFER_HTTPS_VIDEO=1 でも https 優先にできる。
+    戻り値は "m3u8" か "https"。
+    """
+    if env is None:
+        env = os.environ
+    proto = (env.get(VIDEO_PROTO_ENV) or "").strip().lower()
+    if proto in ("https", "http", "dash"):
+        return "https"
+    if proto in ("m3u8", "hls"):
+        return "m3u8"
+    flag = (env.get(PREFER_HTTPS_ENV) or "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return "https"
+    return "m3u8"
+
+
+def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None):
     """yt-dlpのinfoから映像・音声フォーマットを選ぶ。
 
     戻り値: (video_format, audio_format) 。一体型しかなければ
     (combined_format, None)。ライブ等でformatsが無い場合は (None, None)
     で、呼び出し側は info["url"] をそのまま使う。
+    video_proto は映像のプロトコル優先（"m3u8" | "https"）。
+    None なら環境変数から決める（既定は "m3u8"）。
     """
     formats = info.get("formats") or []
     rank = _CODEC_RANK.get(codec_pref, _CODEC_RANK["vp9"])
+    if video_proto is None:
+        video_proto = video_proto_pref()
+    prefer_https = str(video_proto).strip().lower() in ("https", "http", "dash")
 
     videos = [f for f in formats
               if f.get("vcodec") not in (None, "none") and f.get("url")]
@@ -286,9 +316,11 @@ def select_formats(info, quality_cap=1080, codec_pref="vp9"):
         over = 1 if height > quality_cap else 0
         # 上限以下では高い方、上限超えしかなければ低い方を優先
         height_score = -height if not over else height
-        # m3u8（HLS）をhttps（DASH）より優先する。https形式は
-        # 同じ場所で止まりシークも戻る実機報告があったため
-        proto = 0 if "m3u8" in (f.get("protocol") or "") else 1
+        # 既定は m3u8（HLS）をhttps（DASH）より優先する。https形式は
+        # 同じ場所で止まりシークも戻る実機報告があったため。
+        # YT_PLAYER_VIDEO_PROTO=https のときだけ https 映像を優先する
+        is_m3u8 = "m3u8" in (f.get("protocol") or "")
+        proto = (1 if is_m3u8 else 0) if prefer_https else (0 if is_m3u8 else 1)
         return (over, height_score,
                 0 if is_premium_format(f) else 1,
                 proto,

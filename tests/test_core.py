@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import yt_core  # noqa: E402
@@ -169,6 +170,80 @@ class TestFormatSelect(unittest.TestCase):
     def test_cap_720(self):
         video, _ = yt_core.select_formats(self.info, 720, "vp9")
         self.assertEqual(video["url"], "v-vp9-720")
+
+    def test_default_prefers_m3u8_video(self):
+        # 環境変数なし（既定）は従来どおり m3u8 映像を優先する
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-https", format_id="137", protocol="https"),
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-m3u8", format_id="614", protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=128, url="a-m3u8", format_id="251",
+                 protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=160, url="a-https", format_id="252",
+                 protocol="https"),
+        ]}
+        clean = {yt_core.VIDEO_PROTO_ENV: "",
+                 yt_core.PREFER_HTTPS_ENV: ""}
+        with mock.patch.dict(os.environ, clean):
+            video, audio = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-m3u8")
+        # 音声は https 優先時も m3u8 優先のまま
+        self.assertEqual(audio["url"], "a-m3u8")
+
+    def test_https_video_pref_env_selects_https(self):
+        # YT_PLAYER_VIDEO_PROTO=https で https 映像を優先する
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-https", format_id="137", protocol="https"),
+            _fmt(vcodec="vp09.00.40.08", height=1080, tbr=2500,
+                 url="v-m3u8", format_id="614", protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=128, url="a-m3u8", format_id="251",
+                 protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=160, url="a-https", format_id="252",
+                 protocol="https"),
+        ]}
+        env = {yt_core.VIDEO_PROTO_ENV: "https",
+               yt_core.PREFER_HTTPS_ENV: ""}
+        with mock.patch.dict(os.environ, env):
+            video, audio = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-https")
+        self.assertEqual(video["protocol"], "https")
+        # 音声候補は https 優先時も m3u8 優先のまま
+        self.assertEqual(audio["url"], "a-m3u8")
+
+    def test_prefer_https_flag_env_selects_https(self):
+        # YT_PLAYER_PREFER_HTTPS_VIDEO=1 の別名でも https 映像を優先
+        info = {"formats": [
+            _fmt(vcodec="vp09.00.40.08", height=1080,
+                 url="v-https", format_id="137", protocol="https"),
+            _fmt(vcodec="vp09.00.40.08", height=1080,
+                 url="v-m3u8", format_id="614", protocol="m3u8_native"),
+            _fmt(acodec="opus", abr=128, url="a-opus"),
+        ]}
+        env = {yt_core.VIDEO_PROTO_ENV: "",
+               yt_core.PREFER_HTTPS_ENV: "1"}
+        with mock.patch.dict(os.environ, env):
+            video, _ = yt_core.select_formats(info, 1080, "vp9")
+        self.assertEqual(video["url"], "v-https")
+
+    def test_video_proto_pref_values(self):
+        self.assertEqual(yt_core.video_proto_pref({}), "m3u8")
+        self.assertEqual(yt_core.video_proto_pref(
+            {yt_core.VIDEO_PROTO_ENV: "m3u8"}), "m3u8")
+        self.assertEqual(yt_core.video_proto_pref(
+            {yt_core.VIDEO_PROTO_ENV: "https"}), "https")
+        self.assertEqual(yt_core.video_proto_pref(
+            {yt_core.VIDEO_PROTO_ENV: " HTTPS "}), "https")
+        self.assertEqual(yt_core.video_proto_pref(
+            {yt_core.PREFER_HTTPS_ENV: "1"}), "https")
+        # 明示した m3u8 がフラグより優先される
+        self.assertEqual(yt_core.video_proto_pref(
+            {yt_core.VIDEO_PROTO_ENV: "m3u8",
+             yt_core.PREFER_HTTPS_ENV: "1"}), "m3u8")
+        # 知らない値は既定（m3u8）に落とす
+        self.assertEqual(yt_core.video_proto_pref(
+            {yt_core.VIDEO_PROTO_ENV: "ftp"}), "m3u8")
 
     def test_combined_only(self):
         info = {"formats": [_fmt(vcodec="avc1", acodec="mp4a",

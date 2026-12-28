@@ -1553,6 +1553,24 @@ class MainWindow(QMainWindow):
             quality_cap=int(self.settings.get("quality_cap", 1080)),
             codec_pref=self.settings.get("codec_pref", "vp9"))
         # 切り分け用: 選んだ形式と音声候補をコンソールへ出す
+        proto_pref = yt_core.video_proto_pref()
+        raw_proto = os.environ.get(yt_core.VIDEO_PROTO_ENV)
+        raw_flag = os.environ.get(yt_core.PREFER_HTTPS_ENV)
+        if raw_proto:
+            proto_source = f"env {yt_core.VIDEO_PROTO_ENV}={raw_proto!r}"
+        elif raw_flag:
+            proto_source = f"env {yt_core.PREFER_HTTPS_ENV}={raw_flag!r}"
+        else:
+            proto_source = "default"
+        print("[yt-player] video proto pref:",
+              f"{proto_pref} ({proto_source})")
+        video_candidates = [
+            f for f in info.get("formats") or []
+            if f.get("vcodec") not in (None, "none") and f.get("url")]
+        print("[yt-player] video candidates:",
+              f"{len(video_candidates)} total, first",
+              [(f.get("format_id"), f.get("protocol"), f.get("vcodec"),
+                f.get("height")) for f in video_candidates[:8]])
         print("[yt-player] selected:",
               (video or {}).get("format_id"),
               (video or {}).get("protocol"),

@@ -139,3 +139,22 @@ GUI不要部分（Shorts判定、RSSパース、履歴・設定、字幕パー�
 ```
 py -m unittest discover -s tests -v
 ```
+
+## 切り分け用の環境変数（映像プロトコル）
+
+既定は従来どおり m3u8（HLS）映像を優先します。
+https（DASH）映像を試したいときだけ、PowerShell で
+1行の環境変数付きで起動してください。
+
+```
+$env:YT_PLAYER_VIDEO_PROTO="https"; py -3.12 youtube_player.py
+```
+
+- `YT_PLAYER_VIDEO_PROTO=https`: https 映像を優先（音声は従来どおり m3u8 優先）
+- 未設定 / `m3u8`: m3u8 映像を優先（既定）
+- `YT_PLAYER_PREFER_HTTPS_VIDEO=1` でも https 優先
+- 解除: `Remove-Item Env:YT_PLAYER_VIDEO_PROTO`
+
+起動後のコンソールに `[yt-player] video proto pref:` と
+`[yt-player] video candidates:`（format_id / protocol / vcodec / height の先頭8件）が
+出るので、どれが選ばれたか確認できます。
