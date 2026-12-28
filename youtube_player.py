@@ -1239,9 +1239,9 @@ class MainWindow(QMainWindow):
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
         self._audio_403_last_switch = 0.0
-        # 極低速スロットリング検知時のURL再取得は1再生につき1回だけ
+        # 極低速スロットリング検知時の別フォーマット切替は1再生につき1回だけ
         self._throttle_retry_done = False
-        # URL再取得（_retry_for_throttle）の実行中フラグ。
+        # フォーマット切替（_retry_for_throttle）の実行中フラグ。
         # True の間は on_tick の音声切替や 403 切替を走らせない。
         self._throttle_retrying = False
         # 直前に選ばれた映像・音声の format_id（低速リトライ時の除外用）
@@ -1841,7 +1841,7 @@ class MainWindow(QMainWindow):
             self._known_duration = max(
                 self._known_duration, float(hist.get("duration") or 0))
         self.pending_seek = 0.0
-        # 再生を開始するたびに、スロットリング再取得の1回制限をリセット
+        # 再生を開始するたびに、スロットリング切替の1回制限をリセット
         self._throttle_retry_done = False
         self._throttle_retrying = False
         self._current_video_format_id = None
@@ -2474,7 +2474,8 @@ class MainWindow(QMainWindow):
             paused_for_cache=paused_for_cache)
         if self._current_target and not self._throttle_retrying:
             # 極低速スロットリング（通信速度が50KB/s未満）なら、音声候補の
-            # 切り替えより前に、URLを別条件で1回だけ取り直して復旧を試す。
+            # 切り替えより前に、手元の info から別フォーマットへ1回だけ
+            # 即座に切り替えて復旧を試す（再取得しないので0秒）。
             # 音声候補が残り0個でも試せるよう、候補数とは別に判定する。
             if stalled and not self._throttle_retry_done:
                 diag = self._mpv_diag()
@@ -2528,34 +2529,23 @@ class MainWindow(QMainWindow):
 
     # ---- 極低速スロットリング時の自動復旧
     def _retry_for_throttle(self, pos, diag=None):
-        """極低速スロットリングを検知したら、URLを1回だけ別条件で取り直す。
+        """極低速スロットリングを検知したら、手元の info から別フォーマットへ
+        即座に切り替える（0秒・ネットワーク再取得なし）。
 
-        今の _play_token を引き継ぐので、取得中にユーザーが別動画をクリック
-        しても on_resolved 側の token 不一致で安全に破棄される。
+        最初に取得した current_info には映像・音声の候補がすべて入っている。
+        直前に使っていた format_id を除外して選び直し、その場で再生し直す。
         1再生につき最大1回（_throttle_retry_done）に制限する。
-        URL・Cookie等の機密はログに出さない。
+        別フォーマットが取れなければ False を返し、既存の音声候補切り替えへ
+        フォールバックさせる。URL・Cookie等の機密はログに出さない。
         """
         if self.player is None or self.current_info is None:
             return False
         if self._throttle_retry_done:
             return False
-        url = None
-        entry = self.current_entry or {}
-        if entry.get("url"):
-            url = entry["url"]
-        elif entry.get("id"):
-            url = f"https://www.youtube.com/watch?v={entry['id']}"
-        else:
-            info = self.current_info or {}
-            url = info.get("webpage_url") or info.get("original_url")
-        if not url:
-            return False
         self._throttle_retry_done = True
-        # 取り直し中は on_tick の音声切替や on_audio_error_403 を止める
-        # （二重の読み直しを防ぐ）。解除は _begin_playback / failed で行う。
-        self._throttle_retrying = True
-        # 直前に使っていた映像・音声の format_id を引き継ぎ、
-        # 再取得後の選択では同じIDを避ける（同じ低速経路へ戻らないように）。
+        info = self.current_info
+        # 直前に使っていた映像・音声の format_id を除外して、
+        # 同じ低速経路へ戻らないようにする。
         exclude_video_ids = ([self._current_video_format_id]
                              if self._current_video_format_id else [])
         exclude_audio_ids = ([self._current_audio_format_id]
@@ -2566,47 +2556,83 @@ class MainWindow(QMainWindow):
               f"cache_speed={diag.get('cache_speed')}",
               f"raw_input_rate={cd.get('raw_input_rate')}",
               f"pos={pos:.2f}",
-              "-> re-extracting URL (fallback)", flush=True)
-        self.status_label.setText("低速のためストリームを取り直しています…")
-        if pos > 3.0:
-            self.pending_seek = pos
-        token = self._play_token
-
-        def done(info):
-            if token != self._play_token:
-                # 別動画に切り替わっている。_throttle_retrying は
-                # play_entry 側で新しい再生の値に戻っているので触らない。
-                return
-            # 既存の on_resolved の流れで再生を再開する。
-            # on_resolved は _throttle_retry_done を戻さない（1回制限を維持）。
-            # 取得し直した候補から、直前と同じ映像・音声IDを除外して選ぶ。
-            try:
-                self.on_resolved(
-                    info, token, throttle_fallback=True,
-                    exclude_video_ids=exclude_video_ids,
-                    exclude_audio_ids=exclude_audio_ids)
-            except Exception:
-                # 想定外の失敗で切替が止まったままにならないように
-                self._throttle_retrying = False
-                raise
-
-        def failed(_msg):
-            if token != self._play_token:
-                return
-            # 失敗しても元のプレーヤーはそのまま。次tick以降は通常の
-            # 音声候補切り替えにフォールバックする。
-            self._throttle_retrying = False
+              "-> switching format locally (0s)", flush=True)
+        # 同期処理の間だけ on_tick の音声切替や on_audio_error_403 を止める。
+        # ネットワーク再取得をしないので終了時に必ず False に戻す。
+        self._throttle_retrying = True
+        try:
+            video, audio = yt_core.select_formats(
+                info,
+                quality_cap=int(self.settings.get("quality_cap", 1080)),
+                codec_pref=self.settings.get("codec_pref", "vp9"),
+                exclude_video_ids=exclude_video_ids,
+                exclude_audio_ids=exclude_audio_ids)
+            video_ex = [str(x) for x in exclude_video_ids]
+            audio_ex = [str(x) for x in exclude_audio_ids]
+            print("[yt-player] throttle fallback:",
+                  f"excluding video={video_ex} audio={audio_ex}",
+                  "-> selected:",
+                  (video or {}).get("format_id"),
+                  (video or {}).get("protocol"), "/",
+                  (audio or {}).get("format_id"),
+                  (audio or {}).get("protocol"),
+                  (audio or {}).get("acodec"), flush=True)
+            new_video_id = (video or {}).get("format_id")
+            new_audio_id = (audio or {}).get("format_id")
+            changed = (
+                (new_video_id is not None
+                 and str(new_video_id) != str(self._current_video_format_id))
+                or (new_audio_id is not None
+                    and str(new_audio_id)
+                    != str(self._current_audio_format_id)))
+            if not video or not video.get("url") or not changed:
+                # 別フォーマットが残っていない場合は、既存の音声候補
+                # 切り替えへフォールバックさせる。
+                print("[yt-player] throttle fallback:",
+                      "no other format available -> audio candidate fallback",
+                      flush=True)
+                return False
             self.status_label.setText(
-                "ストリームの再取得に失敗しました。")
-
-        self.run_worker(
-            lambda: ydl_extract(
-                url,
-                cookiefile=None,
-                use_ad_context=False,
-                player_clients=[]),
-            done, failed)
-        return True
+                "低速のため別画質/形式に切り替えています…")
+            target = video["url"]
+            audio_url = audio["url"] if audio else None
+            prev_audio_id = self._current_audio_format_id
+            self._current_target = target
+            self._current_audio_url = audio_url
+            self._current_video_format_id = new_video_id
+            self._current_audio_format_id = new_audio_id
+            # 音声候補の並びも選んだ音声を先頭にし、直前の音声は除いて
+            # 作り直す（同じ候補を選び直さないように）。一体型に切り替えた
+            # 場合は別音声なし。
+            if audio:
+                all_cands = yt_core.audio_candidates(info)
+                chosen = [c for c in all_cands
+                          if str(c.get("format_id")) == str(new_audio_id)]
+                if not chosen:
+                    chosen = [audio]
+                rest = [c for c in all_cands
+                        if str(c.get("format_id")) != str(new_audio_id)
+                        and str(c.get("format_id"))
+                        != str(prev_audio_id)]
+                self._audio_candidates = chosen + rest
+                self._audio_candidate_index = 0
+            else:
+                self._audio_candidates = []
+                self._audio_candidate_index = 0
+            now = time.monotonic()
+            self._audio_retry_pos = pos
+            self._audio_403_last_switch = now
+            # 直後に連続で stalled が発火しないよう最終位置を更新する
+            self._last_pos = pos
+            self._last_pos_time = now
+            if pos > 3.0:
+                self.pending_seek = pos
+            self._play_target(target, audio_url)
+            self.player.pause = False
+            self.status_label.setText(info.get("title") or "")
+            return True
+        finally:
+            self._throttle_retrying = False
 
     # ---- 音声候補の切り替え（403 / 停止 / コーデック未取得）
     def _switch_audio_candidate(self, reason, stalled=False, pos=None,
