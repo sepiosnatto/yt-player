@@ -1731,13 +1731,19 @@ def run_login_helper(mode):
             PROFILE_DIR, COOKIES_PATH, result_path=result_path)
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=900)
-        message = (proc.stdout or "").strip()
-        if not message and result_path:
+        result_text = ""
+        if result_path:
             try:
                 with open(result_path, encoding="utf-8") as f:
-                    message = f.read().strip()
+                    result_text = f.read()
             except OSError:
                 pass
+        # 子が例外で落ちた場合の理由は stderr にしか無いので捨てない
+        message = yt_core.login_helper_result_message(
+            proc.stdout, proc.stderr, result_text, proc.returncode)
+        if proc.returncode != 0:
+            _warn_log("[yt-player] login helper failed:",
+                      f"code={proc.returncode}", message)
         return proc.returncode, message
     finally:
         if result_path:

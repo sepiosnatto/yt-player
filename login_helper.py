@@ -129,6 +129,64 @@ def looks_blocked(page_text):
     return any(marker.lower() in text for marker in BLOCKED_MARKERS)
 
 
+def unblock_dotnet_assemblies(dirs, remover=os.remove, walker=os.walk):
+    """同梱 .NET アセンブリの Zone.Identifier（MOTW）を外す。
+
+    GitHub Releases から落とした zip を Explorer で展開すると、
+    展開後の DLL に「インターネットから取得したファイル」の印
+    （Zone.Identifier 代替データストリーム）が残り、.NET Framework が
+    Python.Runtime.dll / Microsoft.Web.WebView2.Core.dll の読み込みを
+    拒否する（HRESULT 0x80131515、pythonnet では
+    "Failed to resolve Python.Runtime.Loader.Initialize"）。
+    clr を読む前に印だけを消しておく。消せなくても
+    yt_player.exe.config の loadFromRemoteSources が受け止める。
+    戻り値は印を消せたファイル数。
+    """
+    removed = 0
+    for base in dirs:
+        if not base or not os.path.isdir(base):
+            continue
+        for root, _subdirs, files in walker(base):
+            for name in files:
+                if not name.lower().endswith(".dll"):
+                    continue
+                try:
+                    remover(os.path.join(root, name)
+                            + ":Zone.Identifier")
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+def _frozen_dotnet_dirs():
+    """exe版で .NET アセンブリが入っているフォルダ（_internal 配下）。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return []
+    return [
+        os.path.join(meipass, "webview", "lib"),
+        os.path.join(meipass, "pythonnet", "runtime"),
+        os.path.join(meipass, "clr_loader"),
+    ]
+
+
+def _startup_error_hint(exc):
+    """起動失敗の例外から、次の一手が分かる案内文を作る。"""
+    text = f"{type(exc).__name__}: {exc}"
+    if ("Python.Runtime" in text or "0x80131515" in text
+            or "FileLoadException" in text):
+        return ("同梱の .NET 部品（pythonnet / WebView2）が"
+                "読み込めませんでした。ダウンロードした zip の"
+                "ブロックが残っている可能性があります。zip を"
+                "右クリック→プロパティ→「ブロックの解除」に"
+                "チェックしてから展開し直すか、"
+                "yt_player.exe と同じフォルダに "
+                "yt_player.exe.config があるか確認してください。")
+    return ("Edge / WebView2ランタイムが入っていない可能性が"
+            "あります。")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="YT-player login helper")
     parser.add_argument("--mode", choices=("login", "check"),
@@ -151,22 +209,37 @@ def main(argv=None):
     if sys.platform != "win32":
         _emit("このヘルパーはWindows専用です（WebView2でログインするため）。")
         return 2
+    # clr（pythonnet）を読む前に、同梱アセンブリの MOTW を外す。
+    # import webview 自体は clr を読まないが、順序を固定しておく。
+    if getattr(sys, "frozen", False):
+        unblock_dotnet_assemblies(_frozen_dotnet_dirs())
     try:
         import webview
     except ImportError:
         _emit("pywebviewが見つかりません。"
               "先に `py -m pip install -r requirements.txt` を実行してください。")
         return 2
+    except Exception as e:  # noqa: BLE001 - 理由を本体ダイアログへ出す
+        _emit(f"pywebviewの読み込みに失敗しました: "
+              f"{type(e).__name__}: {e}")
+        _emit(_startup_error_hint(e))
+        return 2
 
-    os.makedirs(args.profile, exist_ok=True)
-    if args.mode == "check":
-        window = webview.create_window(
-            "YT-player ログイン状態を確認中…", START_URL,
-            width=480, height=360, hidden=True)
-    else:
-        window = webview.create_window(
-            "YouTubeログイン（YT-player）", START_URL,
-            width=1100, height=800)
+    try:
+        os.makedirs(args.profile, exist_ok=True)
+        if args.mode == "check":
+            window = webview.create_window(
+                "YT-player ログイン状態を確認中…", START_URL,
+                width=480, height=360, hidden=True)
+        else:
+            window = webview.create_window(
+                "YouTubeログイン（YT-player）", START_URL,
+                width=1100, height=800)
+    except Exception as e:  # noqa: BLE001
+        _emit(f"ログイン用ウィンドウを作れませんでした: "
+              f"{type(e).__name__}: {e}")
+        _emit(_startup_error_hint(e))
+        return 2
     state = {"done": False, "ok": False}
 
     def finish(ok, message):
@@ -238,7 +311,7 @@ def main(argv=None):
         webview.start(private_mode=False, storage_path=args.profile)
     except Exception as e:  # noqa: BLE001
         _emit(f"WebView2の起動に失敗しました: {type(e).__name__}: {e}")
-        _emit("Edge / WebView2ランタイムが入っていない可能性があります。")
+        _emit(_startup_error_hint(e))
         return 2
     if not state["done"]:
         _emit("ウィンドウが閉じられました（ログイン未完了）。")

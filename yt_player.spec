@@ -53,19 +53,32 @@ hiddenimports = [
     "mpv",
     # pywebview の Windows バックエンド（WebView2 / pythonnet 経由）
     "webview",
+    # pywebview の Windows 実装は winforms が本体で、edgechromium は
+    # その描画エンジン。両方を明示する（collect_all でも集まるが、
+    # 欠けるとログイン画面だけ開けない exe になるため二重に）。
+    "webview.platforms.winforms",
     "webview.platforms.edgechromium",
     "clr",
+    "clr_loader",
 ]
 
 # データファイルやネイティブ部品を持つパッケージは丸ごと集める。
-# 入っていないものは警告だけ出して続ける（ビルド環境の差異吸収）。
-for _pkg in ("imageio_ffmpeg", "webview", "pythonnet", "yt_dlp_ejs"):
+# ログイン必須のもの（webview / pythonnet / clr_loader）は、集め損ねた
+# まま出荷するとログイン画面だけ開けない exe になるため、失敗したら
+# ビルド自体を止める。その他は警告だけ出して続ける。
+_REQUIRED_COLLECT = ("webview", "pythonnet", "clr_loader")
+for _pkg in ("imageio_ffmpeg",) + _REQUIRED_COLLECT + ("yt_dlp_ejs",):
     try:
         _datas, _binaries, _hidden = collect_all(_pkg)
         datas += _datas
         binaries += _binaries
         hiddenimports += _hidden
     except Exception as _e:  # noqa: BLE001
+        if _pkg in _REQUIRED_COLLECT:
+            raise SystemExit(
+                f"[yt_player.spec] collect_all({_pkg}) failed: {_e}\n"
+                "Login (pywebview/pythonnet) would break in the exe. "
+                "Install requirements.txt in the build environment.")
         print(f"[yt_player.spec] collect_all({_pkg}) skipped: {_e}")
 
 try:

@@ -3444,6 +3444,71 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertNotIn("login_helper.py", cmd)
         self.assertNotIn("--result-file", cmd)
 
+    def test_login_helper_result_message_keeps_stderr_on_failure(self):
+        # 子が例外で落ちた場合、理由は stderr にしか無いので捨てない
+        msg = yt_core.login_helper_result_message(
+            "", "RuntimeError: Failed to resolve "
+            "Python.Runtime.Loader.Initialize", "", 2)
+        self.assertIn("Python.Runtime", msg)
+        # 結果ファイルの文言と stderr の両方を残す
+        msg = yt_core.login_helper_result_message(
+            "", "traceback line", "WebView2の起動に失敗しました", 2)
+        self.assertIn("WebView2の起動に失敗しました", msg)
+        self.assertIn("traceback line", msg)
+        # 成功時は stderr を付けない
+        msg = yt_core.login_helper_result_message(
+            "ok", "warning", "", 0)
+        self.assertEqual(msg, "ok")
+        # 何も無い失敗でも終了コードは出す
+        msg = yt_core.login_helper_result_message("", "", "", 1)
+        self.assertIn("終了コード 1", msg)
+
+    def test_unblock_dotnet_assemblies_strips_zone_identifier(self):
+        import importlib.util
+        import tempfile
+        path = os.path.join(os.path.dirname(__file__), "..",
+                            "login_helper.py")
+        spec = importlib.util.spec_from_file_location(
+            "login_helper", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        removed = []
+
+        def fake_remove(p):
+            if "Python.Runtime.dll" in p:
+                removed.append(p)
+            else:
+                raise OSError("no ADS")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = os.path.join(tmp, "pythonnet", "runtime")
+            os.makedirs(runtime)
+            for name in ("Python.Runtime.dll", "other.dll",
+                         "notes.txt"):
+                with open(os.path.join(runtime, name), "w") as f:
+                    f.write("x")
+            count = module.unblock_dotnet_assemblies(
+                [runtime, os.path.join(tmp, "missing")],
+                remover=fake_remove)
+        self.assertEqual(count, 1)
+        self.assertTrue(removed[0].endswith(
+            "Python.Runtime.dll:Zone.Identifier"))
+        # 起動失敗の案内は Python.Runtime 系でブロック解除を案内する
+        hint = module._startup_error_hint(
+            RuntimeError("Failed to resolve "
+                         "Python.Runtime.Loader.Initialize"))
+        self.assertIn("ブロックの解除", hint)
+
+    def test_exe_config_allows_remote_sources(self):
+        # ダウンロードzip展開時の MOTW で .NET 部品が読めなくなる
+        # 対策。exe の隣に置く config に loadFromRemoteSources が要る。
+        path = os.path.join(os.path.dirname(__file__), "..",
+                            "yt_player.exe.config")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("loadFromRemoteSources", text)
+        self.assertIn('enabled="true"', text)
+
     def test_sabr_deno_env_only_with_bundled_cache(self):
         relay = os.path.join("app", "tools", "sabr-relay")
         self.assertIsNone(yt_core.sabr_deno_env(
@@ -3483,6 +3548,15 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertTrue(build_release.verify_zip_names(full, "full"))
         update = list(build_release.UPDATE_REQUIRED)
         self.assertTrue(build_release.verify_zip_names(update, "update"))
+        # ログイン画面が開けなくなるため exe.config は両zip必須
+        self.assertIn("yt_player/yt_player.exe.config",
+                      build_release.FULL_REQUIRED)
+        self.assertIn("yt_player/yt_player.exe.config",
+                      build_release.UPDATE_REQUIRED)
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                [n for n in full
+                 if not n.endswith("yt_player.exe.config")], "full")
 
         with self.assertRaises(ValueError):
             build_release.verify_zip_names(

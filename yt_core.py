@@ -71,6 +71,27 @@ def login_helper_command(executable, frozen, helper_path, mode,
         cmd += ["--result-file", result_path]
     return cmd
 
+
+def login_helper_result_message(stdout, stderr, result_text, returncode):
+    """ログイン用ヘルパーの結果メッセージを組み立てる。
+
+    本体は stdout / 結果ファイルのどちらかで受け取るが、子プロセスが
+    例外で落ちた場合は理由が stderr にしか無い（以前は捨てていて、
+    ダイアログに理由が出なかった）。失敗時は stderr の末尾も添える。
+    署名付きURL等が混ざっても伏せる。
+    """
+    message = (result_text or "").strip() or (stdout or "").strip()
+    err = (stderr or "").strip()
+    if returncode != 0 and err and err not in message:
+        tail = err[-1500:]
+        message = f"{message}\n{tail}" if message else tail
+    if not message and returncode != 0:
+        message = f"（終了コード {returncode}、詳細なし）"
+    # ダイアログで読めるよう改行は残し、行ごとに伏せる
+    return "\n".join(
+        mask_ytdl_log_text(line, max_len=1000)
+        for line in message.splitlines())
+
 # ---------------------------------------------------------------- 設定
 
 DEFAULT_SETTINGS = {

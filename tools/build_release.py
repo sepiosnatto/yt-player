@@ -52,8 +52,12 @@ UPDATE_STAGE = os.path.join(BASE_DIR, ".build_update", "yt_player")
 FULL_ZIP = os.path.join(BASE_DIR, "yt_player-windows-x64.zip")
 UPDATE_ZIP = os.path.join(BASE_DIR, "yt_player-update.zip")
 
-# ルート（exe と同じフォルダ）に置く文書類
-ROOT_DOCS = ("README.md", "THIRD_PARTY_NOTICES.md", "runtime_compat.txt")
+# ルート（exe と同じフォルダ）に置く文書類。
+# yt_player.exe.config は文書ではないが、exe の隣に無いと
+# ダウンロードzip展開時のブロック（MOTW）で .NET 部品が読めず
+# ログイン画面が開けないため、同じくルートへ置く（軽量zipにも入れる）。
+ROOT_DOCS = ("README.md", "THIRD_PARTY_NOTICES.md", "runtime_compat.txt",
+             "yt_player.exe.config")
 # tools/ へ置く取得スクリプト（ソース実行との作法をそろえる。
 # exe フォルダでも任意取得に使える。bgutil 本体は同梱しない）
 TOOL_SCRIPTS = ("fetch_libmpv.py", "fetch_sabr_relay.py",
@@ -64,6 +68,7 @@ RELAY_FILES = ("main.ts", "deno.json", "README.md")
 # 全部入り zip に必須のもの（zip 内パス、トップは yt_player/）
 FULL_REQUIRED = (
     "yt_player/yt_player.exe",
+    "yt_player/yt_player.exe.config",
     "yt_player/libmpv-2.dll",
     "yt_player/deno.exe",
     "yt_player/README.md",
@@ -77,6 +82,7 @@ FULL_REQUIRED = (
 # 軽量 zip に必須のもの
 UPDATE_REQUIRED = (
     "yt_player/yt_player.exe",
+    "yt_player/yt_player.exe.config",
     "yt_player/README.md",
     "yt_player/THIRD_PARTY_NOTICES.md",
     "yt_player/runtime_compat.txt",
