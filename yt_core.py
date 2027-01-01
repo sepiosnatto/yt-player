@@ -673,7 +673,7 @@ def sabr_seek_needs_restart(current_pos, target_pos):
     """明示シークで中継を張り替えるべきか。
 
     近距離はmpvキャッシュ内シークに任せ、遠距離だけ
-    SabrStreamを作り直す（startAtMs指定で張り替え）。
+    SabrStreamを作り直す（startTimeMs指定で張り替え）。
     """
     try:
         diff = float(target_pos) - float(current_pos)
@@ -714,6 +714,39 @@ def sabr_detect_rebased(raw_pos, start_offset):
     if offset <= 5.0 or pos <= 0:
         return None
     return pos < offset / 2.0
+
+
+def sabr_actual_offset(ready, requested_start):
+    """位置補正に使う開始オフセットを決める。
+
+    サイドカーが先頭セグメントの実時刻（actualStart）を返した場合は
+    それを正とし、無ければ要求位置を使う。要求位置を無条件に信じると、
+    開始指定が効かず先頭から配信されたときに表示だけシーク位置へ
+    ずれる（2027-01-01実機: startAtMs誤記で発生）。
+    """
+    try:
+        requested = float(requested_start or 0.0)
+    except (TypeError, ValueError):
+        requested = 0.0
+    actual = (ready or {}).get("actualStart")
+    try:
+        if actual is not None:
+            return max(0.0, float(actual))
+    except (TypeError, ValueError):
+        pass
+    return max(0.0, requested)
+
+
+def sabr_start_mismatch(requested_start, actual_start, tolerance=30.0):
+    """要求位置と実配信開始位置が大きくずれているか。判定不能は False。"""
+    try:
+        requested = float(requested_start or 0.0)
+        if actual_start is None:
+            return False
+        actual = float(actual_start)
+    except (TypeError, ValueError):
+        return False
+    return requested > 15.0 and abs(actual - requested) > tolerance
 
 
 def parse_sabr_event(line):

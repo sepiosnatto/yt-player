@@ -2143,7 +2143,8 @@ class MainWindow(QMainWindow):
         self._stop_sabr_relay()
         self._sabr_relay = relay
         self._sabr_active = True
-        self._sabr_start_offset = float(start or 0.0)
+        # 位置補正は要求位置ではなく実配信開始位置を正とする
+        self._sabr_start_offset = yt_core.sabr_actual_offset(ready, start)
         self._sabr_rebased = None
         self._sabr_restarting = False
         # 開始位置はサイドカー側で指定済み。mpv側シークはしない
@@ -2157,6 +2158,7 @@ class MainWindow(QMainWindow):
               f"port={port} video_itag={ready.get('videoItag')}",
               f"audio_itag={ready.get('audioItag')}",
               f"height={ready.get('height')} start={start:.1f}s",
+              f"actual_start={ready.get('actualStart')}",
               flush=True)
         # available_at（広告待ち）は直接URL経路の概念で、
         # SABR経路ではサーバー側のペーシングに任せて待たない

@@ -260,6 +260,7 @@ type Relay = {
   height: number;
   videoMime: string | undefined;
   audioMime: string | undefined;
+  actualStartSec: number | null;
 };
 
 async function createRelay(): Promise<Relay> {
@@ -362,17 +363,37 @@ async function createRelay(): Promise<Relay> {
           },
         },
       } as never);
+      // Capture the first delivered segment's start time per track
+      // (Track.bufferedRangeSummary.startTimeMs, excluding init
+      // segments) so the requested start can be verified instead of
+      // trusting it. Without this, a silently ignored start option
+      // made the app display the seek target while playing from 0.
+      const firstStartMs: Record<string, number> = {};
+      (stream as never as {
+        on: (e: string, fn: (tc: unknown) => void) => void;
+      }).on("trackStateUpdate", (tc: unknown) => {
+        const tracks = tc as Record<string, {
+          bufferedRangeSummary?: { startTimeMs?: number };
+        }>;
+        for (const kind of ["video", "audio"]) {
+          const ms = tracks[kind]?.bufferedRangeSummary?.startTimeMs;
+          if (typeof ms === "number" && !(kind in firstStartMs)) {
+            firstStartMs[kind] = ms;
+          }
+        }
+      });
       const result = stream.start({
         videoPreferences: attempt.video,
         audioPreferences: attempt.audio,
         enabledTrackTypes: EnabledTrackTypes.VIDEO_AND_AUDIO,
         isPostLiveDvr: false,
-        // startAtMs is SabrStream.start's start-position option in
-        // milliseconds (seek by restarting the sidecar with --start).
-        // The whole options object is passed as never, so this also
-        // works if the installed type definitions lack the field.
-        // Not yet confirmed on the real machine (see README).
-        ...(startSec > 0 ? { startAtMs: Math.round(startSec * 1000) } : {}),
+        // startTimeMs is SabrPlaybackOptions' start-position field
+        // (googlevideo 5.2.0 sabrStreamTypes.ts; setupStreaming
+        // passes it to seekTo()). The earlier startAtMs spelling was
+        // silently ignored and streaming always began at 0 while the
+        // app rebased the position display (real-machine report
+        // 2027-01-01). Always pass it, including 0.
+        startTimeMs: Math.round(startSec * 1000),
       } as never) as unknown as {
         videoStream: AnyStream;
         audioStream: AnyStream;
@@ -391,7 +412,21 @@ async function createRelay(): Promise<Relay> {
         confirmFirstChunk(result.videoStream, "video"),
         confirmFirstChunk(result.audioStream, "audio"),
       ]);
-      log(`ok: ${attempt.label}`);
+      const knownStarts = Object.values(firstStartMs);
+      const actualStartSec = knownStarts.length
+        ? Math.min(...knownStarts) / 1000
+        : null;
+      log(`ok: ${attempt.label} requested_start=${startSec}s ` +
+        `actual_start=${actualStartSec === null ? "unknown" : actualStartSec.toFixed(1) + "s"}`);
+      if (startSec > 15 && actualStartSec !== null &&
+          Math.abs(actualStartSec - startSec) > 30) {
+        // Fatal, not a format problem: retrying other formats would
+        // just hammer the player endpoint. The app falls back to
+        // direct formats at the seek position.
+        throw new Error(
+          `SABR_START_MISMATCH requested=${startSec}s ` +
+          `actual=${actualStartSec.toFixed(1)}s`);
+      }
       return {
         videoStream,
         audioStream,
@@ -400,6 +435,7 @@ async function createRelay(): Promise<Relay> {
         height: Number(sel.videoFormat?.height) || maxHeight,
         videoMime: sel.videoFormat?.mimeType as string | undefined,
         audioMime: sel.audioFormat?.mimeType as string | undefined,
+        actualStartSec,
       };
     } catch (e) {
       lastError = e;
@@ -412,7 +448,7 @@ async function createRelay(): Promise<Relay> {
       log(`failed: ${attempt.label}: ${sanitize(message)}`);
       // Auth/bot-check failures will not be fixed by another format;
       // stop instead of hammering the server.
-      if (/LOGIN_REQUIRED/.test(message) || /\b400\b/.test(message)) throw e;
+      if (/LOGIN_REQUIRED|SABR_START_MISMATCH/.test(message) || /\b400\b/.test(message)) throw e;
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
@@ -438,6 +474,7 @@ try {
         audioItag: relay.audioItag,
         height: relay.height,
         start: startSec,
+        actualStart: relay.actualStartSec,
       }));
     },
   }, (req) => {

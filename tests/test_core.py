@@ -215,6 +215,20 @@ class SabrRelayTest(unittest.TestCase):
         self.assertIsNone(yt_core.sabr_detect_rebased(0, 600))
         self.assertIsNone(yt_core.sabr_detect_rebased(3, 0))
 
+    def test_actual_offset_and_mismatch(self):
+        # 実配信開始位置があればそれを正とする（要求位置を信じない）
+        self.assertEqual(
+            yt_core.sabr_actual_offset({"actualStart": 490.5}, 492), 490.5)
+        self.assertEqual(
+            yt_core.sabr_actual_offset({"actualStart": None}, 492), 492)
+        self.assertEqual(yt_core.sabr_actual_offset({}, 492), 492)
+        self.assertEqual(yt_core.sabr_actual_offset(None, "x"), 0.0)
+        # 先頭から配信されたら不一致（表示だけずらさない）
+        self.assertTrue(yt_core.sabr_start_mismatch(492, 0))
+        self.assertFalse(yt_core.sabr_start_mismatch(492, 490.5))
+        self.assertFalse(yt_core.sabr_start_mismatch(492, None))
+        self.assertFalse(yt_core.sabr_start_mismatch(10, 0))
+
     def test_parse_event(self):
         ready = yt_core.parse_sabr_event(
             '{"event":"ready","port":12345,"videoItag":137}')
