@@ -1561,20 +1561,60 @@ def fetch_playlist_videos(cookies, playlist_id,
 
 def edit_watch_later(cookies, entry, remove,
                      brand_account_id=None):
-    """あとで見るの追加／削除。削除時はsetVideoIdをWLから探して使う。"""
+    """あとで見るの追加／削除。
+
+    削除時は、古い一覧に残ったsetVideoId（削除・再追加で
+    無効化される）を使わないよう、WLを取り直して現在の
+    setVideoIdで送る。失敗したら再取得して1回だけ再試行し、
+    その時点でWLに無ければ削除済みとして成功扱いにする
+    （Precondition check failed の主因はこのずれ）。
+    ブランド選択（onBehalfOfUser）は取得・編集とも同じ値を
+    使い、再試行でも外さない（別チャンネルを編集しない）。
+    """
     video_id = entry["id"]
+
+    def post(set_video_id):
+        body = yt_core.playlist_edit_body(
+            "WL", video_id=video_id, add=not remove,
+            set_video_id=set_video_id)
+        data = innertube_post("browse/edit_playlist", body, cookies,
+                              brand_account_id=brand_account_id)
+        ok, reason = yt_core.playlist_edit_status(data)
+        if not ok:
+            raise InnerTubeError(
+                400, "InnerTube browse/edit_playlist が"
+                f"失敗を返しました: {reason}")
+        return data
+
+    if not remove:
+        return post(None)
+
+    def fresh_set_video_id():
+        entries = fetch_playlist_videos(
+            cookies, "WL", brand_account_id=brand_account_id)
+        for e in entries:
+            if e["id"] == video_id:
+                return e.get("set_video_id"), True, len(entries)
+        return None, False, len(entries)
+
     set_video_id = entry.get("set_video_id")
-    if remove and not set_video_id:
-        for e in fetch_playlist_videos(
-                cookies, "WL", brand_account_id=brand_account_id):
-            if e["id"] == video_id and e.get("set_video_id"):
-                set_video_id = e["set_video_id"]
-                break
-    body = yt_core.playlist_edit_body(
-        "WL", video_id=video_id, add=not remove,
-        set_video_id=set_video_id)
-    return innertube_post("browse/edit_playlist", body, cookies,
-                          brand_account_id=brand_account_id)
+    try:
+        fresh, present, _count = fresh_set_video_id()
+        if present:
+            set_video_id = fresh
+    except InnerTubeError:
+        pass  # 取得失敗時は手元の値でまず試す
+    try:
+        return post(set_video_id)
+    except InnerTubeError:
+        fresh, present, count = fresh_set_video_id()
+        if not present and count < 200:
+            return {"status": "STATUS_SUCCEEDED",
+                    "already_removed": True}
+        if present and fresh == set_video_id and set_video_id:
+            # 同じ値で再送しても結果は同じ。動画ID指定へ落とす
+            fresh = None
+        return post(fresh)
 
 
 def create_playlist(cookies, title, privacy="PRIVATE", video_id=None,

@@ -1377,10 +1377,54 @@ class TestInnerTubeParsers(unittest.TestCase):
         add = yt_core.playlist_edit_body("WL", video_id="abcdefghijk")
         self.assertEqual(add["actions"][0]["action"], "ACTION_ADD_VIDEO")
         remove = yt_core.playlist_edit_body(
-            "WL", add=False, set_video_id="set123")
+            "WL", video_id="abcdefghijk", add=False,
+            set_video_id="set123")
         self.assertEqual(remove["actions"][0]["action"],
                          "ACTION_REMOVE_VIDEO")
         self.assertEqual(remove["actions"][0]["setVideoId"], "set123")
+        # 公式形は removedVideoId も併記する
+        self.assertEqual(remove["actions"][0]["removedVideoId"],
+                         "abcdefghijk")
+        # setVideoIdが無い場合は動画ID指定の専用アクション
+        by_id = yt_core.playlist_edit_body(
+            "WL", video_id="abcdefghijk", add=False)
+        self.assertEqual(by_id["actions"][0], {
+            "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+            "removedVideoId": "abcdefghijk"})
+        self.assertEqual(
+            yt_core.playlist_edit_status(
+                {"status": "STATUS_SUCCEEDED"}), (True, ""))
+        self.assertEqual(yt_core.playlist_edit_status({}), (True, ""))
+        ok, _reason = yt_core.playlist_edit_status(
+            {"status": "STATUS_FAILED"})
+        self.assertFalse(ok)
+
+    def test_find_set_video_id(self):
+        # メニューの削除アクションを優先する
+        node = {"menu": {"items": [{"menuServiceItemRenderer": {
+            "serviceEndpoint": {"playlistEditEndpoint": {
+                "playlistId": "WL", "actions": [{
+                    "action": "ACTION_REMOVE_VIDEO",
+                    "setVideoId": "menuSet"}]}}}}]},
+            "watchEndpoint": {"playlistSetVideoId": "watchSet"}}
+        self.assertEqual(yt_core.find_set_video_id(node), "menuSet")
+        self.assertEqual(yt_core.find_set_video_id(
+            {"watchEndpoint": {"playlistSetVideoId": "watchSet"}}),
+            "watchSet")
+        self.assertIsNone(yt_core.find_set_video_id({"x": 1}))
+        self.assertIsNone(yt_core.find_set_video_id(None))
+        # lockupViewModel形式でもsetVideoIdを保持する
+        data = {"contents": [{"lockupViewModel": {
+            "contentId": "lockup12345",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": {"lockupMetadataViewModel": {
+                "title": {"content": "動画"}}},
+            "menu": {"items": [{"serviceEndpoint": {
+                "playlistEditEndpoint": {"actions": [{
+                    "action": "ACTION_REMOVE_VIDEO",
+                    "setVideoId": "lockupSet"}]}}}]}}}]}
+        entries = yt_core.parse_innertube_videos(data)
+        self.assertEqual(entries[0]["set_video_id"], "lockupSet")
 
     def test_playlist_create_body(self):
         body = yt_core.playlist_create_body("マイリスト")

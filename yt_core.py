@@ -2813,6 +2813,45 @@ def _lockup_texts(lockup):
     return title, meta, duration
 
 
+def find_set_video_id(node):
+    """レンダラ内から削除用setVideoIdを取り出す。
+
+    公式Webは playlistVideoRenderer.setVideoId のほか、
+    メニューの playlistEditEndpoint actions や
+    watchEndpoint.playlistSetVideoId にも同じ値を入れる。
+    lockupViewModel形式では後者しか無いことがあるため、
+    メニューの削除アクションを優先して再帰的に探す。
+    """
+    fallback = []
+
+    def walk(n):
+        if isinstance(n, dict):
+            ep = n.get("playlistEditEndpoint")
+            if isinstance(ep, dict):
+                for a in ep.get("actions") or []:
+                    if (isinstance(a, dict)
+                            and a.get("action") == "ACTION_REMOVE_VIDEO"
+                            and isinstance(a.get("setVideoId"), str)
+                            and a["setVideoId"]):
+                        return a["setVideoId"]
+            for key in ("setVideoId", "playlistSetVideoId"):
+                v = n.get(key)
+                if isinstance(v, str) and v and not fallback:
+                    fallback.append(v)
+            for v in n.values():
+                found = walk(v)
+                if found:
+                    return found
+        elif isinstance(n, list):
+            for v in n:
+                found = walk(v)
+                if found:
+                    return found
+        return None
+
+    return walk(node) or (fallback[0] if fallback else None)
+
+
 def parse_innertube_videos(data, limit=60):
     """browse/search/next等の応答から動画エントリを再帰的に取り出す。
 
@@ -2857,7 +2896,8 @@ def parse_innertube_videos(data, limit=60):
                         "duration": _renderer_duration(vr),
                         "published": _renderer_published(vr),
                         "is_live": "LIVE" in badges,
-                        "set_video_id": vr.get("setVideoId"),
+                        "set_video_id": vr.get("setVideoId")
+                            or find_set_video_id(vr),
                     })
                     return
             rr = node.get("reelItemRenderer")
@@ -2903,6 +2943,7 @@ def parse_innertube_videos(data, limit=60):
                         "channel": channel,
                         "duration": duration,
                         "published": _published_from_meta_texts(meta),
+                        "set_video_id": find_set_video_id(lk),
                     })
                     return
             for v in node.values():
@@ -3287,14 +3328,42 @@ def playlist_edit_body(playlist_id, video_id=None, add=True,
                        set_video_id=None, on_behalf_of_user=None):
     if add:
         action = {"action": "ACTION_ADD_VIDEO", "addedVideoId": video_id}
-    else:
-        action = {"action": "ACTION_REMOVE_VIDEO"}
-        if set_video_id:
-            action["setVideoId"] = set_video_id
-        elif video_id:
+    elif set_video_id:
+        # 公式Web／各実装と同じく setVideoId と removedVideoId の
+        # 両方を入れる（片方だけだと Precondition check failed に
+        # なることがある）。
+        action = {"action": "ACTION_REMOVE_VIDEO",
+                  "setVideoId": set_video_id}
+        if video_id:
             action["removedVideoId"] = video_id
+    else:
+        # setVideoIdが取れない場合は動画ID指定の専用アクション。
+        # ACTION_REMOVE_VIDEO + removedVideoId の形は公式に無く、
+        # HTTP 400 (Precondition check failed) になる。
+        action = {"action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+                  "removedVideoId": video_id}
     return {"context": innertube_context(on_behalf_of_user),
             "playlistId": playlist_id, "actions": [action]}
+
+
+def playlist_edit_status(data):
+    """edit_playlist応答の成否。HTTP 200でも STATUS_FAILED が返る。
+
+    (成功か, 理由文) を返す。statusが無い応答は成功扱い
+    （従来どおり。形が変わっても成功を失敗にしない）。
+    """
+    if not isinstance(data, dict):
+        return True, ""
+    status = data.get("status")
+    if not status or status == "STATUS_SUCCEEDED":
+        return True, ""
+    message = ""
+    for key in ("toast", "message"):
+        v = data.get(key)
+        if isinstance(v, str) and v:
+            message = v
+            break
+    return False, message or str(status)
 
 
 # 再生リストの公開範囲（playlist/create の privacyStatus）。
