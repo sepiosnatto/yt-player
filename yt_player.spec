@@ -48,6 +48,8 @@ hiddenimports = [
     "login_helper",
     "yt_core",
     "yt_icons",
+    "yt_updater",
+    "yt_update_check",
     "mpv",
     # pywebview の Windows バックエンド（WebView2 / pythonnet 経由）
     "webview",

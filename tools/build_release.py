@@ -88,6 +88,7 @@ UPDATE_REQUIRED = (
 FORBIDDEN_PREFIXES = (
     "yt_player/data/",       # 設定・Cookie・履歴（ログイン状態そのもの）
     "yt_player/downloads/",  # 保存した動画
+    "yt_player/installed_version.txt",  # 自動更新が残す版ファイル
     # PO Token provider は同梱しない
     "yt_player/tools/bgutil-ytdlp-pot-provider/",
 )
@@ -254,7 +255,7 @@ def assemble(deno):
         f.write("youtubei.js 18.3.0 / googlevideo 5.2.0\n")
 
     # 個人データの混入防止（dist へ手で置かれた場合の安全弁）
-    for forbidden in ("data", "downloads"):
+    for forbidden in ("data", "downloads", "installed_version.txt"):
         path = os.path.join(DIST_DIR, forbidden)
         if os.path.exists(path):
             raise SystemExit(

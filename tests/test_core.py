@@ -3492,6 +3492,9 @@ class ReleasePackagingTest(unittest.TestCase):
                 full + ["yt_player/downloads/a.mkv"], "full")
         with self.assertRaises(ValueError):
             build_release.verify_zip_names(
+                update + ["yt_player/installed_version.txt"], "update")
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
                 update + ["yt_player/_internal/x.dll"], "update")
         with self.assertRaises(ValueError):
             build_release.verify_zip_names(

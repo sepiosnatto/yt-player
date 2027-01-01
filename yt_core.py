@@ -106,6 +106,11 @@ DEFAULT_SETTINGS = {
     # 切り分け用詳細ログ。既定OFFで、エラーと最小限の状態だけ出す。
     # 環境変数 YT_PLAYER_VERBOSE_LOG が設定されていればそちらを優先。
     "verbose_log": False,
+    # アプリ内アップデート（nico-playerと同じ既定: どちらもON）。
+    # check がOFFなら起動時の確認自体が走らず、auto も働かない。
+    # ソース実行では確認と通知だけで、差し替えはしない。
+    "check_updates_on_startup": True,
+    "auto_update_on_startup": True,
 }
 
 # 設定画面で選択式（トグルボタン）にする項目の選択肢（表示名, 保存値）。

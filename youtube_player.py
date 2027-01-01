@@ -81,6 +81,7 @@ if "--login-helper" in sys.argv[1:]:
         [a for a in sys.argv[1:] if a != "--login-helper"]))
 
 import yt_icons  # noqa: E402
+import yt_updater  # noqa: E402
 
 
 # ------------------------------------------------------------------ ログ
@@ -136,7 +137,8 @@ try:
         QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView,
         QListWidget,
         QListWidgetItem, QMainWindow, QMenu,
-        QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
+        QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
+        QScrollArea, QSlider,
         QSpinBox, QSplitter,
         QSizePolicy, QStackedWidget, QStyledItemDelegate, QStyle,
         QStyleOptionSlider, QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
@@ -146,6 +148,8 @@ except ImportError:
     print("PySide6 が見つかりません。先に次を実行してください:\n"
           "    py -m pip install -r requirements.txt")
     raise SystemExit(2)
+
+from yt_update_check import UpdateChecker, UpdateNotice  # noqa: E402
 
 
 # ------------------------------------------------------------------ ワーカー
@@ -2106,6 +2110,18 @@ class RightPanel(QWidget):
         self.stack.addWidget(self._build_subtitle_list())
         self.stack.addWidget(self._build_music())
         layout.addWidget(self.stack, 1)
+        # パネルの一番下: アップデートのお知らせ（nico-playerと同じ。
+        # 新版があるときだけ出す。押すと更新の確認ダイアログ）
+        self.update_notice_row = QWidget()
+        n_row = QHBoxLayout(self.update_notice_row)
+        n_row.setContentsMargins(0, 0, 0, 0)
+        n_row.addStretch(1)
+        self.update_notice_btn = UpdateNotice()
+        self.update_notice_btn.clicked.connect(
+            host.on_update_notice_clicked)
+        n_row.addWidget(self.update_notice_btn)
+        self.update_notice_row.setVisible(False)
+        layout.addWidget(self.update_notice_row)
         self.subtitle_list_mode = False
         self.music_mode = False
         self._subtitle_follow_until = 0.0
@@ -2120,6 +2136,16 @@ class RightPanel(QWidget):
             self.detach_requested.emit()
         else:
             super().closeEvent(event)
+
+    def show_update_notice(self, version):
+        self.update_notice_btn.show_version(version)
+        self.update_notice_btn.apply_theme(
+            self.host.settings.get("theme", "dark"))
+        self.update_notice_row.setVisible(True)
+
+    def hide_update_notice(self):
+        self.update_notice_btn.clear_version()
+        self.update_notice_row.setVisible(False)
 
     # ---- 字幕一覧モード
     def _build_subtitle_list(self):
@@ -3562,13 +3588,70 @@ class SettingsDialog(QDialog):
         name_lbl = QLabel(yt_core.APP_NAME)
         name_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
         info_lay.addWidget(name_lbl)
-        info_lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
+        info_lay.addWidget(QLabel(
+            f"バージョン: {yt_updater.current_version(BASE_DIR)}"))
         desc = QLabel(
             "nico-player風にYouTubeを見るための簡易再生ツールです。"
             "字幕一覧・SponsorBlock・コメント表示・ライブチャット・"
             "Musicモード・動画の保存に対応しています。")
         desc.setWordWrap(True)
         info_lay.addWidget(desc)
+
+        up_lay = self._group(lay, "アップデート")
+        self.check_updates_chk = QCheckBox(
+            "起動時にアップデートを確認する")
+        self.check_updates_chk.setToolTip(
+            "起動後に GitHub Releases で新しい版が出ていないか"
+            "静かに確認します。")
+        self.check_updates_chk.setChecked(bool(self.host.settings.get(
+            "check_updates_on_startup", True)))
+        self.check_updates_chk.toggled.connect(
+            self.host.set_check_updates_on_startup)
+        self.check_updates_chk.toggled.connect(
+            self._on_check_updates_toggled)
+        up_lay.addWidget(self.check_updates_chk)
+        self.auto_update_chk = QCheckBox(
+            "起動時に自動でアップデートする（exe版のみ）")
+        self.auto_update_chk.setToolTip(
+            "新しい版が見つかったら、確認なしでダウンロードして"
+            "再起動します。土台世代が変わった版は全部入りで更新します。\n"
+            "上の「起動時にアップデートを確認する」がオフのときは"
+            "働きません。ソース実行では通知だけです。")
+        self.auto_update_chk.setChecked(bool(self.host.settings.get(
+            "auto_update_on_startup", True)))
+        self.auto_update_chk.toggled.connect(
+            self.host.set_auto_update_on_startup)
+        up_lay.addWidget(self.auto_update_chk)
+        self._on_check_updates_toggled(
+            self.check_updates_chk.isChecked())
+        up_row = QHBoxLayout()
+        self.update_check_btn = QPushButton("アップデートを確認")
+        self.update_check_btn.setCursor(Qt.PointingHandCursor)
+        self.update_check_btn.clicked.connect(
+            lambda: self.host.check_for_updates(manual=True))
+        up_row.addWidget(self.update_check_btn)
+        up_row.addStretch(1)
+        up_lay.addLayout(up_row)
+        self.update_status_lbl = QLabel(
+            self.host.updater.status_text)
+        self.update_status_lbl.setWordWrap(True)
+        up_lay.addWidget(self.update_status_lbl)
+        up_lay.addWidget(self._note(
+            "更新しても data/（設定・ログイン・履歴）と downloads/ は"
+            "消えません。失敗したときは GitHub のリリースページから"
+            "手動で更新できます。"))
+        self.host.updater.checking_changed.connect(
+            self._set_update_checking)
+        self.host.updater.status_changed.connect(
+            self.update_status_lbl.setText)
+        self._set_update_checking(self.host.updater.checking)
+
+    def _on_check_updates_toggled(self, enabled):
+        # 確認自体がオフなら自動更新は働かないので、押せなくして示す
+        self.auto_update_chk.setEnabled(bool(enabled))
+
+    def _set_update_checking(self, checking):
+        self.update_check_btn.setEnabled(not checking)
 
 
 
@@ -3579,6 +3662,10 @@ class MainWindow(QMainWindow):
     audio_error_403 = Signal(str)
     # 保存ワーカー（別スレッド）から進捗表示をメインスレッドへ伝える
     download_progress = Signal(str)
+    # アプリ内アップデートのダウンロード: 進捗 / 準備完了 / 失敗
+    update_progress = Signal(int, str)
+    update_ready = Signal(object)
+    update_failed = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -3586,6 +3673,20 @@ class MainWindow(QMainWindow):
         self.resize(1280, 760)
         self.settings = yt_core.load_settings(SETTINGS_PATH)
         _set_verbose_log(self.settings)
+        # アプリ内アップデート（nico-playerと同じ作法。確認の状態は
+        # UpdateChecker が持つ）
+        self._update_cancel = None
+        self._update_progress_dlg = None
+        self.updater = UpdateChecker(
+            parent=self,
+            current_version=yt_updater.current_version(BASE_DIR))
+        self.updater.new_version_available.connect(
+            self.on_new_version_available)
+        self.updater.up_to_date.connect(self.on_up_to_date)
+        self.updater.failed.connect(self.on_update_check_failed)
+        self.update_progress.connect(self.on_update_progress)
+        self.update_ready.connect(self.on_update_ready)
+        self.update_failed.connect(self.on_update_failed)
         self.history = yt_core.HistoryStore(HISTORY_PATH)
         self.channels = self._load_channels()
         self.player = None
@@ -3953,6 +4054,12 @@ class MainWindow(QMainWindow):
         # 初回クリック時の待ちを減らすため、yt-dlp の import を裏で先に済ませる
         threading.Thread(target=_preload_yt_dlp, daemon=True).start()
         QTimer.singleShot(0, self.init_player)
+        # 起動後に1回だけ、新しい版が出ていないか静かに確認する
+        # （設定でオフ可。exe版で自動更新がオンなら確認なしで
+        #  ダウンロード〜再起動まで進む）
+        if bool(self.settings.get("check_updates_on_startup", True)):
+            QTimer.singleShot(
+                2500, lambda: self.check_for_updates(manual=False))
 
 
     def run_worker(self, fn, on_done, on_failed):
@@ -4426,6 +4533,253 @@ class MainWindow(QMainWindow):
         if save:
             self.update_setting("always_on_top", bool(on))
 
+    # ---- アプリ内アップデート（nico-playerと同じ作法）
+
+    def set_check_updates_on_startup(self, enabled):
+        self.update_setting("check_updates_on_startup", bool(enabled))
+
+    def set_auto_update_on_startup(self, enabled):
+        self.update_setting("auto_update_on_startup", bool(enabled))
+
+    def check_for_updates(self, manual=True):
+        if not self.updater.check(manual=manual) and manual:
+            QMessageBox.information(
+                self, "アップデート確認",
+                "現在、アップデートを確認しています。完了までお待ちください。")
+
+    def _pick_update_asset(self, release):
+        return yt_updater.select_update_asset(
+            release, yt_updater.installed_runtime_compat(BASE_DIR))
+
+    def on_new_version_available(self, release, manual):
+        latest = release.get("version") or release.get("tag_name") or ""
+        _log(f"[update] 新しいバージョン: v{latest} "
+             f"(現在 v{self.updater.current_version})")
+        self.panel.show_update_notice(latest)
+        asset = self._pick_update_asset(release)
+        action = yt_updater.startup_update_action(
+            manual=bool(manual), frozen=_IS_FROZEN,
+            auto_enabled=bool(self.settings.get(
+                "auto_update_on_startup", True)),
+            asset=asset)
+        if action == yt_updater.STARTUP_ACTION_DIALOG:
+            self.show_update_dialog(release)
+        elif action == yt_updater.STARTUP_ACTION_AUTO:
+            _log(f"[update] 起動時の自動アップデートを開始: v{latest}")
+            self._start_self_update(release, asset=asset, auto=True)
+        else:
+            _log("[update] 通知のみ（ソース版または自動更新オフ／zipなし）")
+
+    def on_up_to_date(self, manual):
+        self.panel.hide_update_notice()
+        if manual:
+            QMessageBox.information(
+                self, "アップデート確認",
+                f"最新版です（v{self.updater.current_version}）。")
+
+    def on_update_check_failed(self, message, manual):
+        # 起動時の自動確認では静かにスキップする
+        _log(f"[update] 更新確認をスキップ: {message}")
+        if manual:
+            QMessageBox.information(self, "アップデート確認", message)
+
+    def on_update_notice_clicked(self):
+        release = self.updater.latest_release
+        if release:
+            self.show_update_dialog(release)
+        else:
+            self.check_for_updates(manual=True)
+
+    def show_update_dialog(self, release):
+        latest = release.get("version") or release.get("tag_name") or ""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("アップデートのお知らせ")
+        dlg.setMinimumWidth(560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 12)
+        lay.setSpacing(8)
+        head = QLabel(f"新しいバージョン v{latest} が利用可能です。")
+        head.setStyleSheet("font-size: 15px; font-weight: bold;")
+        lay.addWidget(head)
+        lay.addWidget(QLabel(
+            f"現在: v{self.updater.current_version}   最新: v{latest}"))
+        asset = self._pick_update_asset(release)
+        if _IS_FROZEN and (asset.get("url") or asset.get("api_url")):
+            if asset.get("kind") == "update":
+                how = ("この更新は軽量版です（アプリ本体と説明書・"
+                       "SABR中継ソースだけを差し替えます）。")
+            else:
+                how = ("この更新は全部入りです（土台世代が変わったか、"
+                       "軽量版が使えないため、同梱物ごと入れ替えます）。")
+            size = asset.get("size") or 0
+            if size > 0:
+                how += f"ダウンロードは約 {size / 1048576:.1f} MB です。"
+            how += "設定・ログイン状態・保存した動画はそのまま残ります。"
+            how_label = QLabel(how)
+            how_label.setWordWrap(True)
+            lay.addWidget(how_label)
+        notes = QTextBrowser(dlg)
+        notes.setPlainText(
+            release.get("body") or "（リリースノートはありません）")
+        notes.setFixedHeight(220)
+        lay.addWidget(notes)
+        if not _IS_FROZEN:
+            note = QLabel(
+                "現在は Python ソース版で起動しています。\n"
+                "このままでは exe 用の更新を当てられないので、"
+                "「git pull」で更新するか、GitHub Releases から "
+                "exe 版を取得してください。")
+            note.setWordWrap(True)
+            lay.addWidget(note)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        page_btn = QPushButton("リリースページを開く")
+        page_btn.setCursor(Qt.PointingHandCursor)
+        page_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(
+            release.get("html_url") or yt_updater.RELEASES_PAGE_URL)))
+        row.addWidget(page_btn)
+        if _IS_FROZEN:
+            later_btn = QPushButton("あとで")
+            later_btn.setCursor(Qt.PointingHandCursor)
+            later_btn.clicked.connect(dlg.reject)
+            now_btn = QPushButton("今すぐ更新して再起動")
+            now_btn.setCursor(Qt.PointingHandCursor)
+            now_btn.setDefault(True)
+
+            def start_now():
+                dlg.accept()
+                self._start_self_update(release)
+
+            now_btn.clicked.connect(start_now)
+            row.addWidget(later_btn)
+            row.addWidget(now_btn)
+        else:
+            close_btn = QPushButton("閉じる")
+            close_btn.setCursor(Qt.PointingHandCursor)
+            close_btn.clicked.connect(dlg.reject)
+            row.addWidget(close_btn)
+        lay.addLayout(row)
+        dlg.exec()
+
+    def _start_self_update(self, release, asset=None, auto=False):
+        if not _IS_FROZEN:
+            QMessageBox.information(
+                self, "アップデート",
+                "ソース版では自動更新を適用できません。「git pull」で"
+                "更新するか、GitHub Releases から exe 版を"
+                "取得してください。")
+            return
+        if self._update_progress_dlg is not None:
+            return
+        if asset is None:
+            asset = self._pick_update_asset(release)
+        if not (asset.get("url") or asset.get("api_url")):
+            QMessageBox.warning(
+                self, "アップデート",
+                "リリースに配布用の zip が見つかりませんでした。\n"
+                "GitHub のリリースページから手動でダウンロード"
+                "してください。")
+            return
+        self._update_cancel = threading.Event()
+        if auto:
+            label = "起動時の自動アップデートをダウンロードしています…"
+        elif asset.get("kind") == "update":
+            label = "軽量アップデートをダウンロードしています…"
+        else:
+            label = "アップデートをダウンロードしています…"
+        dlg = QProgressDialog(label, "キャンセル", 0, 100, self)
+        dlg.setWindowTitle("アップデート")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        dlg.canceled.connect(self._cancel_self_update)
+        self._update_progress_dlg = dlg
+        dlg.show()
+        cancel = self._update_cancel
+
+        def worker():
+            try:
+                info = yt_updater.apply_update(
+                    release, progress=self._report_update_progress,
+                    cancel=cancel, asset=asset, base_dir=BASE_DIR)
+            except yt_updater.UpdateCancelled:
+                self.update_failed.emit("__cancelled__")
+            except Exception as e:  # noqa: BLE001
+                self.update_failed.emit(str(e))
+            else:
+                self.update_ready.emit(info)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cancel_self_update(self):
+        if self._update_cancel is not None:
+            self._update_cancel.set()
+        dlg = self._update_progress_dlg
+        if dlg is not None:
+            dlg.setLabelText("中止しています…")
+            btn = dlg.findChild(QPushButton)
+            if btn is not None:
+                btn.setEnabled(False)
+
+    def _report_update_progress(self, done, total):
+        if total and total > 0:
+            pct = max(0, min(100, int(done * 100 / total)))
+            msg = (f"ダウンロード中… {done / 1048576:.1f} / "
+                   f"{total / 1048576:.1f} MB")
+        else:
+            pct = -1
+            msg = f"ダウンロード中… {done / 1048576:.1f} MB"
+        self.update_progress.emit(pct, msg)
+
+    def on_update_progress(self, pct, msg):
+        dlg = self._update_progress_dlg
+        if dlg is None:
+            return
+        if pct < 0:
+            if dlg.minimum() != 0 or dlg.maximum() != 0:
+                dlg.setRange(0, 0)
+        else:
+            if dlg.maximum() != 100:
+                dlg.setRange(0, 100)
+            dlg.setValue(pct)
+        dlg.setLabelText(msg)
+
+    def on_update_ready(self, info):
+        self._update_cancel = None
+        _log(f"[update] helper started: {info.get('script_path')}")
+        dlg = self._update_progress_dlg
+        if dlg is not None:
+            dlg.setLabelText("更新を開始します…アプリを再起動します")
+            dlg.setRange(0, 100)
+            dlg.setValue(100)
+            dlg.setCancelButton(None)
+        # ヘルパーはこのプロセスの終了を待っている。closeEvent の
+        # 共通終了処理（位置保存・SABR停止等）を通してから終了する。
+        QTimer.singleShot(1500, self._shutdown_for_update)
+
+    def _shutdown_for_update(self):
+        self.close()
+        QApplication.quit()
+
+    def on_update_failed(self, message):
+        self._update_cancel = None
+        dlg = self._update_progress_dlg
+        self._update_progress_dlg = None
+        if dlg is not None:
+            dlg.close()
+        if message == "__cancelled__":
+            _log("[update] ユーザーがアップデートを中止した")
+            self.updater.set_status("アップデートを中止しました。")
+            return
+        _warn_log(f"[update] 失敗: {message}")
+        self.updater.set_status("アップデートに失敗しました。")
+        QMessageBox.warning(
+            self, "アップデート",
+            f"アップデートを適用できませんでした。\n{message}\n\n"
+            "GitHub のリリースページから手動で更新することもできます。")
+
     def _apply_button_icons(self):
         """操作バー・URLバーのアイコンをテーマ色で描き直す（nico式線画）。"""
         theme = getattr(self, "_icon_theme", None) \
@@ -4561,6 +4915,8 @@ class MainWindow(QMainWindow):
         self._refresh_video_row_views()
         if panel is not None and hasattr(panel, "refresh_description"):
             panel.refresh_description()
+        if panel is not None and hasattr(panel, "update_notice_btn"):
+            panel.update_notice_btn.apply_theme(theme)
 
     def set_subtitle_font_size(self, size):
         self.update_setting("subtitle_font_size", int(size))
