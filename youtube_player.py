@@ -142,7 +142,7 @@ class YtdlTimingLogger:
 
 def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
                 use_ad_context=False, player_clients=None,
-                pot_enabled=None):
+                pot_enabled=None, quality_cap=1080):
     import yt_dlp
     opts = {
         "quiet": True,
@@ -260,7 +260,9 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         else:
             retry_elapsed = time.perf_counter() - t1
             total = first_elapsed + retry_elapsed
-            if yt_core.has_playable_formats(retry_info):
+            if yt_core.has_playable_formats(retry_info) and not (
+                    pot_home and yt_core.pot_result_insufficient(
+                        retry_info, quality_cap)):
                 return _attach_timing(
                     retry_info, total, True, retry_elapsed, False)
             if not pot_home:
@@ -269,15 +271,21 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
                         retry_info, total, True, retry_elapsed, False)
                 return _attach_timing(
                     info, total, True, retry_elapsed, False)
-            # POT経路でも再生可能形式が無い。従来経路へ落とす（下）。
-            info = retry_info if info is None else info
+            # POT経路でも再生可能形式が無い／不十分。従来経路へ落とす（下）。
+            # 取り直し側に再生可能形式があれば、そちらを保険として保持する。
+            if info is None or yt_core.has_playable_formats(retry_info):
+                info = retry_info
             first_elapsed = total
-    if pot_home and not yt_core.has_playable_formats(info):
-        # mweb + POT で失敗／形式なし（ライブ・年齢制限・生成失敗等）。
-        # 従来の tv_downgraded 経路で取り直す。ここも失敗したら例外を
-        # そのまま上げ、呼び出し側で取得失敗として表示する。
-        print("[yt-player] po token path failed; "
-              "falling back to tv_downgraded", flush=True)
+    pot_reason = (yt_core.pot_fallback_reason(info, quality_cap)
+                  if pot_home else None)
+    if pot_home and pot_reason:
+        # mweb + POT で失敗／形式なし／SABR-only で低画質のみ等。
+        # 従来の tv_downgraded 経路で取り直す。取り直しも失敗したら、
+        # POT側に再生可能形式があればそちらで再生し、無ければ例外を
+        # そのまま上げて呼び出し側で取得失敗として表示する。
+        print("[yt-player] po token path insufficient "
+              f"({pot_reason}); falling back to tv_downgraded",
+              flush=True)
         fallback_opts = dict(opts)
         fallback_args = yt_core.build_extractor_args(
             use_ad_context=use_ad_context,
@@ -287,8 +295,18 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         else:
             fallback_opts.pop("extractor_args", None)
         t1 = time.perf_counter()
-        with yt_dlp.YoutubeDL(fallback_opts) as ydl:
-            fallback_info = ydl.extract_info(url, download=False)
+        try:
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                fallback_info = ydl.extract_info(url, download=False)
+        except Exception:
+            retry_elapsed = time.perf_counter() - t1
+            if yt_core.has_playable_formats(info):
+                print("[yt-player] tv_downgraded fallback failed; "
+                      "using po token path result", flush=True)
+                return _attach_timing(
+                    info, first_elapsed + retry_elapsed,
+                    True, retry_elapsed, True)
+            raise
         retry_elapsed = time.perf_counter() - t1
         return _attach_timing(
             fallback_info, first_elapsed + retry_elapsed,
@@ -1290,6 +1308,7 @@ class MainWindow(QMainWindow):
         self.history = yt_core.HistoryStore(HISTORY_PATH)
         self.channels = self._load_channels()
         self.player = None
+        self._closing = False
         self.current_info = None
         self.current_entry = None
         self.pending_seek = 0.0
@@ -1927,7 +1946,8 @@ class MainWindow(QMainWindow):
                 cookiefile=COOKIES_PATH if self.logged_in else None,
                 use_ad_context=use_ad,
                 pot_enabled=bool(
-                    self.settings.get("pot_enabled", True))),
+                    self.settings.get("pot_enabled", True)),
+                quality_cap=int(self.settings.get("quality_cap", 1080))),
             lambda info: self.on_resolved(info, token),
             lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
 
@@ -2334,7 +2354,10 @@ class MainWindow(QMainWindow):
         if seg is None or key(seg) in self._sponsor_skipped:
             return
         self._sponsor_skipped.add(key(seg))
-        self.player.seek(seg.end + 0.05, reference="absolute")
+        try:
+            self.player.seek(seg.end + 0.05, reference="absolute")
+        except Exception:  # noqa: BLE001  # core shutdown 後等
+            return
         self.status_label.setText(
             "SponsorBlock: "
             f"{yt_core.sponsorblock_category_label(seg.category)}区間を"
@@ -2485,7 +2508,10 @@ class MainWindow(QMainWindow):
             return 0.0
 
     def on_tick(self):
-        if self.player is None or self.current_info is None:
+        # 終了処理中・mpv core shutdown 後はプロパティ参照で
+        # ShutdownError になるため、タイマーを止めた上でここでも弾く。
+        if self._closing or self.player is None \
+                or self.current_info is None:
             return
         if self._waiting_playback:
             return
@@ -2517,7 +2543,10 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         if self.pending_seek and mpv_duration:
-            self.player.seek(self.pending_seek, reference="absolute")
+            try:
+                self.player.seek(self.pending_seek, reference="absolute")
+            except Exception:  # noqa: BLE001  # core shutdown 後等
+                return
             self.pending_seek = 0.0
         # 音声URLが403等で開けないと、無音のまま進んだり同じ場所で
         # 止まったりする。コーデック未取得、または再生位置が6秒以上
@@ -2582,7 +2611,7 @@ class MainWindow(QMainWindow):
         else:
             self.time_label.setText(
                 f"{yt_core.format_time(pos)} / {yt_core.format_time(duration)}")
-        if not self.player.pause:
+        if not paused:
             self._check_sponsor_skip(pos)
         if self.cc_on and self.cues:
             self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
@@ -3153,7 +3182,12 @@ class MainWindow(QMainWindow):
         self.panel.feed_list.addItem(f"取得に失敗しました: {msg}")
 
     def closeEvent(self, event):
-        # 閉じた後に待機タイマーが再生を始めないようにする
+        # 閉じた後に待機タイマーが再生を始めないようにする。
+        # on_tick も止め、mpv core shutdown 後の参照を防ぐ。
+        self._closing = True
+        timer = getattr(self, "timer", None)
+        if timer is not None:
+            timer.stop()
         self._play_token += 1
         self._waiting_playback = False
         self._save_position()

@@ -99,13 +99,59 @@ class PotProviderTest(unittest.TestCase):
             {"youtube": {"use_ad_playback_context": ["true"],
                          "player_client": ["mweb"]},
              "youtubepot-bgutilscript":
-                 {"server_home": ["C:\\bgutil\\server"]}})
+                 {"server_home": ["C:\\bgutil\\server"]},
+             # http provider の ping 待ちを避けるため閉じたポートへ
+             "youtubepot-bgutilhttp":
+                 {"base_url": ["http://127.0.0.1:9"]}})
         self.assertEqual(
             yt_core.build_extractor_args(player_clients=["tv_downgraded"]),
             {"youtube": {"player_client": ["tv_downgraded"]}})
 
     def test_default_setting_enabled(self):
         self.assertTrue(yt_core.DEFAULT_SETTINGS["pot_enabled"])
+
+    @staticmethod
+    def _fmt(height, vcodec="vp9", acodec="none"):
+        return {"format_id": str(height), "url": "https://example.invalid/v",
+                "height": height, "vcodec": vcodec, "acodec": acodec}
+
+    def test_fallback_reason_sabr_only_360p_combined(self):
+        # 実機: mweb+POT でも SABR-only で format 18（360p一体）だけ
+        info = {"formats": [self._fmt(360, "avc1.42001E", "mp4a.40.2")]}
+        self.assertEqual(
+            yt_core.pot_fallback_reason(info, 1080), "low_height")
+        self.assertTrue(yt_core.pot_result_insufficient(info, 1080))
+
+    def test_fallback_reason_respects_low_quality_cap(self):
+        # 上限360p設定なら360p一体形式で十分（誤判定しない）
+        info = {"formats": [self._fmt(360, "avc1.42001E", "mp4a.40.2")]}
+        self.assertIsNone(yt_core.pot_fallback_reason(info, 360))
+        # 上限480pなら360pでは不足
+        self.assertEqual(
+            yt_core.pot_fallback_reason(info, 480), "low_height")
+
+    def test_fallback_reason_sufficient_720p_with_audio(self):
+        info = {"formats": [
+            self._fmt(720), self._fmt(1080),
+            {"format_id": "251", "url": "https://example.invalid/a",
+             "vcodec": "none", "acodec": "opus"}]}
+        self.assertIsNone(yt_core.pot_fallback_reason(info, 1080))
+
+    def test_fallback_reason_no_audio(self):
+        info = {"formats": [self._fmt(1080)]}
+        self.assertEqual(
+            yt_core.pot_fallback_reason(info, 1080), "no_audio")
+
+    def test_fallback_reason_no_formats_and_live(self):
+        self.assertEqual(yt_core.pot_fallback_reason(None), "no_formats")
+        self.assertEqual(
+            yt_core.pot_fallback_reason({"formats": []}), "no_formats")
+        # ストーリーボードのみ
+        self.assertEqual(yt_core.pot_fallback_reason(
+            {"formats": [self._fmt(90, "none", "none")]}), "no_formats")
+        # ライブは画質判定の対象外
+        self.assertIsNone(yt_core.pot_fallback_reason(
+            {"is_live": True, "formats": [self._fmt(360)]}))
 
 
 class TestShorts(unittest.TestCase):

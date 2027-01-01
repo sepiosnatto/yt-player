@@ -396,6 +396,12 @@ def player_clients_pref(env=None):
 # 要求されず生成もされない（ログに Generating 行が出ない）。
 # POT有効時は player_client を mweb 単体へ切り替える。複数クライアント
 # 混在だと、形式選択がトークンの付いていない側のURLを掴みうるため。
+# なお実機（2027-01-01）では mweb でも SABR-only 実験に当たり、
+# トークン生成成功でも 360p 一体形式しか残らなかった。Guide 上
+# GVS トークンが効く代替は web_safari（HLS はトークン不要で
+# SABR-only の web と同系）・web_music 等で、web_embedded / tv 系は
+# トークン自体が要求されず帯域制限対策にならない。よってクライアントは
+# mweb のまま、結果が不十分なら従来経路へ戻す（pot_fallback_reason）。
 POT_ENV = "YT_PLAYER_POT"
 POT_HOME_ENV = "YT_PLAYER_POT_HOME"
 POT_CLIENTS = ("mweb",)
@@ -472,7 +478,84 @@ def build_extractor_args(use_ad_context=False, player_clients=None,
         args["youtube"] = youtube
     if pot_home:
         args["youtubepot-bgutilscript"] = {"server_home": [pot_home]}
+        # プラグインは http provider も登録し、優先度が script より高い
+        # ため、常駐サーバーが無くてもまず 127.0.0.1:4416 へ ping して
+        # 失敗を待ってから script へ回る（実機で約2秒）。
+        # 2.0.2 には http provider を無効化する extractor arg が無いので、
+        # base_url を閉じている discard ポートへ向けて即座に失敗させる。
+        # 本アプリは script モード専用で、http サーバーは使わない。
+        args["youtubepot-bgutilhttp"] = {
+            "base_url": ["http://127.0.0.1:9"]}
     return args or None
+
+
+# POT/mweb 経路の結果がこの画質（縦ピクセル）に届かなければ、
+# SABR-only 実験等で形式が削られたとみなして従来経路へ戻す。
+# 設定の画質上限がこれより低い場合は上限までで十分とする。
+POT_MIN_HEIGHT = 720
+
+
+def pot_fallback_reason(info, quality_cap=1080):
+    """POT/mweb 経路の取得結果が不十分なら理由コード、十分なら None。
+
+    実機では mweb + PO Token 生成成功でも SABR-only 実験により
+    https 形式がほぼスキップされ、360p 一体形式（format 18）だけが
+    残った。その場合は従来 tv_downgraded 経路の方が画質が良いので、
+    次のいずれかで不十分と判定する。
+
+    - 再生できる形式が無い: "no_formats"
+    - 最高画質が min(quality_cap, 720) 未満: "low_height"
+      （画質上限を 360p 等に設定している場合は誤判定しない）
+    - 映像のみ形式しか無く音声が付かない: "no_audio"
+      （一体形式で画質が足りていれば音声込みなので十分とする）
+
+    ライブ配信は HLS が正規経路で画質判定に合わないため対象外。
+    画質（height）が読めない形式だけのときは、誤って戻さないよう
+    十分とみなす（音声なし判定だけは行う）。
+    """
+    if not info or not isinstance(info, dict):
+        return "no_formats"
+    entries = info.get("entries") or [info]
+    entry = next((e for e in entries
+                  if e and isinstance(e, dict)), None)
+    if entry is None:
+        return "no_formats"
+    if entry.get("is_live"):
+        return None
+    formats = [f for f in entry.get("formats") or []
+               if isinstance(f, dict) and f.get("url")]
+    videos = [f for f in formats
+              if f.get("vcodec") not in (None, "none")]
+    if not videos:
+        return "no_formats"
+    try:
+        cap = int(quality_cap)
+    except (TypeError, ValueError):
+        cap = 1080
+    required = min(cap, POT_MIN_HEIGHT) if cap > 0 else POT_MIN_HEIGHT
+    heights = []
+    for f in videos:
+        try:
+            h = int(float(f.get("height")))
+        except (TypeError, ValueError):
+            continue
+        if h > 0:
+            heights.append(h)
+    if heights and max(heights) < required:
+        return "low_height"
+    has_audio_only = any(
+        f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none") for f in formats)
+    has_combined = any(
+        f.get("acodec") not in (None, "none") for f in videos)
+    if not has_audio_only and not has_combined:
+        return "no_audio"
+    return None
+
+
+def pot_result_insufficient(info, quality_cap=1080):
+    """POT/mweb 経路の結果を捨てて従来経路へ戻すべきか。"""
+    return pot_fallback_reason(info, quality_cap) is not None
 
 
 def _exclude_format_ids(items, exclude_ids):
