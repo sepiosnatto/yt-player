@@ -815,6 +815,9 @@ class TestSubtitles(unittest.TestCase):
         self.assertFalse(state["list_enabled"])
         self.assertEqual(state["placeholder"], "字幕なし")
         self.assertEqual(state["status"], "字幕なし")
+        # 字幕欄の「字幕なし」は数秒で消す一時表示（言語欄は残る）
+        self.assertTrue(state["status_transient"])
+        self.assertGreater(yt_core.SUBTITLE_NONE_STATUS_MS, 0)
         self.assertIn("字幕データがありません", state["tooltip"])
 
     def test_subtitle_controls_loading_disabled(self):
@@ -842,6 +845,7 @@ class TestSubtitles(unittest.TestCase):
         self.assertFalse(state["cc_enabled"])
         self.assertFalse(state["list_enabled"])
         self.assertEqual(state["status"], "字幕を取得できません")
+        self.assertFalse(state.get("status_transient", False))
 
     def test_subtitle_controls_live_waiting_then_ready(self):
         waiting = yt_core.subtitle_control_state(
@@ -909,6 +913,84 @@ class TestLabels(unittest.TestCase):
             {"start_time": 0, "title": "導入"},
         ]})
         self.assertEqual([c.title for c in chapters], ["導入", "本編"])
+
+
+
+class ShareTest(unittest.TestCase):
+    """共有ボタン・再生中URL表示の純関数。"""
+
+    VID = "dQw4w9WgXcQ"
+
+    def test_canonical_watch_and_shorts(self):
+        self.assertEqual(
+            yt_core.canonical_video_url(self.VID),
+            f"https://www.youtube.com/watch?v={self.VID}")
+        self.assertEqual(
+            yt_core.canonical_video_url(self.VID, is_shorts=True),
+            f"https://www.youtube.com/shorts/{self.VID}")
+        self.assertIsNone(yt_core.canonical_video_url("short"))
+        self.assertIsNone(yt_core.canonical_video_url(None))
+
+    def test_canonical_start_position(self):
+        self.assertEqual(
+            yt_core.canonical_video_url(self.VID, start_seconds=83.9),
+            f"https://www.youtube.com/watch?v={self.VID}&t=83s")
+        self.assertEqual(
+            yt_core.canonical_video_url(
+                self.VID, is_shorts=True, start_seconds=5),
+            f"https://www.youtube.com/shorts/{self.VID}?t=5s")
+        # 先頭・不正値は付けない
+        self.assertNotIn("t=", yt_core.canonical_video_url(
+            self.VID, start_seconds=0))
+        self.assertNotIn("t=", yt_core.canonical_video_url(
+            self.VID, start_seconds="x"))
+
+    def test_share_url_from_entry_and_info(self):
+        self.assertEqual(
+            yt_core.share_url(entry={"id": self.VID}),
+            f"https://www.youtube.com/watch?v={self.VID}")
+        self.assertEqual(
+            yt_core.share_url(entry={"id": self.VID, "is_shorts": True}),
+            f"https://www.youtube.com/shorts/{self.VID}")
+        # info が entry より優先（プレイリスト先頭再生など）
+        self.assertEqual(
+            yt_core.share_url(entry={"id": "aaaaaaaaaaa"},
+                              info={"id": self.VID}),
+            f"https://www.youtube.com/watch?v={self.VID}")
+        self.assertIsNone(yt_core.share_url())
+        self.assertIsNone(yt_core.share_url(entry={"kind": "album",
+                                                  "browse_id": "MPREb_x"}))
+
+    def test_share_url_music_is_watch(self):
+        # Musicの曲は縦長でも watch 形式
+        self.assertEqual(
+            yt_core.share_url(entry={"id": self.VID, "kind": "song",
+                                     "is_shorts": True}),
+            f"https://www.youtube.com/watch?v={self.VID}")
+
+    def test_embed_code(self):
+        code = yt_core.embed_code(self.VID, title='a"b<c>')
+        self.assertIn(
+            f'src="https://www.youtube.com/embed/{self.VID}"', code)
+        self.assertIn("allowfullscreen", code)
+        self.assertIn("&quot;", code)
+        self.assertIn("?start=30", yt_core.embed_code(
+            self.VID, start_seconds=30))
+        self.assertIsNone(yt_core.embed_code("bad"))
+
+    def test_share_destinations(self):
+        url = f"https://www.youtube.com/watch?v={self.VID}&t=83s"
+        x = yt_core.share_destination_url("x", url, "題名 テスト")
+        self.assertTrue(x.startswith("https://twitter.com/intent/tweet?"))
+        self.assertIn("url=https%3A%2F%2Fwww.youtube.com", x)
+        line = yt_core.share_destination_url("line", url)
+        self.assertTrue(line.startswith(
+            "https://social-plugins.line.me/lineit/share?url="))
+        mail = yt_core.share_destination_url("email", url, "題名")
+        self.assertTrue(mail.startswith("mailto:?"))
+        self.assertIn("subject=", mail)
+        self.assertIsNone(yt_core.share_destination_url("myspace", url))
+        self.assertIsNone(yt_core.share_destination_url("x", ""))
 
 
 if __name__ == "__main__":
@@ -3016,6 +3098,66 @@ class ClickToggleDebounceTest(unittest.TestCase):
         self.assertTrue(yt_core.click_toggle_due(None, 100.0))
 
 
+class CommentHtmlTest(unittest.TestCase):
+    def test_creator_pinned_and_meta(self):
+        page, truncated = yt_core.comment_html({
+            "author": "@creator", "text": "ありがとう！",
+            "published": "3日前", "likes": "1.2万", "replies": "45",
+            "pinned": True, "is_creator": True}, dark=True)
+        self.assertFalse(truncated)
+        self.assertIn("固定されたコメント", page)
+        self.assertIn("background-color:#ffd600", page)  # 投稿者は黄背景
+        self.assertIn("投稿者", page)
+        self.assertIn("3日前", page)
+        self.assertIn("高評価 1.2万", page)
+        self.assertIn("返信 45", page)
+        self.assertNotIn("comment-toggle", page)
+
+    def test_plain_author_and_escape(self):
+        page, _ = yt_core.comment_html({
+            "author": "<b>@x</b>", "text": "<script>alert(1)</script>",
+            "published": "", "likes": "", "replies": "",
+            "pinned": False, "is_creator": False}, dark=False)
+        self.assertIn("&lt;b&gt;@x&lt;/b&gt;", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>", page)
+        self.assertNotIn("固定されたコメント", page)
+        self.assertNotIn("高評価", page)
+
+    def test_links_and_timestamp_seek(self):
+        page, _ = yt_core.comment_html({
+            "author": "@a",
+            "text": "12:34 ここ https://example.com/x。 #感想",
+            "published": "1時間前", "likes": "3", "replies": "",
+            "pinned": False, "is_creator": False}, dark=True)
+        self.assertIn('href="seek:754"', page)
+        self.assertIn('href="https://example.com/x"', page)
+        self.assertIn(">#感想</span>", page)
+
+    def test_long_comment_fold_and_expand(self):
+        text = "\n".join(f"{i}行目" for i in range(1, 10))
+        preview, truncated = yt_core.comment_preview(text)
+        self.assertTrue(truncated)
+        self.assertIn("6行目", preview)
+        self.assertNotIn("7行目", preview)
+        page, truncated = yt_core.comment_html(
+            {"author": "@a", "text": text}, dark=True)
+        self.assertTrue(truncated)
+        self.assertIn("もっと読む", page)
+        self.assertIn('href="comment-toggle"', page)
+        self.assertNotIn("9行目", page)
+        page, truncated = yt_core.comment_html(
+            {"author": "@a", "text": text}, dark=True, expanded=True)
+        self.assertTrue(truncated)
+        self.assertIn("9行目", page)
+        self.assertIn("閉じる", page)
+        # 文字数だけでも折りたたむ
+        preview, truncated = yt_core.comment_preview("あ" * 400)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(preview), 281)
+        self.assertEqual(yt_core.comment_preview("短い"), ("短い", False))
+
+
 class SliderRatioTest(unittest.TestCase):
     def test_click_position_ratio(self):
         # 溝 x=0 幅=212、つまみ幅=12 → 可動域200、中心は106
@@ -3063,6 +3205,54 @@ class EofRepeatActionTest(unittest.TestCase):
             queue_length=0, repeat="off"))
         self.assertIsNone(yt_core.eof_repeat_action(
             queue_length=0, repeat="off", sabr_active=True))
+
+
+    def test_continuous_off_stops_queue_advance(self):
+        # 連続再生OFFでは次へ進まない（リピート全体の巻き戻しも含む）
+        for repeat in ("off", "all"):
+            self.assertIsNone(yt_core.eof_repeat_action(
+                queue_length=3, repeat=repeat, continuous=False))
+        # リピート1曲は同じ1本の繰り返しなのでOFFでも優先する
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=3, repeat="one", continuous=False), "queue")
+        # Shortsループは連続再生OFFでも最優先
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=3, repeat="off", is_shorts=True,
+            shorts_loop=True, continuous=False), "shorts_priority")
+        # キュー無しリピート（全体＝今の1本）もOFFで繰り返す
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=0, repeat="all", continuous=False), "seek_zero")
+        self.assertIsNone(yt_core.eof_repeat_action(
+            queue_length=0, repeat="off", continuous=False))
+        # 既定は「自動」（明示的リストだけ次へ進む）
+        self.assertEqual(
+            yt_core.DEFAULT_SETTINGS["continuous_mode"], "auto")
+
+    def test_continuous_mode_and_origin(self):
+        # 自動: 再生リスト／Musicだけ進む。おすすめ・検索・履歴等は止まる
+        for origin in ("playlist", "music"):
+            self.assertTrue(yt_core.continuous_allowed("auto", origin))
+        for origin in ("browse", None, ""):
+            self.assertFalse(yt_core.continuous_allowed("auto", origin))
+        # 常時は出どころによらず進み、なしは進まない
+        self.assertTrue(yt_core.continuous_allowed("always", "browse"))
+        self.assertFalse(yt_core.continuous_allowed("never", "playlist"))
+        # 不正値は自動に寄せる。トグルは自動→常時→なし→自動
+        self.assertEqual(
+            yt_core.continuous_mode_from_settings(
+                {"continuous_mode": "x"}), "auto")
+        self.assertEqual(yt_core.continuous_mode_from_settings({}), "auto")
+        self.assertEqual(yt_core.next_continuous_mode("auto"), "always")
+        self.assertEqual(yt_core.next_continuous_mode("always"), "never")
+        self.assertEqual(yt_core.next_continuous_mode("never"), "auto")
+        # EOF判定と組み合わせ: 自動＋おすすめは止まり、自動＋リストは進む
+        self.assertIsNone(yt_core.eof_repeat_action(
+            queue_length=3, repeat="off",
+            continuous=yt_core.continuous_allowed("auto", "browse")))
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=3, repeat="off",
+            continuous=yt_core.continuous_allowed("auto", "playlist")),
+            "queue")
 
 
 class SearchBarRouteTest(unittest.TestCase):

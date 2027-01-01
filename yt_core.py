@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -120,6 +121,14 @@ DEFAULT_SETTINGS = {
     "quality_cap": 1080,            # 画質上限（縦ピクセル）
     "codec_pref": "vp9",            # "vp9" | "avc" | "av1"
     "shorts_loop": True,            # Shorts自動ループ
+    # 連続再生（リスト内の次の動画／曲へ自動で進む）。
+    # "auto": 再生リスト／Musicキューなど明示的なリストからの
+    #         再生だけ次へ進み、おすすめ・検索・履歴等は1本で止まる
+    # "always": どのリストからでも次へ進む（従来の動き）
+    # "never": 1本で止まる
+    # 手動の次へ／前へはどれでも効き、リピート1曲とShortsループ
+    # （どちらも同じ1本の繰り返し）は優先する。
+    "continuous_mode": "auto",
     "search_include_shorts": False,  # 検索でShortsを含める既定値
     "subtitle_lang": "ja",          # 字幕の優先言語
     "subtitle_font_size": 16,       # 字幕バーのフォントサイズ(pt)
@@ -168,6 +177,8 @@ SETTING_CHOICES = {
                          ("非Premium", "non_premium")),
     "subtitle_lang": (("日本語", "ja"), ("英語", "en"),
                       ("韓国語", "ko"), ("中国語", "zh")),
+    "continuous_mode": (("自動（リストのみ）", "auto"),
+                        ("常時", "always"), ("なし", "never")),
 }
 
 
@@ -190,6 +201,11 @@ def load_settings(path):
             for key in DEFAULT_SETTINGS:
                 if key in data:
                     settings[key] = data[key]
+            # 旧 continuous_playback（真偽値）からの移行
+            if "continuous_mode" not in data \
+                    and "continuous_playback" in data:
+                settings["continuous_mode"] = (
+                    "always" if data["continuous_playback"] else "never")
     except (OSError, ValueError):
         pass
     return settings
@@ -1161,6 +1177,101 @@ def download_target_url(url_text, url_edited, current_entry=None,
     return None
 
 
+# ---------------------------------------------------------------- 共有
+# 公式の共有ボタン相当。URL欄表示と共有ダイアログで同じ正規URLを使う。
+# Shortsは /shorts/ID、Musicの曲・通常動画・ライブは watch?v=ID。
+# 開始位置は公式と同じ &t=秒s（Shortsは ?t=秒s）。
+
+def _share_start_seconds(start_seconds):
+    try:
+        seconds = int(float(start_seconds))
+    except (TypeError, ValueError):
+        return 0
+    return seconds if seconds > 0 else 0
+
+
+def canonical_video_url(video_id, is_shorts=False, start_seconds=None):
+    """動画IDから正規URLを作る。不正なIDなら None。"""
+    if not video_id or not _VIDEO_ID_RE.match(str(video_id)):
+        return None
+    seconds = _share_start_seconds(start_seconds)
+    if is_shorts:
+        url = f"https://www.youtube.com/shorts/{video_id}"
+        return f"{url}?t={seconds}s" if seconds else url
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    return f"{url}&t={seconds}s" if seconds else url
+
+
+def share_url(video_id=None, entry=None, info=None, is_shorts=None,
+              start_seconds=None):
+    """再生中動画の共有用正規URLを決める。対象が無ければ None。
+
+    IDは info（取得結果）→ entry → 明示指定の順。Shorts判定は
+    明示指定が無ければ entry / info の形から推定するが、Musicの
+    曲・動画は縦長でも watch 形式にする（公式Musicの共有と同じ）。
+    """
+    resolved_id = None
+    if isinstance(info, dict) and info.get("id"):
+        resolved_id = info.get("id")
+    if not resolved_id:
+        resolved_id = entry_video_id(entry)
+    if not resolved_id:
+        resolved_id = video_id
+    if is_shorts is None:
+        is_shorts = False
+        kind = (entry or {}).get("kind") if isinstance(entry, dict) else None
+        if kind not in ("song", "video"):
+            if isinstance(entry, dict) and (
+                    entry.get("is_shorts")
+                    or is_shorts_url(entry.get("url") or "")):
+                is_shorts = True
+            elif isinstance(info, dict) and (
+                    is_shorts_entry(info)
+                    or is_shorts_url(info.get("webpage_url") or "")):
+                is_shorts = True
+    return canonical_video_url(resolved_id, is_shorts=is_shorts,
+                               start_seconds=start_seconds)
+
+
+def embed_code(video_id, start_seconds=None, title=None):
+    """公式の「埋め込む」と同じ iframe コード。不正なIDなら None。"""
+    if not video_id or not _VIDEO_ID_RE.match(str(video_id)):
+        return None
+    src = f"https://www.youtube.com/embed/{video_id}"
+    seconds = _share_start_seconds(start_seconds)
+    if seconds:
+        src += f"?start={seconds}"
+    title_attr = html.escape(str(title or "YouTube video player"),
+                             quote=True)
+    return (f'<iframe width="560" height="315" src="{src}" '
+            f'title="{title_attr}" frameborder="0" '
+            'allow="accelerometer; autoplay; clipboard-write; '
+            'encrypted-media; gyroscope; picture-in-picture; '
+            'web-share" referrerpolicy="strict-origin-when-cross-origin" '
+            'allowfullscreen></iframe>')
+
+
+def share_destination_url(service, url, title=""):
+    """X / LINE / メールで共有するURLを作る。未知の宛先は None。"""
+    if not url:
+        return None
+    title = str(title or "").strip()
+    if service == "x":
+        params = {"url": url}
+        if title:
+            params["text"] = title
+        return ("https://twitter.com/intent/tweet?"
+                + urllib.parse.urlencode(params))
+    if service == "line":
+        return ("https://social-plugins.line.me/lineit/share?"
+                + urllib.parse.urlencode({"url": url}))
+    if service == "email":
+        body = f"{title}\n{url}" if title else url
+        return "mailto:?" + urllib.parse.urlencode(
+            {"subject": title or "YouTube", "body": body})
+    return None
+
+
 # コーデック優先 → (映像vcodecの前方一致, 音声acodecの前方一致,
 # 結合後のコンテナ)。VP9/AV1+OpusはMP4に入れると再生できない
 # プレイヤーが多いためMKV、H.264+AACはMP4にする。
@@ -1954,6 +2065,10 @@ def title_overlay_should_show(*, fullscreen=False, has_title=False,
                     fullscreen=fullscreen, idle_seconds=idle_seconds))
 
 
+# 字幕欄に「字幕なし」を出しておく時間（ミリ秒）。過ぎたら空欄にする
+SUBTITLE_NONE_STATUS_MS = 3000
+
+
 def subtitle_control_state(*, has_video=False, loading=False,
                            track_count=0, cue_count=0,
                            live_waiting=False):
@@ -2012,6 +2127,9 @@ def subtitle_control_state(*, has_video=False, loading=False,
             "list_enabled": False,
             "placeholder": "字幕なし",
             "status": "字幕なし",
+            # 字幕欄の「字幕なし」は数秒だけ出して消す（言語欄の表示と
+            # ボタン無効化は残る）。ずっと出続けると邪魔なため。
+            "status_transient": True,
             "tooltip": "この動画には字幕データがありません",
         }
     return {
@@ -4512,6 +4630,105 @@ def description_display(text, expanded=False, dark=True):
     return description_html(text, dark=dark), truncated
 
 
+# ---------------------------------------------------------------- 通常コメント表示
+
+COMMENT_PREVIEW_MAX_CHARS = 280
+COMMENT_PREVIEW_MAX_LINES = 6
+
+
+def comment_preview(text, max_chars=COMMENT_PREVIEW_MAX_CHARS,
+                    max_lines=COMMENT_PREVIEW_MAX_LINES):
+    """長文コメントの折りたたみ表示 (文字列, 省略したか) を返す純関数。
+
+    行数か文字数のどちらかを超えたら冒頭だけを出し、表示側が
+    「もっと読む」で全文へ切り替える。短いコメントはそのまま。
+    """
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalized.strip("\n")
+    lines = normalized.split("\n") if normalized else []
+    truncated = len(lines) > max_lines or len(normalized) > max_chars
+    if not truncated:
+        return normalized, False
+    preview = "\n".join(lines[:max_lines])
+    if len(preview) > max_chars:
+        preview = preview[:max_chars].rstrip()
+    return preview.rstrip() + "…", True
+
+
+def comment_html(comment, dark=True, expanded=False):
+    """通常コメント1件の表示用 (HTML, 省略したか) を返す純関数。
+
+    ライブチャットと同じ作法で、投稿者本人は黄背景に黒文字、
+    固定コメントは見出し＋薄い区別、投稿時刻・高評価・返信数は
+    控えめな小さい文字にする。本文は段落・改行を保持し、URLは
+    リンク、0:00形式のタイムスタンプは seek:秒 のリンク
+    （クリックでシーク）、ハッシュタグは色分けする。長文は
+    折りたたみ、comment-toggle リンクで開閉する。本文・名前・
+    メタはすべてエスケープする。
+    """
+    comment = comment or {}
+    colors = _CHAT_COLORS[bool(dark)]
+    body_color = colors["body"]
+    muted = colors["author"]
+    link_color = "#6cb2f5" if dark else "#065fd4"
+    tag_color = "#8ab4f8" if dark else "#065fd4"
+    parts = []
+    if comment.get("pinned"):
+        parts.append(
+            f'<p style="margin:0 0 3px 0; color:{muted}; '
+            f'font-size:11px"><b>固定されたコメント</b></p>')
+    author = html.escape(str(comment.get("author") or "（名前なし）"))
+    if comment.get("is_creator"):
+        head = (f'<span style="background-color:{colors["owner_bg"]};'
+                f'color:{colors["owner_text"]}"><b>&nbsp;{author}'
+                f'&nbsp;</b></span>'
+                f' <span style="color:{muted}; font-size:11px">投稿者</span>')
+    else:
+        head = f'<span style="color:{body_color}"><b>{author}</b></span>'
+    if comment.get("published"):
+        head += (f' <span style="color:{muted}; font-size:11px">'
+                 f'{html.escape(str(comment["published"]))}</span>')
+    parts.append(f'<p style="margin:0 0 3px 0">{head}</p>')
+
+    text, truncated = comment_preview(comment.get("text") or "")
+    if expanded:
+        text = (comment.get("text") or "").replace("\r\n", "\n") \
+            .replace("\r", "\n").strip("\n")
+    paragraphs = []
+    current = []
+    for line in text.split("\n"):
+        if line.strip():
+            current.append(_desc_line_html(line, link_color, tag_color))
+        elif current:
+            paragraphs.append(current)
+            current = []
+    if current:
+        paragraphs.append(current)
+    body = "".join(
+        '<p style="margin:0 0 6px 0">' + "<br>".join(lines) + "</p>"
+        for lines in paragraphs)
+    if body:
+        parts.append(body)
+    if truncated:
+        label = "閉じる" if expanded else "もっと読む"
+        parts.append(
+            f'<p style="margin:0 0 4px 0">'
+            f'<a href="comment-toggle" style="color:{muted}; '
+            f'text-decoration:none"><b>{label}</b></a></p>')
+    meta = []
+    if comment.get("likes"):
+        meta.append(f'高評価 {html.escape(str(comment["likes"]))}')
+    if comment.get("replies"):
+        meta.append(f'返信 {html.escape(str(comment["replies"]))}')
+    if meta:
+        parts.append(
+            f'<p style="margin:2px 0 0 0; color:{muted}; '
+            f'font-size:11px">{"&nbsp;&nbsp;&nbsp;".join(meta)}</p>')
+    page = (f'<div style="line-height:150%; color:{body_color}">'
+            f'{"".join(parts)}</div>')
+    return page, truncated
+
+
 def capped_list_height(total_height, cap=210):
     """一覧欄の高さを内容に合わせつつ上限で止める純関数。
 
@@ -5515,8 +5732,39 @@ def slider_ratio_from_pos(x, groove_x, groove_width, handle_width,
     return 1.0 - ratio if inverted else ratio
 
 
+# キューの出どころ。明示的なリスト（再生リスト／Musicキュー）は
+# 連続再生の対象で、おすすめ・検索・履歴・登録新着などの
+# 眺める系リストは「自動」では1本で止まる。
+QUEUE_ORIGINS_EXPLICIT = ("playlist", "music")
+
+
+def continuous_mode_from_settings(settings):
+    """設定から連続再生モード（auto/always/never）を出す純関数。"""
+    mode = (settings or {}).get("continuous_mode")
+    if mode in ("auto", "always", "never"):
+        return mode
+    return "auto"
+
+
+def continuous_allowed(mode, queue_origin=None):
+    """この出どころのキューで次へ自動で進んでよいか。"""
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return queue_origin in QUEUE_ORIGINS_EXPLICIT
+
+
+def next_continuous_mode(mode):
+    """操作バーのトグルで回す順（自動→常時→なし→自動）。"""
+    order = ("auto", "always", "never")
+    idx = order.index(mode) if mode in order else -1
+    return order[(idx + 1) % len(order)]
+
+
 def eof_repeat_action(*, queue_length=0, repeat="off", is_shorts=False,
-                      shorts_loop=False, sabr_active=False):
+                      shorts_loop=False, sabr_active=False,
+                      continuous=True):
     """動画終了時（EOF）に何をするか。
 
     戻り値:
@@ -5532,11 +5780,18 @@ def eof_repeat_action(*, queue_length=0, repeat="off", is_shorts=False,
     ストリームで、loop-file=infにすると中継のEOFをmpv側で回そうとして
     干渉するため。Shortsループだけが従来どおりloop-file／張り替えを使う。
     キュー無しの「全体」は繰り返す対象が今の1本だけなので1曲と同じ扱い。
+
+    優先順位: Shortsループ ＞ リピート1曲（同じ1本の繰り返し）＞
+    連続再生OFFで停止 ＞ キューの次へ（リピート全体の巻き戻しと
+    シャッフルも「別の1本へ進む」ので連続再生OFFでは止まる）。
+    手動の次へ／前へはこの判定を通らないのでOFFでも効く。
     """
     if is_shorts and shorts_loop:
         return "shorts_priority"
     if queue_length and queue_length > 0:
-        return "queue"
+        if continuous or repeat == "one":
+            return "queue"
+        return None
     if repeat in ("one", "all"):
         return "restart_relay" if sabr_active else "seek_zero"
     return None

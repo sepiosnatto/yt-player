@@ -27,7 +27,7 @@ ACCENT_COLORS = {"dark": "#7FA8E8", "light": "#1A66CC"}
 ICON_NAMES = ("play", "pause", "repeat", "repeat_one", "contplay",
               "back10", "forward10", "url_play", "prev", "next",
               "fullscreen", "shuffle", "volume", "settings", "search",
-              "download")
+              "download", "share")
 
 
 def icon_color(theme: str, accent: bool = False) -> str:
@@ -265,6 +265,16 @@ def _draw_glyph(p: QPainter, name: str, color: str):
         path.quadTo(19.4, 20.6, 19.4, 19.2)
         path.lineTo(19.4, 15.4)
         p.drawPath(path)
+
+    elif name == "share":
+        # 公式の共有アイコン形（3つの丸を線でつなぐ）。線を先に描き、
+        # 丸は塗りつぶして線の端を隠す。
+        p.drawLine(QPointF(8.6, 10.6), QPointF(15.4, 6.4))
+        p.drawLine(QPointF(8.6, 13.4), QPointF(15.4, 17.6))
+        p.setPen(Qt.NoPen)
+        p.setBrush(qc)
+        for cx, cy in ((6.2, 12.0), (17.8, 5.2), (17.8, 18.8)):
+            p.drawEllipse(QRectF(cx - 2.7, cy - 2.7, 5.4, 5.4))
 
     elif name == "search":
         # 虫眼鏡（常設検索バー用）

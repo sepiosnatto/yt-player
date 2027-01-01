@@ -716,6 +716,116 @@ class ChatItemDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class CommentItemDelegate(QStyledItemDelegate):
+    """通常コメント1件をリッチテキストで描く。
+
+    ライブチャット（ChatItemDelegate）と同じ作法で、表示中の行
+    だけを QTextDocument で描き、高さは（内容, 幅, テーマ,
+    展開状態）でキャッシュするので、続き読み込みで件数が増えても
+    重くならない。本文中のURL・タイムスタンプ（seek:秒）と
+    長文の「もっと読む／閉じる」はクリックで効く。
+    コメント辞書は Qt.UserRole + 2 に入れる（チャットとは別リスト）。
+    """
+    _PAD_X = 8
+    _PAD_Y = 7
+
+    def __init__(self, dark_fn, anchor_fn, parent=None):
+        super().__init__(parent)
+        self._dark_fn = dark_fn
+        self._anchor_fn = anchor_fn
+        self._height_cache = {}
+
+    @staticmethod
+    def _comment(index):
+        return index.data(Qt.UserRole + 2) or {}
+
+    def _document(self, comment, width, font):
+        page, _truncated = yt_core.comment_html(
+            comment, dark=self._dark_fn(),
+            expanded=bool(comment.get("_expanded")))
+        doc = QTextDocument()
+        doc.setDefaultFont(font)
+        doc.setDocumentMargin(0)
+        doc.setHtml(page)
+        doc.setTextWidth(max(40, width - self._PAD_X * 2))
+        return doc
+
+    def sizeHint(self, option, index):  # noqa: N802 - Qtの命名
+        comment = self._comment(index)
+        width = option.rect.width() or 360
+        key = (comment.get("author") or "", comment.get("text") or "",
+               comment.get("published") or "", comment.get("likes") or "",
+               comment.get("replies") or "", bool(comment.get("pinned")),
+               bool(comment.get("is_creator")),
+               bool(comment.get("_expanded")), width, self._dark_fn())
+        height = self._height_cache.get(key)
+        if height is None:
+            doc = self._document(comment, width, option.font)
+            height = int(doc.size().height()) + self._PAD_Y * 2
+            if len(self._height_cache) > 2000:
+                self._height_cache.clear()
+            self._height_cache[key] = height
+        return QSize(width, height)
+
+    def paint(self, painter, option, index):
+        comment = self._comment(index)
+        painter.save()
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+        elif comment.get("pinned"):
+            # 固定コメントは薄い黄の地で区別する（見出しと二重の目印）
+            painter.fillRect(
+                option.rect,
+                QColor(255, 214, 0, 22 if self._dark_fn() else 36))
+        doc = self._document(comment, option.rect.width(), option.font)
+        painter.translate(option.rect.topLeft())
+        painter.translate(self._PAD_X, self._PAD_Y)
+        painter.setClipRect(0, 0, option.rect.width() - self._PAD_X * 2,
+                            option.rect.height() - self._PAD_Y * 2)
+        doc.drawContents(painter)
+        painter.restore()
+        # コメント同士の区切り線（余白と合わせて境界を見やすく）
+        painter.save()
+        painter.setPen(QColor("#3d3d3d" if self._dark_fn() else "#e2e2e2"))
+        bottom = option.rect.bottom()
+        painter.drawLine(option.rect.left() + self._PAD_X, bottom,
+                         option.rect.right() - self._PAD_X, bottom)
+        painter.restore()
+
+    def _anchor_at(self, option, index, pos):
+        doc = self._document(self._comment(index), option.rect.width(),
+                             option.font)
+        point = pos - option.rect.topLeft()
+        point.setX(point.x() - self._PAD_X)
+        point.setY(point.y() - self._PAD_Y)
+        return doc.documentLayout().anchorAt(point)
+
+    def editorEvent(self, event, model, option, index):  # noqa: N802
+        if event.type() == QEvent.MouseMove:
+            view = self.parent()
+            if view is not None and hasattr(view, "viewport"):
+                anchor = self._anchor_at(option, index, event.pos())
+                view.viewport().setCursor(
+                    Qt.PointingHandCursor if anchor else Qt.ArrowCursor)
+            return False
+        if event.type() != QEvent.MouseButtonRelease \
+                or event.button() != Qt.LeftButton:
+            return False
+        anchor = self._anchor_at(option, index, event.pos())
+        if not anchor:
+            return False
+        if anchor == "comment-toggle":
+            comment = self._comment(index)
+            comment["_expanded"] = not comment.get("_expanded")
+            view = self.parent()
+            if view is not None and hasattr(view, "doItemsLayout"):
+                view.doItemsLayout()
+                view.viewport().update()
+            return True
+        self._anchor_fn(anchor)
+        return True
+
+
 # リスト行のitemデータ役割。UserRole=エントリ、+1=キュー内位置（既存）、
 # +2=チャット用（別リスト）なので、行部品と再生中フラグは+3/+4を使う。
 ROW_PARTS_ROLE = Qt.UserRole + 3
@@ -2751,6 +2861,15 @@ class RightPanel(QWidget):
         self.comment_list.setWordWrap(True)
         self.comment_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff)
+        # 名前・本文・メタを色分けして描く（CommentItemDelegate）。
+        # 幅が変わったら行の高さを取り直す。リンクと「もっと読む」
+        # のクリックはデリゲート側で受ける
+        self.comment_delegate = CommentItemDelegate(
+            lambda: self.host.settings.get("theme", "dark") != "light",
+            self._on_desc_anchor, self.comment_list)
+        self.comment_list.setItemDelegate(self.comment_delegate)
+        self.comment_list.setResizeMode(QListView.Adjust)
+        self.comment_list.setMouseTracking(True)
         # 説明が折りたたみの間はタブの残り高さをコメントへ回し、
         # 説明を展開したらタブ側スクロールで下へ送って読む。
         # 最小高さは縦1080でも全体が収まる程度に抑える。
@@ -2929,7 +3048,8 @@ class RightPanel(QWidget):
         self.playlist_videos_list = QListWidget()
         self.host.style_video_list(self.playlist_videos_list)
         self.playlist_videos_list.itemClicked.connect(
-            lambda item: self.host.play_list_item(self.playlist_videos_list, item))
+            lambda item: self.host.play_list_item(
+                self.playlist_videos_list, item, origin="playlist"))
         self.host.attach_video_menu(self.playlist_videos_list)
         l_lay.addWidget(self.playlist_videos_list, 1)
         lay.addWidget(self.lists_page, 1)
@@ -3550,6 +3670,20 @@ class SettingsDialog(QDialog):
         self.loop_chk.toggled.connect(
             lambda v: self.host.update_setting("shorts_loop", v))
         action_lay.addWidget(self.loop_chk)
+        self._setting_choice(
+            action_lay, "連続再生（終わったらリストの次へ進む）:",
+            "continuous_mode",
+            tooltips={
+                "auto": "再生リスト／Musicキューから再生したときだけ"
+                        "次へ進み、おすすめ・検索・履歴等は1本で止まります",
+                "always": "どのリストからでも次へ進みます",
+                "never": "1本見終わったところで止まります",
+            })
+        action_lay.addWidget(self._note(
+            "手動の次へ／前へはどれでも使えます。リピート1曲と"
+            "Shortsループは同じ1本の繰り返しなので優先します。"
+            "操作バーの連続再生ボタンでも切り替えられます"
+            "（自動→常時→なし）。"))
         self.search_shorts_chk = QCheckBox("検索でShortsを含める（既定値）")
         self.search_shorts_chk.setChecked(
             bool(self.host.settings.get("search_include_shorts")))
@@ -3782,6 +3916,10 @@ class MainWindow(QMainWindow):
         # ⬇ 動画保存の状態（保存中はボタン無効化＋進捗%表示）
         self._downloading = False
         self._url_edited = False  # URL枠を手で編集した直後か
+        self._url_sync_force = False  # URL枠から再生した直後は正規URLへ寄せる
+        # 字幕欄「字幕なし」の一時表示（数秒で消す。動画ごとに1回だけ）
+        self._subtitle_none_shown_key = None
+        self._subtitle_status_generation = 0
         self._download_status_before = None
         # SponsorBlock / コメント
         self._sponsor_segments = []
@@ -3831,6 +3969,9 @@ class MainWindow(QMainWindow):
         self._collection_browse_id = None
         self.queue_entries = []
         self.queue_index = -1
+        # キューの出どころ（連続再生「自動」の判定用）。
+        # playlist/music=明示的リスト、browse=おすすめ・検索等
+        self.queue_origin = None
         self.queue_shuffle = False
         self.queue_repeat = "off"  # off | all | one
         self._eof_handled = False
@@ -3886,12 +4027,18 @@ class MainWindow(QMainWindow):
         # 保存中の「99%」が幅36に収まるよう文字は小さめにしておく
         self.save_btn.setStyleSheet("font-size: 11px;")
         self.save_btn.clicked.connect(self.download_video)
+        # 共有: ダウンロードボタンの横。再生中動画が無ければ無効化
+        self.share_btn = _icon_button("共有", 36, 20)
+        self.share_btn.setFixedHeight(30)
+        self.share_btn.setEnabled(False)
+        self.share_btn.clicked.connect(self.show_share_dialog)
         self.settings_btn = _icon_button("設定を開く", 34, 20)
         self.settings_btn.setFixedHeight(30)
         self.settings_btn.clicked.connect(
             lambda: SettingsDialog(self).exec())
         top.addWidget(self.url_bar, 1)
         top.addWidget(self.save_btn)
+        top.addWidget(self.share_btn)
         top.addWidget(self.settings_btn)
 
         self.splitter = QSplitter(Qt.Horizontal)
@@ -3998,6 +4145,11 @@ class MainWindow(QMainWindow):
         self.repeat_ctrl_btn = _icon_button(
             "リピート: オフ（押すと全体 → 1曲 → オフ）", 35)
         self.repeat_ctrl_btn.clicked.connect(self.cycle_repeat)
+        # 連続再生トグル（nico-player寄せ）: 終わったらリストの次へ
+        # 進むかどうか。設定「連続再生する」と同じ状態を共有する。
+        self.continuous_btn = _icon_button("連続再生: 自動（リストのみ）", 35)
+        self.continuous_btn.setCheckable(True)
+        self.continuous_btn.clicked.connect(self.cycle_continuous_mode)
         self.seek_slider = ClickSeekSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
         # ウィンドウを狭くしてもシークバーが潰れない下限（nicoと同じ）
@@ -4024,6 +4176,7 @@ class MainWindow(QMainWindow):
         ctrl.addWidget(self.fwd10_btn)
         ctrl.addWidget(self.next_btn)
         ctrl.addWidget(self.repeat_ctrl_btn)
+        ctrl.addWidget(self.continuous_btn)
         ctrl.addWidget(self.seek_slider, 1)
         ctrl.addWidget(self.time_label)
         ctrl.addWidget(self.speed_combo)
@@ -4539,6 +4692,8 @@ class MainWindow(QMainWindow):
     def update_setting(self, key, value):
         self.settings[key] = value
         yt_core.save_settings(SETTINGS_PATH, self.settings)
+        if key == "continuous_mode":
+            self._sync_continuous_button()
 
     def set_verbose_log(self, on):
         self.update_setting("verbose_log", bool(on))
@@ -4814,7 +4969,7 @@ class MainWindow(QMainWindow):
             ("fwd10_btn", "forward10", 22), ("next_btn", "next", 20),
             ("fs_btn", "fullscreen", 20), ("url_play_btn", "url_play", 18),
             ("settings_btn", "settings", 20),
-            ("save_btn", "download", 20),
+            ("save_btn", "download", 20), ("share_btn", "share", 20),
         )
         for attr, name, size in specs:
             btn = getattr(self, attr, None)
@@ -4835,6 +4990,7 @@ class MainWindow(QMainWindow):
         self._play_icon_state = None
         self._sync_play_button()
         self._sync_repeat_button()
+        self._sync_continuous_button()
 
     def _sync_play_button(self):
         """再生中は一時停止アイコン、一時停止中は再生アイコンを出す。"""
@@ -4874,6 +5030,41 @@ class MainWindow(QMainWindow):
         btn.setToolTip(
             f"リピート: {labels.get(repeat, 'オフ')}"
             "（押すとオフ → 全体 → 1曲）")
+
+    def _sync_continuous_button(self):
+        """操作バーの連続再生トグルを設定に合わせる。
+
+        自動／常時はアクセント色、なしは通常色。押すたびに
+        自動→常時→なしと回る（設定→再生と同じ状態）。
+        """
+        btn = getattr(self, "continuous_btn", None)
+        if btn is None:
+            return
+        mode = yt_core.continuous_mode_from_settings(self.settings)
+        theme = getattr(self, "_icon_theme", None) \
+            or self.settings.get("theme", "dark")
+        btn.setIcon(yt_icons.make_icon(
+            "contplay",
+            yt_icons.icon_color(theme, accent=mode != "never"), 20))
+        if btn.isChecked() != (mode != "never"):
+            btn.blockSignals(True)
+            btn.setChecked(mode != "never")
+            btn.blockSignals(False)
+        labels = {
+            "auto": "連続再生: 自動（再生リスト／Musicのみ次へ進む）",
+            "always": "連続再生: 常時（どのリストでも次へ進む）",
+            "never": "連続再生: なし（1本見終わったら止まる）",
+        }
+        btn.setToolTip(labels[mode] + "（押すと自動→常時→なし）")
+
+    def cycle_continuous_mode(self):
+        """連続再生モードを自動→常時→なしと回して保存する。"""
+        mode = yt_core.next_continuous_mode(
+            yt_core.continuous_mode_from_settings(self.settings))
+        self.update_setting("continuous_mode", mode)
+        labels = {"auto": "自動（再生リスト／Musicのみ）",
+                  "always": "常時", "never": "なし"}
+        self.status_label.setText(f"連続再生: {labels[mode]}")
 
     def set_theme(self, theme, save=True):
         # URLアドレスバー／常設検索バー（nico式）:
@@ -5147,8 +5338,11 @@ class MainWindow(QMainWindow):
     def on_url_play(self):
         url = self.url_input.text().strip()
         if url:
+            # 貼ったURLは再生開始時に正規URLへ寄せて表示する
+            self._url_sync_force = True
             self.queue_entries = []
             self.queue_index = -1
+            self.queue_origin = None
             self._refresh_queue_ui()
             self.play_entry({"url": url, "id": yt_core.video_id_from_url(url),
                              "is_shorts": yt_core.is_shorts_url(url)})
@@ -5258,6 +5452,151 @@ class MainWindow(QMainWindow):
                 progress=self.download_progress.emit),
             on_done, on_failed)
 
+    # ---- 再生中URL表示と共有（公式の共有ボタン式） ----
+    def _current_share_url(self, start_seconds=None):
+        return yt_core.share_url(
+            entry=getattr(self, "current_entry", None),
+            info=getattr(self, "current_info", None),
+            start_seconds=start_seconds)
+
+    def _sync_url_input(self):
+        """URL欄へ再生中動画の正規URLを表示する。
+
+        ユーザーがURL欄を編集中（フォーカスあり）のときは上書き
+        しない。URL欄から再生した直後だけは、貼ったURLを正規形へ
+        寄せるためフォーカスがあっても書き換える。
+        """
+        url = self._current_share_url()
+        if not url:
+            return
+        force = getattr(self, "_url_sync_force", False)
+        self._url_sync_force = False
+        if not force and self.url_input.hasFocus():
+            return
+        if self.url_input.text() != url:
+            self.url_input.setText(url)
+            self.url_input.setCursorPosition(0)
+        self._url_edited = False
+
+    def _sync_share_button(self):
+        btn = getattr(self, "share_btn", None)
+        if btn is not None:
+            btn.setEnabled(bool(self._current_share_url()))
+
+    def show_share_dialog(self):
+        """公式風の共有ダイアログ（URLコピー・開始位置・埋め込み・
+        X / LINE / メール）。"""
+        base_url = self._current_share_url()
+        if not base_url:
+            return
+        info = self.current_info or {}
+        entry = self.current_entry or {}
+        title = str(info.get("title") or entry.get("title") or "")
+        video_id = yt_core.entry_video_id(
+            {"id": info.get("id")}) or yt_core.entry_video_id(entry)
+        position = self._position()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("共有")
+        dlg.setMinimumWidth(520)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 12)
+        lay.setSpacing(8)
+        if title:
+            head = QLabel(title)
+            head.setWordWrap(True)
+            head.setStyleSheet("font-size: 14px; font-weight: bold;")
+            lay.addWidget(head)
+
+        url_edit = QLineEdit(base_url)
+        url_edit.setReadOnly(True)
+        url_edit.setCursorPosition(0)
+        copy_btn = QPushButton("コピー")
+        copy_btn.setCursor(Qt.PointingHandCursor)
+        row = QHBoxLayout()
+        row.addWidget(url_edit, 1)
+        row.addWidget(copy_btn)
+        lay.addLayout(row)
+
+        start_check = QCheckBox(
+            f"開始位置から再生（{yt_core.format_time(position)}）")
+        start_check.setCursor(Qt.PointingHandCursor)
+        # 位置がほぼ先頭・ライブでは開始位置の意味が薄いので無効化
+        start_check.setEnabled(position >= 1.0
+                               and not info.get("is_live"))
+        lay.addWidget(start_check)
+
+        def current_url():
+            return self._current_share_url(
+                start_seconds=position if start_check.isChecked()
+                else None) or base_url
+
+        def refresh():
+            url_edit.setText(current_url())
+            url_edit.setCursorPosition(0)
+            copy_btn.setText("コピー")
+
+        start_check.toggled.connect(lambda _on: refresh())
+
+        def copy_text(text, button):
+            QApplication.clipboard().setText(text)
+            button.setText("コピーしました")
+
+        copy_btn.clicked.connect(
+            lambda: copy_text(current_url(), copy_btn))
+
+        # X / LINE / メール（ブラウザ・メーラーで開く）
+        dest_row = QHBoxLayout()
+        for label, service in (("Xで共有", "x"), ("LINEで共有", "line"),
+                               ("メールで共有", "email")):
+            btn = QPushButton(label)
+            btn.setCursor(Qt.PointingHandCursor)
+
+            def open_dest(_checked=False, service=service):
+                dest = yt_core.share_destination_url(
+                    service, current_url(), title)
+                if dest:
+                    QDesktopServices.openUrl(QUrl(dest))
+
+            btn.clicked.connect(open_dest)
+            dest_row.addWidget(btn)
+        dest_row.addStretch(1)
+        lay.addLayout(dest_row)
+
+        # 埋め込みコード
+        lay.addWidget(QLabel("埋め込みコード"))
+        embed_edit = QLineEdit(
+            yt_core.embed_code(video_id, title=title) or "")
+        embed_edit.setReadOnly(True)
+        embed_edit.setCursorPosition(0)
+        embed_copy_btn = QPushButton("コピー")
+        embed_copy_btn.setCursor(Qt.PointingHandCursor)
+
+        def refresh_embed():
+            embed_edit.setText(yt_core.embed_code(
+                video_id,
+                start_seconds=position if start_check.isChecked()
+                else None, title=title) or "")
+            embed_edit.setCursorPosition(0)
+            embed_copy_btn.setText("コピー")
+
+        start_check.toggled.connect(lambda _on: refresh_embed())
+        embed_copy_btn.clicked.connect(
+            lambda: copy_text(embed_edit.text(), embed_copy_btn))
+        embed_row = QHBoxLayout()
+        embed_row.addWidget(embed_edit, 1)
+        embed_row.addWidget(embed_copy_btn)
+        lay.addLayout(embed_row)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        close_btn = QPushButton("閉じる")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.clicked.connect(dlg.accept)
+        close_row.addWidget(close_btn)
+        lay.addLayout(close_row)
+        url_edit.selectAll()
+        dlg.exec()
+
     def play_entry(self, entry, resume=False):
         if not entry:
             return
@@ -5281,6 +5620,10 @@ class MainWindow(QMainWindow):
         self._waiting_playback = False
         self.current_entry = entry
         self._url_edited = False
+        # URL欄へ再生中動画の正規URLを表示（編集中は上書きしない）。
+        # キュー連続再生も play_entry 経由なのでそのまま追従する。
+        self._sync_url_input()
+        self._sync_share_button()
         self._current_is_music = entry.get("kind") in ("song", "video") \
             or bool(entry.get("browse_id")) and bool(entry.get("video_id"))
         if self._current_is_music:
@@ -5659,6 +6002,10 @@ class MainWindow(QMainWindow):
             if entries:
                 info = entries[0]
         self.current_info = info
+        # 取得結果で確定したID・Shorts判定にURL欄と共有ボタンを合わせる
+        # （プレイリストURLの先頭再生など、開始時にIDが無かった場合）
+        self._sync_url_input()
+        self._sync_share_button()
         self._refresh_video_row_views()  # URL再生等でも再生中表示を合わせる
         if info.get("duration"):
             self._known_duration = max(
@@ -5991,15 +6338,37 @@ class MainWindow(QMainWindow):
         # 状態文言は字幕ラベルに出す。字幕ありのときは空にして
         # tick側の現在字幕表示に任せる。CCを切っている間は出さない
         # （ただし字幕なし等の状態表示はCCのON/OFFによらず出す）。
-        if state["status"]:
+        # 「字幕なし」だけは数秒出して消す（言語欄の表示とボタン
+        # 無効化は残る）。同じ動画で再表示しないようキーで覚える。
+        if state["status"] and state.get("status_transient"):
+            key = self._subtitle_load_token
+            if getattr(self, "_subtitle_none_shown_key", None) != key:
+                self._subtitle_none_shown_key = key
+                self._subtitle_status_generation += 1
+                generation = self._subtitle_status_generation
+                self.subtitle_label.setText(state["status"])
+
+                def clear_status():
+                    if generation != self._subtitle_status_generation:
+                        return  # 動画・言語切替後の古いタイマーは捨てる
+                    if self.subtitle_label.text() == state["status"]:
+                        self.subtitle_label.setText("")
+
+                QTimer.singleShot(
+                    yt_core.SUBTITLE_NONE_STATUS_MS, clear_status)
+        elif state["status"]:
+            self._subtitle_status_generation += 1
             self.subtitle_label.setText(state["status"])
         elif not self.cues or not self.cc_on:
+            self._subtitle_status_generation += 1
             self.subtitle_label.setText("")
         return state
 
     def _reset_subtitle_controls(self, has_video, loading=False):
         """動画切替・再生前・取得失敗時に字幕バーを初期状態へ戻す。"""
         self._subtitle_load_token += 1
+        self._subtitle_none_shown_key = None
+        self._subtitle_status_generation += 1
         self._subtitle_has_video = bool(has_video)
         self._subtitle_loading = bool(loading)
         self._subtitle_live_waiting = False
@@ -6020,6 +6389,8 @@ class MainWindow(QMainWindow):
 
     def _setup_subtitles(self, info):
         self._subtitle_load_token += 1
+        self._subtitle_none_shown_key = None
+        self._subtitle_status_generation += 1
         self._subtitle_has_video = True
         self._subtitle_loading = False
         self._subtitle_live_waiting = False
@@ -6270,8 +6641,10 @@ class MainWindow(QMainWindow):
                 return
             comments = result.get("comments") or []
             for comment in comments:
-                self.panel.comment_list.addItem(
-                    self._comment_item_text(comment))
+                item = QListWidgetItem(self._comment_item_text(comment))
+                # 描画はデリゲートが辞書から行う（素テキストは予備）
+                item.setData(Qt.UserRole + 2, dict(comment))
+                self.panel.comment_list.addItem(item)
             self._comment_continuation = result.get("continuation")
             total = self.panel.comment_list.count()
             if total:
@@ -7749,7 +8122,7 @@ class MainWindow(QMainWindow):
             playable = [e for e in entries
                         if e.get("kind") in ("song", "video", None)
                         and (e.get("video_id") or e.get("id"))]
-            self.play_from_list(playable, entry)
+            self.play_from_list(playable, entry, origin="music")
         elif entry.get("browse_id") or entry.get("playlist_id"):
             browse_id = entry.get("browse_id") or \
                 f"VL{entry['playlist_id']}"
@@ -7814,27 +8187,35 @@ class MainWindow(QMainWindow):
         self.panel.shuffle_btn.setChecked(shuffle)
         first = playable[random.randrange(len(playable))] if shuffle \
             else playable[0]
-        self.play_from_list(playable, first)
+        self.play_from_list(playable, first, origin="music")
 
     # ---- キュー（連続再生はリスト内だけ。関連自動再生はしない）
-    def play_from_list(self, entries, entry, resume=False):
+    def play_from_list(self, entries, entry, resume=False,
+                       origin="browse"):
         entries = [e for e in entries if e and (e.get("id")
                                                  or e.get("video_id"))]
         if entry not in entries:
             entries = [entry] + entries
         self.queue_entries = entries
         self.queue_index = entries.index(entry)
+        self.queue_origin = origin
         self._refresh_queue_ui()
         self.play_entry(entry, resume=resume)
 
-    def play_list_item(self, list_widget, item, resume=False):
-        """動画リストのクリック。リスト全体をキューにする。"""
+    def play_list_item(self, list_widget, item, resume=False,
+                       origin="browse"):
+        """動画リストのクリック。リスト全体をキューにする。
+
+        origin はキューの出どころ（再生リストは "playlist"、
+        おすすめ・検索・履歴・登録新着は既定の "browse"）。
+        連続再生「自動」では明示的リストだけ次へ進む。
+        """
         entry = item.data(Qt.UserRole)
         if not isinstance(entry, dict) or not entry.get("id"):
             return
         entries = [e for e in self._list_entries(list_widget)
                    if e.get("id")]
-        self.play_from_list(entries, entry, resume=resume)
+        self.play_from_list(entries, entry, resume=resume, origin=origin)
 
     def _refresh_queue_ui(self):
         panel = self.panel
@@ -7925,7 +8306,10 @@ class MainWindow(QMainWindow):
             repeat=self.queue_repeat,
             is_shorts=getattr(self, "_current_is_shorts", False),
             shorts_loop=bool(self.settings.get("shorts_loop")),
-            sabr_active=self._sabr_active)
+            sabr_active=self._sabr_active,
+            continuous=yt_core.continuous_allowed(
+                yt_core.continuous_mode_from_settings(self.settings),
+                getattr(self, "queue_origin", None)))
         if action == "restart_relay":
             if self._sabr_restarting:
                 return
@@ -7944,6 +8328,13 @@ class MainWindow(QMainWindow):
             self._sync_play_button()
             return
         if action != "queue":
+            if action is None and self.queue_entries and not \
+                    yt_core.continuous_allowed(
+                        yt_core.continuous_mode_from_settings(
+                            self.settings),
+                        getattr(self, "queue_origin", None)):
+                self.status_label.setText(
+                    "連続再生の対象外のため、ここで止まりました。")
             return
         nxt = yt_core.queue_next_index(
             len(self.queue_entries), self.queue_index,
