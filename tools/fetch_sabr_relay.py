@@ -56,7 +56,10 @@ def main() -> int:
               "    py -m pip install -r requirements.txt",
               file=sys.stderr)
         return 1
-    cmd = [deno, "cache", "--lock=deno.lock", "main.ts"]
+    # node_modules は作らずキャッシュから直接解決する形にそろえる
+    # （exe版の同梱キャッシュと同じ。yt_core.build_sabr_command 参照）
+    cmd = [deno, "cache", "--lock=deno.lock",
+           "--node-modules-dir=none", "main.ts"]
     print("+", " ".join(cmd), flush=True)
     try:
         subprocess.run(cmd, cwd=RELAY_DIR, check=True)

@@ -5,3 +5,20 @@ cookies.txt
 *.dll
 tools/bgutil-ytdlp-pot-provider/
 tools/sabr-relay/.deps-fetched
+downloads/
+
+# exe化・リリース生成物（tools/build_release.py / build-exe.bat）
+deno.exe
+ffmpeg.exe
+build/
+dist/
+.build_update/
+licenses/
+yt_player-windows-x64.zip
+yt_player-update.zip
+tools/sabr-relay/deno-cache/
+tools/sabr-relay/node_modules/
+
+# 注意: yt_player.spec は手書きのビルド定義なので入れる
+# （nico-player の *.spec 除外とは違う）。
+# tools/sabr-relay/deno.lock も依存ピンの記録として入れる。

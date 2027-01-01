@@ -26,7 +26,8 @@ ACCENT_COLORS = {"dark": "#7FA8E8", "light": "#1A66CC"}
 
 ICON_NAMES = ("play", "pause", "repeat", "repeat_one", "contplay",
               "back10", "forward10", "url_play", "prev", "next",
-              "fullscreen", "shuffle", "volume", "settings", "search")
+              "fullscreen", "shuffle", "volume", "settings", "search",
+              "download")
 
 
 def icon_color(theme: str, accent: bool = False) -> str:
@@ -249,6 +250,21 @@ def _draw_glyph(p: QPainter, name: str, color: str):
             # 反時計回り: 上（134°）から左→下→右と回り、上（88°）で矢じり
             p.drawArc(rect, 134 * 16, 314 * 16)
             _curved_arrow_head(p, cx, cy, r, 88.0, +1, qc, width=4.0, length=3.5)
+
+    elif name == "download":
+        # 下向き矢印＋受け皿（動画を保存）。nico-playerの⬇に相当する
+        # 線画で、絵文字フォントに頼らずテーマ色で描く。
+        p.drawLine(QPointF(12.0, 4.0), QPointF(12.0, 14.6))
+        _draw_arrow_head(p, QPointF(12.0, 17.4), "down", qc,
+                         length=3.4, width=6.4)
+        path = QPainterPath()
+        path.moveTo(4.6, 15.4)
+        path.lineTo(4.6, 19.2)
+        path.quadTo(4.6, 20.6, 6.0, 20.6)
+        path.lineTo(18.0, 20.6)
+        path.quadTo(19.4, 20.6, 19.4, 19.2)
+        path.lineTo(19.4, 15.4)
+        p.drawPath(path)
 
     elif name == "search":
         # 虫眼鏡（常設検索バー用）

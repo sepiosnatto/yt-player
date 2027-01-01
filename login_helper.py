@@ -36,9 +36,34 @@ import time
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, BASE_DIR)
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _SCRIPT_DIR)
 import yt_core  # noqa: E402
+
+# exe版では本体 exe の --login-helper 再起動でここへ来る。
+# 既定の保存先も exe と同じフォルダ基準にする（本体は明示的に渡す）。
+BASE_DIR = yt_core.app_base_dir(
+    sys.executable, __file__, bool(getattr(sys, "frozen", False)))
+
+_RESULT_PATH = None
+
+
+def _emit(message):
+    """結果メッセージを stdout と（指定時）結果ファイルへ出す。
+
+    --noconsole の exe では stdout が当てにならないため、本体は
+    --result-file でも受け取る。Cookieの値はここへ出さない。
+    """
+    try:
+        print(message, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+    if _RESULT_PATH:
+        try:
+            with open(_RESULT_PATH, "a", encoding="utf-8") as f:
+                f.write(message + "\n")
+        except OSError:
+            pass
 
 START_URL = "https://www.youtube.com/"
 BLOCKED_MARKERS = (
@@ -116,16 +141,20 @@ def main(argv=None):
                                              "cookies.txt"))
     parser.add_argument("--timeout", type=int, default=0,
                         help="制限時間（秒）。0ならモード既定値")
+    parser.add_argument("--result-file", default=None,
+                        help="結果メッセージの書き出し先（exe版用）")
     args = parser.parse_args(argv)
+    global _RESULT_PATH
+    _RESULT_PATH = args.result_file
     timeout = args.timeout or (25 if args.mode == "check" else 600)
 
     if sys.platform != "win32":
-        print("このヘルパーはWindows専用です（WebView2でログインするため）。")
+        _emit("このヘルパーはWindows専用です（WebView2でログインするため）。")
         return 2
     try:
         import webview
     except ImportError:
-        print("pywebviewが見つかりません。"
+        _emit("pywebviewが見つかりません。"
               "先に `py -m pip install -r requirements.txt` を実行してください。")
         return 2
 
@@ -145,7 +174,7 @@ def main(argv=None):
             return
         state["done"] = True
         state["ok"] = ok
-        print(message, flush=True)
+        _emit(message)
         try:
             window.destroy()
         except Exception:  # noqa: BLE001
@@ -201,19 +230,18 @@ def main(argv=None):
                 finish(False, "制限時間内にログイン完了を確認できませんでした。")
 
     if args.mode == "login":
-        print("YouTubeを開きます。右上の「ログイン」から"
-              "普段どおりログインしてください。", flush=True)
-        print("ログイン後にyoutube.comへ戻ると、自動で閉じます。",
-              flush=True)
+        _emit("YouTubeを開きます。右上の「ログイン」から"
+              "普段どおりログインしてください。")
+        _emit("ログイン後にyoutube.comへ戻ると、自動で閉じます。")
     threading.Thread(target=poll, daemon=True).start()
     try:
         webview.start(private_mode=False, storage_path=args.profile)
     except Exception as e:  # noqa: BLE001
-        print(f"WebView2の起動に失敗しました: {type(e).__name__}: {e}")
-        print("Edge / WebView2ランタイムが入っていない可能性があります。")
+        _emit(f"WebView2の起動に失敗しました: {type(e).__name__}: {e}")
+        _emit("Edge / WebView2ランタイムが入っていない可能性があります。")
         return 2
     if not state["done"]:
-        print("ウィンドウが閉じられました（ログイン未完了）。")
+        _emit("ウィンドウが閉じられました（ログイン未完了）。")
         return 1
     return 0 if state["ok"] else 1
 

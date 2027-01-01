@@ -1,0 +1,146 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""YT-player の PyInstaller spec（Windows / onedir）。
+
+nico-player のリリース流儀に合わせた形:
+  dist/yt_player/yt_player.exe + _internal/（Python・PySide6 等の土台）
+  + ルートに libmpv-2.dll / deno.exe / tools/sabr-relay/ 等
+ルート側の配置と zip の作り分けは tools/build_release.py が行う。
+通常は build-exe.bat（または tools/build_release.py）から呼ぶこと。
+
+同梱の考え方:
+  - login_helper は別 exe にせず、同じ exe の --login-helper 再起動で
+    動かすため、hiddenimports に入れて _internal へ含める。
+    pywebview（WebView2 / pythonnet 込み）もここで集める。
+  - yt_icons はコード描画のみでデータファイル無し（import で入る）。
+  - imageio-ffmpeg は ffmpeg バイナリごと collect する（保存の結合用）。
+  - yt-dlp は extractor の遅延読み込みと JS チャレンジ解決スクリプト
+    （yt_dlp_ejs）を collect する。解決には同梱 deno.exe を使う
+    （本体がアプリフォルダを PATH 先頭へ置く）。
+  - PO Token provider は同梱しない（既定OFF・SABR中継が本命・
+    生成スクリプトは GPL-3.0 で大きい）。プラグイン
+    （yt_dlp_plugins）も exe から外す。ソース実行では従来どおり
+    tools/fetch_pot_provider.py で取得すれば使える。
+  - libmpv-2.dll はリポジトリに入れず、ビルド前に
+    tools/fetch_libmpv.py でルートへ取得しておく（無ければ警告し、
+    build_release.py 側でエラーにする）。
+"""
+import os
+
+from PyInstaller.utils.hooks import (
+    collect_all,
+    collect_data_files,
+    collect_submodules,
+    copy_metadata,
+)
+
+SPEC_DIR = os.path.abspath(SPECPATH)
+
+datas = []
+binaries = []
+hiddenimports = [
+    "login_helper",
+    "yt_core",
+    "yt_icons",
+    "mpv",
+    # pywebview の Windows バックエンド（WebView2 / pythonnet 経由）
+    "webview",
+    "webview.platforms.edgechromium",
+    "clr",
+]
+
+# データファイルやネイティブ部品を持つパッケージは丸ごと集める。
+# 入っていないものは警告だけ出して続ける（ビルド環境の差異吸収）。
+for _pkg in ("imageio_ffmpeg", "webview", "pythonnet", "yt_dlp_ejs"):
+    try:
+        _datas, _binaries, _hidden = collect_all(_pkg)
+        datas += _datas
+        binaries += _binaries
+        hiddenimports += _hidden
+    except Exception as _e:  # noqa: BLE001
+        print(f"[yt_player.spec] collect_all({_pkg}) を省略: {_e}")
+
+try:
+    hiddenimports += collect_submodules("yt_dlp")
+    datas += collect_data_files("yt_dlp")
+except Exception as _e:  # noqa: BLE001
+    print(f"[yt_player.spec] yt_dlp の collect を省略: {_e}")
+
+# バージョン参照等でメタデータを読むパッケージ用
+for _pkg in ("yt-dlp", "pywebview", "imageio-ffmpeg", "python-mpv"):
+    try:
+        datas += copy_metadata(_pkg)
+    except Exception as _e:  # noqa: BLE001
+        print(f"[yt_player.spec] copy_metadata({_pkg}) を省略: {_e}")
+
+_libmpv = os.path.join(SPEC_DIR, "libmpv-2.dll")
+if os.path.isfile(_libmpv):
+    # PyInstaller 6 では "." 指定でも _internal の中に入る。
+    # build_release.py が exe と同じフォルダ（ルート）へ移す。
+    binaries.append((_libmpv, "."))
+else:
+    print("[yt_player.spec] 警告: libmpv-2.dll がありません。"
+          "先に py tools/fetch_libmpv.py を実行してください。")
+
+_icon = os.path.join(SPEC_DIR, "assets", "app_icon.ico")
+icon = _icon if os.path.isfile(_icon) else None
+if icon is None:
+    print("[yt_player.spec] assets/app_icon.ico が無いため"
+          "既定アイコンでビルドします。")
+
+a = Analysis(
+    [os.path.join(SPEC_DIR, "youtube_player.py")],
+    pathex=[SPEC_DIR],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        # ログインは pywebview/WebView2 で行うため Qt WebEngine は不要
+        # （入れると 200MB 級に膨らむ）。使っていない Qt モジュールも外す。
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineQuick",
+        "PySide6.QtWebChannel",
+        "PySide6.Qt3DCore",
+        "PySide6.Qt3DRender",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtQuick",
+        "PySide6.QtQml",
+        # PO Token provider プラグインは exe に同梱しない（上記参照）
+        "yt_dlp_plugins",
+    ],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="yt_player",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=icon,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="yt_player",
+)

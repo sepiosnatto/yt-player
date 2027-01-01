@@ -4,6 +4,7 @@
 # NOTE: keep this file ASCII-only. Old pip on Japanese Windows
 # decodes it as cp932 and fails on UTF-8 comments.
 # libmpv-2.dll is not on PyPI; fetch it with tools/fetch_libmpv.py
+# PyInstaller is build-time only (build-exe.bat installs it separately).
 
 # UI
 PySide6>=6.6
@@ -22,3 +23,8 @@ pywebview>=4.0
 # PO Token provider plugin (script mode). Keep the version in sync with
 # tools/fetch_pot_provider.py (audited pin; re-audit before updating).
 bgutil-ytdlp-pot-provider==2.0.2
+
+# ffmpeg binary for merging video+audio when saving (download button).
+# A system ffmpeg on PATH or ffmpeg.exe next to youtube_player.py
+# also works and is preferred.
+imageio-ffmpeg>=0.4.9

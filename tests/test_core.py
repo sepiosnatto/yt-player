@@ -1065,6 +1065,188 @@ class TestInnerTubeParsers(unittest.TestCase):
         self.assertIs(yt_core.parse_account_info(data2)["premium"], False)
         self.assertIsNone(yt_core.parse_account_info({"contents": []}))
 
+    def _accounts_list_data(self):
+        def item(name, handle, page_id=None, selected=False,
+                 datasync=None):
+            endpoint = {"selectActiveIdentityEndpoint": {
+                "supportedTokens": []}}
+            tokens = endpoint["selectActiveIdentityEndpoint"][
+                "supportedTokens"]
+            if page_id is not None:
+                tokens.append({"pageIdToken": {"pageId": page_id}})
+            if datasync is not None:
+                tokens.append({"datasyncIdToken": {
+                    "datasyncIdToken": datasync}})
+            return {"accountItemRenderer": {
+                "accountName": {"simpleText": name},
+                "channelHandle": {"simpleText": handle},
+                "accountByline": {"simpleText": "チャンネル"},
+                "isSelected": selected,
+                "hasChannel": True,
+                "serviceEndpoint": endpoint,
+            }}
+        return {"actions": [{"getMultiPageMenuAction": {"menu": {
+            "multiPageMenuRenderer": {"sections": [
+                {"multiPageMenuSectionRenderer": {"items": [
+                    item("メイン", "@main", selected=True,
+                         datasync="111111111111111111111||"),
+                    item("サブ", "@sub",
+                         page_id="222222222222222222222",
+                         datasync="111111111111111111111||"
+                                  "222222222222222222222"),
+                    item("サブ2", "@sub2",
+                         datasync="111111111111111111111||"
+                                  "333333333333333333333"),
+                ]}},
+            ]}}}}]}
+
+    def test_brand_account_list_parse(self):
+        accounts = yt_core.parse_account_list(
+            self._accounts_list_data())
+        self.assertEqual([a["name"] for a in accounts],
+                         ["メイン", "サブ", "サブ2"])
+        # 主アカウントは既定（空ID）、ブランドはpageId、
+        # pageIdが無ければdatasyncの委任側を使う
+        self.assertEqual(
+            [a["brand_account_id"] for a in accounts],
+            ["", "222222222222222222222", "333333333333333333333"])
+        self.assertTrue(accounts[0]["is_selected"])
+        self.assertEqual(accounts[1]["handle"], "@sub")
+        # 重複項目は畳む
+        data = self._accounts_list_data()
+        items = data["actions"][0]["getMultiPageMenuAction"]["menu"][
+            "multiPageMenuRenderer"]["sections"][0][
+            "multiPageMenuSectionRenderer"]["items"]
+        items.append(items[1])
+        self.assertEqual(
+            len(yt_core.parse_account_list(data)), 3)
+        self.assertEqual(yt_core.parse_account_list({}), [])
+        self.assertEqual(yt_core.parse_account_list(None), [])
+
+    def test_brand_account_choices_single_hidden(self):
+        accounts = yt_core.parse_account_list(
+            self._accounts_list_data())
+        self.assertEqual(
+            len(yt_core.brand_account_choices(accounts)), 3)
+        # 単一チャンネルでは選択UIを出さない
+        self.assertEqual(
+            yt_core.brand_account_choices(accounts[:1]), [])
+        self.assertEqual(yt_core.brand_account_choices([]), [])
+        self.assertEqual(yt_core.brand_account_choices(None), [])
+        # IDが読めず区別できない複数項目でも出さない
+        unreadable = [
+            {"name": "A", "brand_account_id": ""},
+            {"name": "B", "brand_account_id": ""},
+        ]
+        self.assertEqual(
+            yt_core.brand_account_choices(unreadable), [])
+        # 同じIDの重複は畳んでから判定する
+        dup = [
+            {"name": "A", "brand_account_id": "123"},
+            {"name": "A2", "brand_account_id": "123"},
+            {"name": "B", "brand_account_id": ""},
+        ]
+        choices = yt_core.brand_account_choices(dup)
+        self.assertEqual([c["name"] for c in choices], ["A", "B"])
+
+    def test_brand_account_effective_and_info(self):
+        accounts = yt_core.parse_account_list(
+            self._accounts_list_data())
+        brand = "222222222222222222222"
+        self.assertEqual(
+            yt_core.effective_brand_account_id(accounts, brand),
+            brand)
+        self.assertEqual(
+            yt_core.effective_brand_account_id(accounts, ""), "")
+        # 一覧に無い保存ID（別アカウントへ切り替え等）は既定へ
+        self.assertEqual(
+            yt_core.effective_brand_account_id(
+                accounts, "999999999999999999999"), "")
+        # 一覧不明のときは保存選択を消さない
+        self.assertEqual(
+            yt_core.effective_brand_account_id(
+                [], brand, accounts_known=False), brand)
+        info = yt_core.account_info_from_list(
+            accounts, brand, premium=False)
+        self.assertEqual(info["name"], "サブ")
+        self.assertEqual(info["handle"], "@sub")
+        self.assertIs(info["premium"], False)
+        self.assertEqual(info["brand_account_id"], brand)
+        self.assertEqual(len(info["accounts"]), 3)
+        # 無効な保存IDでは既定チャンネルの名前になる
+        info = yt_core.account_info_from_list(
+            accounts, "999999999999999999999", premium=True)
+        self.assertEqual(info["name"], "メイン")
+        self.assertEqual(info["brand_account_id"], "")
+        self.assertIsNone(
+            yt_core.account_info_from_list([], brand))
+
+    def test_brand_account_context_and_bodies(self):
+        brand = "222222222222222222222"
+        self.assertNotIn("user", yt_core.innertube_context())
+        self.assertEqual(
+            yt_core.innertube_context(brand)["user"],
+            {"onBehalfOfUser": brand})
+        # 不正なIDは付けない
+        self.assertNotIn(
+            "user", yt_core.innertube_context("bad id!"))
+        self.assertEqual(yt_core.normalize_brand_account_id(123), "123")
+        self.assertEqual(yt_core.normalize_brand_account_id(None), "")
+        self.assertEqual(
+            yt_core.normalize_brand_account_id("x" * 65), "")
+        # 書き込み系・ライブチャット送信のボディにも入る
+        for body in (
+                yt_core.like_body("abcdefghijk",
+                                  on_behalf_of_user=brand),
+                yt_core.subscribe_body("UCx",
+                                       on_behalf_of_user=brand),
+                yt_core.playlist_edit_body(
+                    "WL", video_id="abcdefghijk",
+                    on_behalf_of_user=brand),
+                yt_core.playlist_create_body(
+                    "リスト", on_behalf_of_user=brand),
+                yt_core.playlist_delete_body(
+                    "PLx", on_behalf_of_user=brand),
+                yt_core.live_chat_poll_body(
+                    "TOK", on_behalf_of_user=brand),
+                yt_core.live_chat_send_body(
+                    "P", "やあ", "1", on_behalf_of_user=brand),
+        ):
+            self.assertEqual(body["context"]["user"],
+                             {"onBehalfOfUser": brand})
+        # Music context（通常・同期歌詞用Android名義の両方）
+        self.assertEqual(
+            yt_core.music_context(on_behalf_of_user=brand)["user"],
+            {"onBehalfOfUser": brand})
+        self.assertEqual(
+            yt_core.music_context(
+                mobile=True, on_behalf_of_user=brand)["user"],
+            {"onBehalfOfUser": brand})
+        self.assertNotIn("user", yt_core.music_context())
+
+    def test_apply_on_behalf_of_user(self):
+        brand = "222222222222222222222"
+        body = {"context": yt_core.innertube_context(),
+                "browseId": "FEwhat_to_watch"}
+        applied = yt_core.apply_on_behalf_of_user(body, brand)
+        self.assertEqual(applied["context"]["user"],
+                         {"onBehalfOfUser": brand})
+        # 元のボディは変更しない
+        self.assertNotIn("user", body["context"])
+        # 空IDでは取り除く（既定チャンネルへ戻す）
+        removed = yt_core.apply_on_behalf_of_user(applied, "")
+        self.assertNotIn("user", removed["context"])
+        # contextが無いボディには作らない
+        self.assertEqual(
+            yt_core.apply_on_behalf_of_user({"query": "x"}, brand),
+            {"query": "x"})
+        self.assertIsNone(
+            yt_core.apply_on_behalf_of_user(None, brand))
+
+    def test_brand_account_default_setting(self):
+        self.assertEqual(
+            yt_core.DEFAULT_SETTINGS["brand_account_id"], "")
+
     def test_video_state(self):
         data = {"contents": [
             {"toggleButtonRenderer": {"targetId": "watch-like",
@@ -1090,6 +1272,60 @@ class TestInnerTubeParsers(unittest.TestCase):
         self.assertEqual(remove["actions"][0]["action"],
                          "ACTION_REMOVE_VIDEO")
         self.assertEqual(remove["actions"][0]["setVideoId"], "set123")
+
+    def test_playlist_create_body(self):
+        body = yt_core.playlist_create_body("マイリスト")
+        self.assertEqual(body["title"], "マイリスト")
+        self.assertEqual(body["privacyStatus"], "PRIVATE")  # 既定は非公開
+        self.assertNotIn("videoIds", body)
+        body = yt_core.playlist_create_body(
+            "公開リスト", "PUBLIC", video_id="abcdefghijk")
+        self.assertEqual(body["privacyStatus"], "PUBLIC")
+        self.assertEqual(body["videoIds"], ["abcdefghijk"])
+        body = yt_core.playlist_create_body("限定", "UNLISTED")
+        self.assertEqual(body["privacyStatus"], "UNLISTED")
+        # 不正な公開範囲は意図せず公開しないよう非公開へ落とす
+        body = yt_core.playlist_create_body("x", "EVERYONE")
+        self.assertEqual(body["privacyStatus"], "PRIVATE")
+        self.assertEqual(
+            [v for v, _ in yt_core.PLAYLIST_PRIVACY_OPTIONS],
+            ["PRIVATE", "UNLISTED", "PUBLIC"])
+        self.assertEqual(yt_core.playlist_privacy_label("UNLISTED"),
+                         "限定公開")
+        self.assertEqual(yt_core.playlist_privacy_label("?"), "非公開")
+
+    def test_playlist_delete_body_and_created_id(self):
+        body = yt_core.playlist_delete_body("PLabc123")
+        self.assertEqual(body["playlistId"], "PLabc123")
+        self.assertEqual(
+            yt_core.parse_created_playlist_id({"playlistId": "PLnew"}),
+            "PLnew")
+        self.assertIsNone(yt_core.parse_created_playlist_id({}))
+        self.assertIsNone(
+            yt_core.parse_created_playlist_id({"playlistId": ""}))
+        self.assertIsNone(yt_core.parse_created_playlist_id(None))
+
+    def test_playlist_title_validation(self):
+        self.assertEqual(yt_core.validate_playlist_title("  猫  動画 "),
+                         ("猫 動画", ""))
+        title, error = yt_core.validate_playlist_title("   ")
+        self.assertEqual(title, "")
+        self.assertIn("入力", error)
+        title, error = yt_core.validate_playlist_title(
+            "あ" * (yt_core.PLAYLIST_TITLE_MAX + 1))
+        self.assertEqual(title, "")
+        self.assertIn("文字以内", error)
+        title, error = yt_core.validate_playlist_title(
+            "あ" * yt_core.PLAYLIST_TITLE_MAX)
+        self.assertEqual(error, "")
+        self.assertEqual(len(title), yt_core.PLAYLIST_TITLE_MAX)
+
+    def test_is_deletable_playlist(self):
+        self.assertTrue(yt_core.is_deletable_playlist("PLabc123"))
+        # あとで見る／高評価などのシステム系は対象外
+        for pid in ("WL", "LL", "LM", "RDabc", "OLAK5uy_abc",
+                    "", None, 123):
+            self.assertFalse(yt_core.is_deletable_playlist(pid), pid)
 
     def test_playback_tracking(self):
         data = {"playbackTracking": {"videostatsPlaybackUrl": {
@@ -2100,6 +2336,146 @@ class LiveChatTest(unittest.TestCase):
         self.assertNotIn("<img", page)                # 失敗時は表記へ
         self.assertIn(":_cat:", page)
 
+    def _views_data(self, titles=("トップチャット", "すべてのチャット")):
+        items = []
+        for i, title in enumerate(titles):
+            items.append({
+                "title": title, "selected": i == 0,
+                "continuation": {"reloadContinuationData": {
+                    "continuation": f"VIEW{i}"}}})
+        return {"contents": {"twoColumnWatchNextResults": {
+            "conversationBar": {"liveChatRenderer": {
+                "isReplay": False,
+                "continuations": [
+                    {"reloadContinuationData": {"continuation": "FIRST"}}],
+                "header": {"liveChatHeaderRenderer": {
+                    "viewSelector": {"sortFilterSubMenuRenderer": {
+                        "subMenuItems": items}}}}}}}}}
+
+    def test_parse_chat_views(self):
+        entry = yt_core.parse_live_chat_entry(self._views_data())
+        views = entry["views"]
+        self.assertEqual([v["kind"] for v in views], ["top", "all"])
+        self.assertEqual(yt_core.selected_chat_view(views), "top")
+        self.assertEqual(
+            yt_core.chat_view_continuation(views, "all"), "VIEW1")
+        self.assertIsNone(yt_core.chat_view_continuation(views, "x"))
+        self.assertEqual(yt_core.chat_view_label("top"), "トップチャット")
+        self.assertEqual(yt_core.chat_view_label("all"), "すべてのチャット")
+        # 英語・旧表記でも判定できる
+        views = yt_core.parse_live_chat_entry(
+            self._views_data(("Top chat", "Live chat")))["views"]
+        self.assertEqual([v["kind"] for v in views], ["top", "all"])
+        # 未知ロケールは公式の並び（トップ、すべて）で割り当てる
+        views = yt_core.parse_live_chat_entry(
+            self._views_data(("A", "B")))["views"]
+        self.assertEqual([v["kind"] for v in views], ["top", "all"])
+        # 選択肢が無い入口では空（切り替えUIを出さない）
+        entry = yt_core.parse_live_chat_entry(self._next_data())
+        self.assertEqual(entry["views"], [])
+        self.assertEqual(entry["banners"], [])
+
+    def _banner_renderer(self, action_id="pin1", text="固定です"):
+        return {"liveChatBannerRenderer": {
+            "actionId": action_id,
+            "header": {"liveChatBannerHeaderRenderer": {
+                "text": {"runs": [{"text": "@ownerさんが固定しました"}]},
+                "icon": {"iconType": "PIN"}}},
+            "contents": {"liveChatTextMessageRenderer": {
+                "id": "pinned-msg",
+                "authorName": {"simpleText": "@owner"},
+                "message": {"runs": [
+                    {"text": text},
+                    {"emoji": {"shortcuts": [":_wave:"]}}]},
+                "authorBadges": [
+                    {"liveChatAuthorBadgeRenderer": {
+                        "icon": {"iconType": "OWNER"}}}]}}}}
+
+    def test_parse_pinned_banner_add_and_remove(self):
+        data = {"continuationContents": {"liveChatContinuation": {
+            "continuations": [
+                {"invalidationContinuationData": {
+                    "timeoutMs": 5000, "continuation": "NEXT"}}],
+            "actions": [
+                {"addBannerToLiveChatCommand": {
+                    "bannerRenderer": self._banner_renderer()}},
+                {"addBannerToLiveChatCommand": {"bannerRenderer": {
+                    "liveChatBannerRenderer": {
+                        "actionId": "poll1",
+                        "contents": {"pollRenderer": {"id": "p"}}}}}},
+                {"removeBannerForLiveChatCommand": {
+                    "targetActionId": "old-pin"}},
+            ]}}}
+        result = yt_core.parse_live_chat(data)
+        # アンケートのバナーは固定メッセージとして出さない
+        self.assertEqual(len(result["banners"]), 1)
+        banner = result["banners"][0]
+        self.assertEqual(banner["action_id"], "pin1")
+        self.assertEqual(banner["header"], "@ownerさんが固定しました")
+        self.assertEqual(banner["message"]["author"], "@owner")
+        self.assertEqual(banner["message"]["text"], "固定です:_wave:")
+        self.assertTrue(banner["message"]["roles"]["owner"])
+        self.assertEqual(result["removed_banners"],
+                         [{"action_id": "old-pin", "offset": None}])
+        # 固定バナーの見出しは投稿制限の案内文にしない
+        self.assertEqual(result["notice"], "")
+
+    def test_parse_replay_banner_offsets(self):
+        data = {"continuationContents": {"liveChatContinuation": {
+            "continuations": [
+                {"liveChatReplayContinuationData": {
+                    "continuation": "PAGE2"}}],
+            "actions": [
+                {"replayChatItemAction": {
+                    "videoOffsetTimeMsec": "30000",
+                    "actions": [{"addBannerToLiveChatCommand": {
+                        "bannerRenderer": self._banner_renderer()}}]}},
+                {"replayChatItemAction": {
+                    "videoOffsetTimeMsec": "90000",
+                    "actions": [{"removeBannerForLiveChatCommand": {
+                        "targetActionId": "pin1"}}]}},
+            ]}}}
+        result = yt_core.parse_live_chat(data)
+        self.assertEqual(result["banners"][0]["offset"], 30.0)
+        self.assertEqual(result["removed_banners"][0]["offset"], 90.0)
+
+    def test_banner_events_at_position(self):
+        banner = {"action_id": "pin1", "header": "固定",
+                  "message": {"id": "m", "text": "x"}}
+        events = yt_core.merge_banner_events([], [
+            {"type": "add", "banner": banner, "offset": 30.0}])
+        # 取り直し・表示切り替えで同じ追加が再送されても1件
+        events = yt_core.merge_banner_events(events, [
+            {"type": "add", "banner": banner, "offset": 40.0}])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(yt_core.banners_at(events, 29.0), [])
+        self.assertEqual(yt_core.banners_at(events, 30.0), [banner])
+        events = yt_core.merge_banner_events(events, [
+            {"type": "remove", "action_id": "pin1", "offset": 90.0}])
+        self.assertEqual(yt_core.banners_at(events, 60.0), [banner])
+        self.assertEqual(yt_core.banners_at(events, 90.0), [])
+        # 解除後の再固定は通る。offset不明の追加は最初から有効
+        events = yt_core.merge_banner_events(events, [
+            {"type": "add", "banner": banner, "offset": None}])
+        self.assertEqual(yt_core.banners_at(events, 0.0), [banner])
+        self.assertEqual(yt_core.banners_at(events), [banner])
+
+    def test_chat_banner_html(self):
+        banner = {"action_id": "pin1", "header": "<固定>",
+                  "message": {"author": "@owner", "kind": "text",
+                              "roles": {"owner": True},
+                              "segments": [
+                                  {"text": "<b>案内</b>"},
+                                  {"emoji": ":_cat:", "url": None}]}}
+        page = yt_core.chat_banner_html(banner, dark=True)
+        self.assertIn("&lt;固定&gt;", page)
+        self.assertIn("&lt;b&gt;案内&lt;/b&gt;", page)
+        self.assertIn("background-color:#ffd600", page)  # 配信者は黄背景
+        self.assertIn(":_cat:", page)
+        page = yt_core.chat_banner_html(
+            {"message": {"author": "@a", "text": "hi"}}, dark=False)
+        self.assertIn("固定メッセージ", page)  # 見出しが無ければ既定
+
     def test_chat_message_style_paid_and_membership(self):
         paid = {"author": "@bob", "kind": "paid", "amount": "¥500",
                 "text": "応援", "body_bg": "#ffca28"}
@@ -2356,6 +2732,144 @@ class MusicParseTest(unittest.TestCase):
         self.assertEqual(page["thumbnail"], "https://example.com/c.jpg")
 
 
+def _music_continuation_item(token):
+    return {"continuationItemRenderer": {
+        "continuationEndpoint": {
+            "continuationCommand": {"token": token}}}}
+
+
+def _music_shelf(title, contents):
+    return {"musicCarouselShelfRenderer": {
+        "header": {"musicCarouselShelfBasicHeaderRenderer": {
+            "title": {"runs": [{"text": title}]}}},
+        "contents": contents,
+    }}
+
+
+class MusicHomeContinuationTest(unittest.TestCase):
+    def test_token_from_section_list_continuations(self):
+        data = {"contents": {"sectionListRenderer": {
+            "contents": [_music_shelf("棚A", [_music_song_item()])],
+            "continuations": [{"nextContinuationData": {
+                "continuation": "TOKEN1",
+                "clickTrackingParams": "xyz"}}],
+        }}}
+        self.assertEqual(
+            yt_core.music_home_continuation_token(data), "TOKEN1")
+        page = yt_core.parse_music_home_page(data)
+        self.assertEqual(len(page["items"]), 1)
+        self.assertEqual(page["items"][0]["shelf"], "棚A")
+        self.assertEqual(page["continuation"], "TOKEN1")
+
+    def test_token_from_append_continuation_items(self):
+        # 続きページの形（appendContinuationItemsAction配下に
+        # 棚とcontinuationItemRendererが並ぶ）
+        data = {"onResponseReceivedActions": [{
+            "appendContinuationItemsAction": {
+                "continuationItems": [
+                    _music_shelf("棚B", [_music_song_item(
+                        video_id="aaaaaaaaaaa", title="続きの曲")]),
+                    _music_continuation_item("TOKEN2"),
+                ]}}]}
+        page = yt_core.parse_music_home_page(data)
+        self.assertEqual(page["continuation"], "TOKEN2")
+        self.assertEqual([e["title"] for e in page["items"]], ["続きの曲"])
+        self.assertEqual(page["items"][0]["shelf"], "棚B")
+
+    def test_section_list_continuation_contents(self):
+        data = {"continuationContents": {"sectionListContinuation": {
+            "contents": [_music_shelf("棚C", [_music_song_item()])],
+            "continuations": [{"nextContinuationData": {
+                "continuation": "TOKEN3"}}],
+        }}}
+        self.assertEqual(
+            yt_core.music_home_continuation_token(data), "TOKEN3")
+
+    def test_shelf_internal_continuation_is_ignored(self):
+        # 棚単体の続きトークンはホーム全体の続きではない
+        shelf = _music_shelf("棚A", [
+            _music_song_item(), _music_continuation_item("SHELF_TOKEN")])
+        self.assertIsNone(yt_core.music_home_continuation_token(
+            {"contents": [shelf]}))
+        # ページ側のトークンがあればそちらを優先する
+        data = {"contents": [shelf, _music_continuation_item("PAGE_TOKEN")]}
+        self.assertEqual(
+            yt_core.music_home_continuation_token(data), "PAGE_TOKEN")
+
+    def test_no_token_and_malformed(self):
+        self.assertIsNone(yt_core.music_home_continuation_token({}))
+        self.assertIsNone(yt_core.music_home_continuation_token(None))
+        self.assertIsNone(yt_core.music_home_continuation_token(
+            {"continuationItemRenderer": {"continuationEndpoint": {}}}))
+        self.assertIsNone(yt_core.music_home_continuation_token(
+            {"sectionListRenderer": {"continuations": [{}]}}))
+        page = yt_core.parse_music_home_page({"contents": []})
+        self.assertEqual(page, {"items": [], "continuation": None})
+
+    def test_new_music_entries_dedupes(self):
+        def entry(video_id, title, kind="song"):
+            return {"kind": kind, "video_id": video_id,
+                    "browse_id": None, "playlist_id": None,
+                    "title": title}
+        existing = [entry("aaaaaaaaaaa", "曲A"), entry("bbbbbbbbbbb", "曲B")]
+        candidates = [
+            entry("bbbbbbbbbbb", "曲B"),          # 既存と重複
+            entry("ccccccccccc", "曲C"),          # 新規
+            entry("ccccccccccc", "曲C"),          # 候補内で重複
+            entry("aaaaaaaaaaa", "曲A（別版）"),  # 同IDでも別タイトル
+            entry("aaaaaaaaaaa", "曲A", kind="video"),  # 別種別
+        ]
+        fresh = yt_core.new_music_entries(existing, candidates)
+        self.assertEqual(
+            [(e["video_id"], e["title"], e["kind"]) for e in fresh],
+            [("ccccccccccc", "曲C", "song"),
+             ("aaaaaaaaaaa", "曲A（別版）", "song"),
+             ("aaaaaaaaaaa", "曲A", "video")])
+        self.assertEqual(yt_core.new_music_entries(existing, []), [])
+        self.assertEqual(
+            len(yt_core.new_music_entries(None, candidates)), 4)
+
+    def test_next_continuation_same_token_stops(self):
+        self.assertEqual(
+            yt_core.next_music_home_continuation("T1", "T2"), "T2")
+        # 同じトークンが返ったら無限ループ防止で終了扱い
+        self.assertIsNone(yt_core.next_music_home_continuation("T1", "T1"))
+        self.assertIsNone(yt_core.next_music_home_continuation("T1", None))
+        self.assertIsNone(yt_core.next_music_home_continuation(None, None))
+
+    def test_should_load_more_near_bottom(self):
+        should = yt_core.music_home_should_load_more
+        # 末尾近く（表示下端が末尾から10行以内）で取得
+        self.assertTrue(should(80, 100, 15, True, False))
+        self.assertTrue(should(100, 100, 15, True, False))
+        # まだ遠い
+        self.assertFalse(should(0, 100, 15, True, False))
+        self.assertFalse(should(70, 100, 15, True, False))
+        # 続きなし／取得中は取らない
+        self.assertFalse(should(100, 100, 15, False, False))
+        self.assertFalse(should(100, 100, 15, True, True))
+        # スクロールできない短いリストは自動取得しない（ボタン任せ）
+        self.assertFalse(should(0, 0, 15, True, False))
+        self.assertFalse(should(None, 100, 15, True, False))
+        # 失敗直後のクールダウン中は自動取得しない
+        self.assertFalse(should(100, 100, 15, True, False,
+                                now=10.0, retry_after=15.0))
+        self.assertTrue(should(100, 100, 15, True, False,
+                               now=15.0, retry_after=15.0))
+
+    def test_status_text(self):
+        self.assertIn("空の応答", yt_core.music_home_status_text(0, False))
+        text = yt_core.music_home_status_text(50, True)
+        self.assertIn("50件", text)
+        self.assertIn("続きあり", text)
+        text = yt_core.music_home_status_text(80, True, added=30)
+        self.assertIn("80件", text)
+        self.assertIn("+30件", text)
+        text = yt_core.music_home_status_text(80, False, added=0)
+        self.assertIn("新しい項目はありませんでした", text)
+        self.assertIn("続きはここまで", text)
+
+
 class MusicLyricsTest(unittest.TestCase):
     def test_lyrics_browse_id(self):
         data = {"tabs": [{"tabRenderer": {"endpoint": {
@@ -2609,3 +3123,380 @@ class FullscreenOverlayTest(unittest.TestCase):
         self.assertFalse(yt_core.title_overlay_should_show(
             fullscreen=True, has_title=True, cursor_in_video=True,
             idle_seconds=99.0))
+
+
+class PanelMagnetTest(unittest.TestCase):
+    """分離パネルの追従（nico-playerのマグネット）の判定と配置計算。"""
+
+    def test_sync_only_when_detached_and_magnet_on(self):
+        self.assertTrue(yt_core.panel_magnet_should_sync(True, True))
+        self.assertFalse(yt_core.panel_magnet_should_sync(True, False))
+        self.assertFalse(yt_core.panel_magnet_should_sync(False, True))
+        self.assertFalse(yt_core.panel_magnet_should_sync(False, False))
+
+    def test_no_sync_in_fullscreen_or_minimized(self):
+        # 全画面中は吸着させると画面外へ飛ぶのでその場に残す
+        self.assertFalse(yt_core.panel_magnet_should_sync(
+            True, True, fullscreen=True))
+        self.assertFalse(yt_core.panel_magnet_should_sync(
+            True, True, minimized=True))
+        self.assertTrue(yt_core.panel_magnet_should_sync(
+            True, True, fullscreen=False, minimized=False))
+
+    def test_geometry_snaps_to_main_right_with_gap(self):
+        # メイン(100, 50, 1280x800)の右横に8px空けて、上端そろえ、
+        # 高さはメイン合わせ、幅はパネルの今の幅(420)を保つ
+        self.assertEqual(
+            yt_core.detached_panel_geometry(100, 50, 1280, 800, 420),
+            (100 + 1280 + 8, 50, 420, 800))
+        self.assertEqual(yt_core.PANEL_MAGNET_GAP, 8)
+
+    def test_geometry_follows_main_move_and_resize(self):
+        # メインを動かす／広げると吸着先も同じだけずれる
+        before = yt_core.detached_panel_geometry(0, 0, 1000, 700, 400)
+        moved = yt_core.detached_panel_geometry(200, 100, 1000, 700, 400)
+        self.assertEqual(moved, (before[0] + 200, before[1] + 100, 400, 700))
+        resized = yt_core.detached_panel_geometry(0, 0, 1200, 900, 400)
+        self.assertEqual(resized, (1208, 0, 400, 900))
+
+    def test_geometry_custom_gap_and_minimum_size(self):
+        self.assertEqual(
+            yt_core.detached_panel_geometry(0, 0, 1000, 700, 400, gap=0),
+            (1000, 0, 400, 700))
+        # 幅・高さが潰れた値でも1以上に丸める
+        self.assertEqual(
+            yt_core.detached_panel_geometry(0, 0, 1000, 0, 0),
+            (1008, 0, 1, 1))
+
+    def test_magnet_default_on_and_setting_roundtrip(self):
+        # nico-playerと同じく既定ON。OFFにしたら次回起動でもOFF
+        self.assertTrue(yt_core.DEFAULT_SETTINGS["panel_magnet"])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "settings.json")
+            settings = yt_core.load_settings(path)
+            self.assertTrue(settings["panel_magnet"])
+            settings["panel_magnet"] = False
+            yt_core.save_settings(path, settings)
+            self.assertFalse(yt_core.load_settings(path)["panel_magnet"])
+
+
+class VideoRowPartsTest(unittest.TestCase):
+    def test_video_row(self):
+        parts = yt_core.video_row_parts({
+            "title": "長いタイトルの動画", "channel": "テストch",
+            "duration": 754, "published": "3日前"})
+        self.assertEqual(parts["title"], "長いタイトルの動画")
+        self.assertEqual(parts["channel"], "テストch")
+        self.assertEqual(parts["meta"], "3日前")
+        self.assertEqual(parts["badge"], "")
+        self.assertEqual(parts["duration_text"], "12:34")
+        self.assertEqual(
+            parts["tooltip"], "長いタイトルの動画\nテストch\n3日前・12:34")
+
+    def test_shorts_and_live_badges(self):
+        shorts = yt_core.video_row_parts({
+            "title": "短い", "duration": 45, "is_shorts": True})
+        self.assertEqual(shorts["badge"], "Shorts")
+        self.assertEqual(shorts["duration_text"], "0:45")
+        live = yt_core.video_row_parts({
+            "title": "配信", "channel": "ch", "is_live": True})
+        self.assertEqual(live["badge"], "ライブ")
+        self.assertEqual(live["duration_text"], "")
+
+    def test_history_extra_goes_to_meta(self):
+        parts = yt_core.video_row_parts(
+            {"title": "動画", "channel": "ch", "duration": 600,
+             "published": "2026-12-26"}, extra="3:20から")
+        self.assertTrue(parts["meta"].endswith("3:20から"))
+
+    def test_music_song_and_album(self):
+        song = yt_core.video_row_parts({
+            "title": "テスト曲", "kind": "song", "artist": "テスト歌手",
+            "album": "テストアルバム", "duration": 225, "explicit": True})
+        self.assertEqual(song["channel"], "テスト歌手")
+        self.assertEqual(song["meta"], "テストアルバム・E")
+        self.assertEqual(song["badge"], "")
+        self.assertEqual(song["duration_text"], "3:45")
+        album = yt_core.video_row_parts({
+            "title": "名盤", "kind": "album",
+            "subtitle": "アルバム • テスト歌手 • 2020"})
+        self.assertEqual(album["badge"], "アルバム")
+        self.assertEqual(album["channel"], "アルバム • テスト歌手 • 2020")
+        self.assertEqual(album["duration_text"], "")
+
+    def test_empty_entry(self):
+        parts = yt_core.video_row_parts({})
+        self.assertEqual(parts["title"], "(無題)")
+        self.assertEqual(parts["channel"], "")
+        self.assertEqual(parts["meta"], "")
+        self.assertEqual(parts["tooltip"], "(無題)")
+
+    def test_now_playing(self):
+        entry = {"id": "dQw4w9WgXcQ"}
+        self.assertTrue(yt_core.is_now_playing_entry(entry, "dQw4w9WgXcQ"))
+        self.assertFalse(yt_core.is_now_playing_entry(entry, "aaaaaaaaaaa"))
+        self.assertFalse(yt_core.is_now_playing_entry(entry, None))
+        # Musicの曲はvideo_id、アルバム（browse_id）は再生中にならない
+        song = {"id": "dQw4w9WgXcQ", "video_id": "dQw4w9WgXcQ",
+                "kind": "song"}
+        self.assertTrue(yt_core.is_now_playing_entry(song, "dQw4w9WgXcQ"))
+        album = {"id": "MPREb_album1", "browse_id": "MPREb_album1",
+                 "kind": "album"}
+        self.assertFalse(
+            yt_core.is_now_playing_entry(album, "MPREb_album1"))
+
+    def test_row_height(self):
+        # 通常フォントではサムネイル63＋余白12＝75px（nicoの82pxより詰める）
+        self.assertEqual(yt_core.video_row_height(16, 14, 13), 75)
+        # フォントが大きければ文字側に合わせて伸びる
+        self.assertGreater(yt_core.video_row_height(24, 20, 18), 75)
+
+
+class DownloadTest(unittest.TestCase):
+    """⬇ 保存ボタン（nico-player式）の純関数。"""
+
+    def test_target_url_prefers_edited_url_box(self):
+        # URL枠を編集した直後は貼った動画を保存する
+        self.assertEqual(
+            yt_core.download_target_url(
+                "https://youtu.be/dQw4w9WgXcQ", True,
+                current_entry={"id": "aaaaaaaaaaa"}),
+            "https://youtu.be/dQw4w9WgXcQ")
+
+    def test_target_url_uses_current_when_box_stale(self):
+        # 一覧から再生中は、URL枠の古いURLではなく再生中動画が対象
+        self.assertEqual(
+            yt_core.download_target_url(
+                "https://www.youtube.com/watch?v=bbbbbbbbbbb", False,
+                current_entry={"id": "aaaaaaaaaaa"}),
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+        # current_info のIDが entry より優先
+        self.assertEqual(
+            yt_core.download_target_url(
+                "", False, current_entry={"id": "aaaaaaaaaaa"},
+                current_info={"id": "ccccccccccc"}),
+            "https://www.youtube.com/watch?v=ccccccccccc")
+
+    def test_target_url_rejects_playlist_and_empty(self):
+        self.assertIsNone(yt_core.download_target_url(
+            "https://www.youtube.com/playlist?list=PLxxxxxxxx",
+            True))
+        self.assertIsNone(yt_core.download_target_url("", False))
+        self.assertIsNone(yt_core.download_target_url(
+            "https://www.youtube.com/@somechannel", True))
+
+    def test_format_selector_merge_uses_quality_cap(self):
+        sel = yt_core.download_format_selector(1080, "vp9", merge=True)
+        self.assertIn("bv[height<=1080][vcodec^=vp]", sel)
+        self.assertIn("+ba[acodec^=opus]", sel)
+        self.assertIn("bv[height<=1080]+ba", sel)
+        self.assertTrue(sel.endswith("b[height<=1080]"))
+        # 上限を超える選択肢は含まない
+        self.assertNotIn("height<=2160", sel)
+        sel720 = yt_core.download_format_selector(720, "avc", merge=True)
+        self.assertIn("bv[height<=720][vcodec^=avc]", sel720)
+        self.assertIn("+ba[acodec^=mp4a]", sel720)
+
+    def test_format_selector_no_merge_is_combined_only(self):
+        sel = yt_core.download_format_selector(1080, "vp9", merge=False)
+        self.assertEqual(sel, "b[height<=1080][ext=mp4]/b[height<=1080]")
+        self.assertNotIn("+", sel)
+
+    def test_format_selector_bad_cap_and_codec_fall_back(self):
+        sel = yt_core.download_format_selector("x", "unknown", merge=True)
+        self.assertIn("height<=1080", sel)
+        self.assertIn("vcodec^=vp", sel)
+        self.assertEqual(yt_core.normalize_quality_cap(0), 1080)
+        self.assertEqual(yt_core.normalize_quality_cap(None), 1080)
+        self.assertEqual(yt_core.normalize_quality_cap("720"), 720)
+
+    def test_merge_output_format_by_codec(self):
+        self.assertEqual(yt_core.download_merge_output_format("avc"), "mp4")
+        self.assertEqual(yt_core.download_merge_output_format("vp9"), "mkv")
+        self.assertEqual(yt_core.download_merge_output_format("av1"), "mkv")
+        self.assertEqual(yt_core.download_merge_output_format("?"), "mkv")
+
+    def test_select_combined_format_within_cap(self):
+        info = {"formats": [
+            {"format_id": "18", "vcodec": "avc1", "acodec": "mp4a",
+             "height": 360, "ext": "mp4", "tbr": 500, "url": "u18"},
+            {"format_id": "22", "vcodec": "avc1", "acodec": "mp4a",
+             "height": 720, "ext": "mp4", "tbr": 1500, "url": "u22"},
+            {"format_id": "137", "vcodec": "avc1", "acodec": "none",
+             "height": 1080, "ext": "mp4", "tbr": 4000, "url": "u137"},
+        ]}
+        self.assertEqual(
+            yt_core.select_combined_format(info, 1080)["format_id"], "22")
+        self.assertEqual(
+            yt_core.select_combined_format(info, 360)["format_id"], "18")
+        self.assertIsNone(yt_core.select_combined_format(info, 144))
+        self.assertIsNone(yt_core.select_combined_format({}, 1080))
+        self.assertIsNone(yt_core.select_combined_format(None, 1080))
+
+    def test_progress_percent_two_stage(self):
+        video = {"status": "downloading", "downloaded_bytes": 50,
+                 "total_bytes": 100,
+                 "info_dict": {"vcodec": "vp9", "acodec": "none"}}
+        self.assertEqual(yt_core.download_progress_percent(video), 42)
+        audio = {"status": "downloading", "downloaded_bytes": 50,
+                 "total_bytes": 100,
+                 "info_dict": {"vcodec": "none", "acodec": "opus"}}
+        self.assertEqual(yt_core.download_progress_percent(audio), 92)
+        combined = {"status": "downloading", "downloaded_bytes": 50,
+                    "total_bytes": 100,
+                    "info_dict": {"vcodec": "avc1", "acodec": "mp4a"}}
+        self.assertEqual(yt_core.download_progress_percent(combined), 49)
+
+    def test_progress_percent_monotonic_and_fragments(self):
+        # 表示は逆行しない
+        d = {"status": "downloading", "downloaded_bytes": 10,
+             "total_bytes": 100,
+             "info_dict": {"vcodec": "none", "acodec": "opus"}}
+        self.assertEqual(yt_core.download_progress_percent(d, 95), 95)
+        # フラグメント数からも割合を作る（HLS等）
+        frag = {"status": "downloading", "fragment_index": 3,
+                "fragment_count": 4,
+                "info_dict": {"vcodec": "vp9", "acodec": "none"}}
+        self.assertEqual(yt_core.download_progress_percent(frag), 63)
+        self.assertIsNone(yt_core.download_progress_percent(
+            {"status": "finished"}))
+        self.assertIsNone(yt_core.download_progress_percent(
+            {"status": "downloading", "info_dict": {}}))
+        self.assertIsNone(yt_core.download_progress_percent(None))
+
+    def test_ffmpeg_missing_message_has_procedure(self):
+        msg = yt_core.ffmpeg_missing_message(1080)
+        self.assertIn("1080p", msg)
+        self.assertIn("py -m pip install imageio-ffmpeg", msg)
+        self.assertIn("ffmpeg.exe", msg)
+        self.assertIn("360p", msg)
+
+    def test_download_failure_text(self):
+        text = yt_core.download_failure_text(
+            "ffmpeg is not installed", 720)
+        self.assertIn("保存に失敗しました", text)
+        self.assertIn("720p", text)
+        self.assertIn("imageio-ffmpeg", text)
+        # 手順込みの文は二重に付けない
+        already = yt_core.ffmpeg_missing_message(720)
+        self.assertEqual(
+            yt_core.download_failure_text(already, 720).count("取得手順"),
+            1)
+        self.assertEqual(
+            yt_core.download_failure_text("HTTP 403", 720),
+            "保存に失敗しました: HTTP 403")
+
+    def test_saved_file_from_info(self):
+        info = {"requested_downloads": [
+            {"filepath": "/dl/a.part"}, {"filepath": "/dl/a.mkv"}]}
+        exists = {"/dl/a.part", "/dl/a.mkv"}.__contains__
+        self.assertEqual(
+            yt_core.saved_file_from_info(info, exists=exists), "/dl/a.mkv")
+        self.assertEqual(yt_core.saved_file_from_info(
+            {"filepath": "/dl/b.mp4"}, exists=lambda p: True), "/dl/b.mp4")
+        self.assertEqual(yt_core.saved_file_from_info(
+            {}, exists=lambda p: True), "")
+        self.assertEqual(yt_core.saved_file_from_info(
+            None, exists=lambda p: True), "")
+
+
+class ReleasePackagingTest(unittest.TestCase):
+    """exe化・リリース形（frozen時の基準フォルダ・同梱物・zip検査）。"""
+
+    def test_version_no_stage_suffix(self):
+        self.assertNotIn("段階", yt_core.APP_NAME)
+        self.assertNotIn("stage", yt_core.APP_VERSION)
+
+    def test_app_base_dir_source_and_frozen(self):
+        src = os.path.join("app", "youtube_player.py")
+        self.assertEqual(
+            yt_core.app_base_dir("python.exe", src, False),
+            os.path.dirname(os.path.abspath(src)))
+        exe = os.path.join("dist", "yt_player", "yt_player.exe")
+        inner = os.path.join("dist", "yt_player", "_internal",
+                             "youtube_player.py")
+        # frozen では _internal の中ではなく exe と同じフォルダ
+        self.assertEqual(
+            yt_core.app_base_dir(exe, inner, True),
+            os.path.dirname(os.path.abspath(exe)))
+
+    def test_bundled_deno_path(self):
+        base = os.path.join("dist", "yt_player")
+        root_deno = os.path.join(base, "deno.exe")
+        self.assertEqual(
+            yt_core.bundled_deno_path(
+                base, exists=lambda p: p == root_deno),
+            root_deno)
+        self.assertIsNone(
+            yt_core.bundled_deno_path(base, exists=lambda p: False))
+
+    def test_login_helper_command_source_and_frozen(self):
+        cmd = yt_core.login_helper_command(
+            "python.exe", False, "login_helper.py", "login",
+            "data/profile", "data/cookies.txt", result_path="r.txt")
+        self.assertEqual(cmd[:2], ["python.exe", "login_helper.py"])
+        self.assertIn("--result-file", cmd)
+        cmd = yt_core.login_helper_command(
+            "yt_player.exe", True, "login_helper.py", "check",
+            "data/profile", "data/cookies.txt")
+        # exe版は同じ exe の --login-helper 再起動（別 exe を増やさない）
+        self.assertEqual(cmd[:2], ["yt_player.exe", "--login-helper"])
+        self.assertNotIn("login_helper.py", cmd)
+        self.assertNotIn("--result-file", cmd)
+
+    def test_sabr_deno_env_only_with_bundled_cache(self):
+        relay = os.path.join("app", "tools", "sabr-relay")
+        self.assertIsNone(yt_core.sabr_deno_env(
+            relay, environ={}, exists=lambda p: False))
+        env = yt_core.sabr_deno_env(
+            relay, environ={"PATH": "x"}, exists=lambda p: True)
+        self.assertEqual(env["PATH"], "x")
+        self.assertEqual(
+            env["DENO_DIR"], os.path.join(relay, "deno-cache"))
+
+    def test_build_sabr_command_has_explicit_config(self):
+        relay = os.path.join("tools", "sabr-relay")
+        cmd = yt_core.build_sabr_command(
+            "deno", relay, "abcdefghijk", "data/cookies.txt")
+        self.assertIn(
+            "--config=" + os.path.join(relay, "deno.json"), cmd)
+        self.assertIn("--node-modules-dir=none", cmd)
+
+    def _load_build_release(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..",
+                            "tools", "build_release.py")
+        spec = importlib.util.spec_from_file_location(
+            "build_release", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_verify_zip_names_full_and_update(self):
+        build_release = self._load_build_release()
+        full = list(build_release.FULL_REQUIRED) + [
+            "yt_player/_internal/PySide6/Qt6Core.dll",
+            "yt_player/tools/sabr-relay/deno-cache/deps/x",
+            # _internal / deno-cache の中の同名フォルダは個人データではない
+            "yt_player/_internal/somepkg/data/file.txt",
+        ]
+        self.assertTrue(build_release.verify_zip_names(full, "full"))
+        update = list(build_release.UPDATE_REQUIRED)
+        self.assertTrue(build_release.verify_zip_names(update, "update"))
+
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                full + ["yt_player/data/cookies.txt"], "full")
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                full + ["yt_player/downloads/a.mkv"], "full")
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                update + ["yt_player/_internal/x.dll"], "update")
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                update + ["yt_player/deno.exe"], "update")
+        with self.assertRaises(ValueError):
+            # 必須ファイル欠け（deno.exe 無しの全部入り）
+            build_release.verify_zip_names(
+                [n for n in full if not n.endswith("deno.exe")], "full")

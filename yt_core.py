@@ -15,8 +15,61 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-APP_NAME = "YT-player（段階3試作）"
-APP_VERSION = "0.3.0-stage3"
+APP_NAME = "YT-player"
+# 段階3完了＋仕上げ（ダウンロード・exe化等）で 0.4.0。
+# リリースタグ（v0.4.0 等）とそろえること。表示は設定→アプリ情報。
+APP_VERSION = "0.4.0"
+
+
+def app_base_dir(executable, file_path, frozen):
+    """アプリの基準フォルダ（data/・downloads/・tools/ の置き場所）。
+
+    ソース実行では youtube_player.py と同じフォルダ。PyInstaller の
+    exe（onedir）では __file__ が _internal/ の中を指すため、exe 自体と
+    同じフォルダを使う（nico-player と同じ考え方。data 等を _internal の
+    中に作らない／軽量更新で消えないようにするため）。
+    """
+    if frozen:
+        return os.path.dirname(os.path.abspath(executable))
+    return os.path.dirname(os.path.abspath(file_path))
+
+
+def bundled_deno_path(base_dir, exists=os.path.isfile):
+    """アプリフォルダに同梱した deno 実行ファイル。無ければ None。
+
+    exe版は全部入り zip のルートに deno.exe を置く（SABR中継と
+    yt-dlp の JS チャレンジ解決の両方に使う）。tools/ 配下も見る。
+    """
+    for rel in ("deno.exe", "deno",
+                os.path.join("tools", "deno.exe"),
+                os.path.join("tools", "deno")):
+        cand = os.path.join(base_dir, rel)
+        if exists(cand):
+            return cand
+    return None
+
+
+def login_helper_command(executable, frozen, helper_path, mode,
+                         profile_dir, cookies_path, result_path=None):
+    """ログイン用ヘルパーの起動コマンド（引数リスト）を組み立てる。
+
+    ソース実行では login_helper.py を別プロセスで起動する。exe版では
+    Python が無いため、同じ exe を --login-helper 付きで再起動し、
+    本体入口でヘルパーとして振る舞わせる（別 exe を増やさず、
+    軽量更新 zip も exe 1つで済む）。
+    result_path は結果メッセージの書き出し先（--noconsole の exe では
+    stdout が当てにならないため、ファイルでも受け取る）。
+    """
+    if frozen:
+        cmd = [executable, "--login-helper"]
+    else:
+        cmd = [executable, helper_path]
+    cmd += ["--mode", mode,
+            "--profile", profile_dir,
+            "--cookies", cookies_path]
+    if result_path:
+        cmd += ["--result-file", result_path]
+    return cmd
 
 # ---------------------------------------------------------------- 設定
 
@@ -29,10 +82,18 @@ DEFAULT_SETTINGS = {
     "subtitle_font_size": 16,       # 字幕バーのフォントサイズ(pt)
     "theme": "dark",                # "dark" | "light"
     "always_on_top": False,
+    # 分離パネルの追従（nico-playerのマグネット）。ONの間、分離した
+    # 右パネルがメインウィンドウの右横に吸着して付いてくる。
+    "panel_magnet": True,
     "volume": 80,
     "speed": 1.0,
     # Premium判定の上書き: "auto" | "premium" | "non_premium"
     "premium_override": "auto",
+    # ブランドアカウント（複数チャンネル）選択。空文字は既定の
+    # チャンネル（onBehalfOfUserを付けない）。複数チャンネルが
+    # あるときだけ設定画面に選択UIが出る。ログイン切り替えで
+    # 一覧に無いIDになったら取得時に自動で空へ戻す。
+    "brand_account_id": "",
     "sponsorblock_enabled": True,    # SponsorBlock自動スキップ
     # 既定はスポンサー系のみ（intro/outro等は本編の味付けを消しやすい）
     "sponsorblock_categories": ["sponsor", "selfpromo"],
@@ -658,6 +719,27 @@ def sabr_relay_dir(base_dir, exists=os.path.exists):
     return None
 
 
+# exe版で依存キャッシュを同梱するフォルダ（tools/sabr-relay/deno-cache）。
+# ビルド時（tools/build_release.py）に DENO_DIR をここへ向けて
+# `deno cache` し、実行時も同じ場所を指すことで、利用者の
+# ユーザープロファイル側キャッシュに依存せずオフラインで起動できる。
+SABR_DENO_CACHE_REL = "deno-cache"
+
+
+def sabr_deno_env(relay_dir, environ=None, exists=os.path.isdir):
+    """サイドカー起動用の環境変数。同梱キャッシュが無ければ None。
+
+    None のときは親プロセスの環境をそのまま継承する（ソース実行で
+    fetch_sabr_relay.py がユーザープロファイル側へ取得した形）。
+    """
+    cache = os.path.join(relay_dir, SABR_DENO_CACHE_REL)
+    if not exists(cache):
+        return None
+    env = dict(os.environ if environ is None else environ)
+    env["DENO_DIR"] = cache
+    return env
+
+
 def sabr_skip_reason(info, *, enabled, relay_ready, logged_in):
     """SABR中継を使わない理由コード。使う場合は None。
 
@@ -850,6 +932,12 @@ def build_sabr_command(deno_path, relay_dir, video_id, cookies_path,
         start = 0.0
     return [
         deno_path, "run",
+        # import map（deno.json）はカレントフォルダ任せにせず明示する。
+        # exe版はショートカット等で作業フォルダが不定なため。
+        f"--config={os.path.join(relay_dir, 'deno.json')}",
+        # node_modules（symlink の塊）を作らず、deno キャッシュから
+        # 直接解決する。exe版の同梱キャッシュでも同じ形で動く。
+        "--node-modules-dir=none",
         "--allow-net",
         f"--allow-read={cookies_path}",
         os.path.join(relay_dir, "main.ts"),
@@ -973,6 +1061,223 @@ def audio_candidates(info):
         result.append(pick)
         seen_families.append((pick.get("acodec") or "").split(".")[0].lower())
     return result
+
+
+# ---- ダウンロード保存（nico-playerの⬇ボタン式） ----
+#
+# 画質は押すときに選ばせず、再生の画質上限設定（quality_cap）と
+# コーデック優先（codec_pref）をそのまま使う。YouTubeの高画質形式は
+# 映像と音声が別々（DASH）なので、1ファイルに結合するには ffmpeg が
+# 要る。ffmpeg が無い場合は結合不要な一体型形式（多くは360p程度まで）
+# しか保存できないため、その旨と取得手順を表示してから選ばせる。
+# SABR中継からの保存は採らない: 中継も映像・音声が別ストリームで
+# 結合には結局 ffmpeg が要り、1回だけ消費できる再生用セッションを
+# 保存用にもう1本張ることになる（ログイン必須・ボット確認の危険も
+# 増える）。保存は既存の yt-dlp 取得経路（Cookie・player_client・
+# PO Token設定込み）をそのまま使う。
+
+DOWNLOAD_DIRNAME = "downloads"
+
+
+def normalize_quality_cap(value, default=1080):
+    """画質上限設定を正の整数に寄せる（不正値は既定値）。"""
+    try:
+        cap = int(value)
+    except (TypeError, ValueError):
+        return default
+    return cap if cap > 0 else default
+
+
+def download_target_url(url_text, url_edited, current_entry=None,
+                        current_info=None):
+    """保存対象の動画URLを決める。単体動画でなければ None。
+
+    URL枠を手で編集した直後（url_edited）で動画IDが読める場合は
+    そのURLを優先する（貼ってすぐ保存できるnico式）。そうでなければ
+    再生中の動画を対象にする。一覧から再生したときURL枠に古いURLが
+    残っていても、そちらを誤って保存しないため。プレイリストや
+    チャンネルのURLは、まるごと保存しないよう対象外にする。
+    """
+    text = str(url_text or "").strip()
+    if url_edited and video_id_from_url(text):
+        return text
+    video_id = None
+    if isinstance(current_info, dict):
+        video_id = current_info.get("id")
+    if not video_id:
+        video_id = entry_video_id(current_entry)
+    if video_id and _VIDEO_ID_RE.match(str(video_id)):
+        return f"https://www.youtube.com/watch?v={video_id}"
+    if video_id_from_url(text):
+        return text
+    return None
+
+
+# コーデック優先 → (映像vcodecの前方一致, 音声acodecの前方一致,
+# 結合後のコンテナ)。VP9/AV1+OpusはMP4に入れると再生できない
+# プレイヤーが多いためMKV、H.264+AACはMP4にする。
+_DOWNLOAD_CODECS = {
+    "vp9": ("vp", "opus", "mkv"),
+    "avc": ("avc", "mp4a", "mp4"),
+    "av1": ("av01", "opus", "mkv"),
+}
+
+
+def download_format_selector(quality_cap=1080, codec_pref="vp9",
+                             merge=True):
+    """yt-dlpのformat選択文字列を作る（画質上限は再生設定と同じ）。
+
+    merge=True（ffmpegあり）: 上限以下の映像のみ形式＋音声のみ形式を
+    コーデック優先で選び、無ければコーデックを問わず上限以下、
+    最後に一体型へ落とす。上限を超える形式は選ばない。
+    merge=False（ffmpegなし）: 結合不要な一体型だけを選ぶ
+    （MP4優先。多くは360p程度までしか無い）。
+    HLS（m3u8）形式がある場合はそちらを先に試す（再生側の
+    プロトコル整合と同じ考え方で、https直接形式の帯域制限や
+    403を避けやすくする）。
+    """
+    cap = normalize_quality_cap(quality_cap)
+    if not merge:
+        return f"b[height<={cap}][ext=mp4]/b[height<={cap}]"
+    vcodec, acodec, _ext = _DOWNLOAD_CODECS.get(
+        codec_pref, _DOWNLOAD_CODECS["vp9"])
+    return "/".join((
+        f"bv[height<={cap}][vcodec^={vcodec}][protocol^=m3u8]"
+        f"+ba[acodec^={acodec}][protocol^=m3u8]",
+        f"bv[height<={cap}][vcodec^={vcodec}]+ba[acodec^={acodec}]",
+        f"bv[height<={cap}]+ba",
+        f"b[height<={cap}]",
+    ))
+
+
+def download_merge_output_format(codec_pref="vp9"):
+    """結合後のコンテナ拡張子（merge_output_format）。"""
+    return _DOWNLOAD_CODECS.get(
+        codec_pref, _DOWNLOAD_CODECS["vp9"])[2]
+
+
+def select_combined_format(info, quality_cap=1080):
+    """ffmpegなしで保存できる一体型形式（上限以下で最高画質）。
+
+    無ければ None。呼び出し側は ffmpeg の取得手順を表示する。
+    """
+    cap = normalize_quality_cap(quality_cap)
+    combined = [
+        f for f in (info or {}).get("formats") or []
+        if isinstance(f, dict)
+        and f.get("vcodec") not in (None, "none")
+        and f.get("acodec") not in (None, "none")
+        and f.get("url")
+        and (f.get("height") or 0) <= cap
+    ]
+    if not combined:
+        return None
+    return min(combined, key=lambda f: (
+        -(f.get("height") or 0),
+        0 if (f.get("ext") or "") == "mp4" else 1,
+        -(f.get("tbr") or 0),
+    ))
+
+
+def download_progress_percent(progress, last_pct=-1):
+    """yt-dlp進捗フックの辞書から表示用%（0〜99）を作る。
+
+    nico-playerの一括読込再生と同じ割り当て: 映像のみ形式は0〜85%、
+    音声のみ形式は85〜99%に割り当てて2段階でも自然に見せる。
+    一体型は1段階なので0〜99%全体を使う。表示が逆行しないよう
+    last_pct 未満には戻さない。割合が分からなければ None。
+    """
+    if not isinstance(progress, dict):
+        return None
+    if progress.get("status") != "downloading":
+        return None
+    info = progress.get("info_dict") or {}
+    vcodec, acodec = info.get("vcodec"), info.get("acodec")
+    has_video = vcodec not in (None, "none")
+    has_audio = acodec not in (None, "none")
+    if has_video and has_audio:
+        base, span = 0.0, 99.0
+    elif has_audio:
+        base, span = 85.0, 14.0
+    else:
+        base, span = 0.0, 85.0
+    frac = None
+    total = (progress.get("total_bytes")
+             or progress.get("total_bytes_estimate"))
+    done = progress.get("downloaded_bytes") or 0
+    try:
+        if total:
+            frac = float(done) / float(total)
+    except (TypeError, ValueError, ZeroDivisionError):
+        frac = None
+    if frac is None:
+        fi, fc = (progress.get("fragment_index"),
+                  progress.get("fragment_count"))
+        try:
+            if fi and fc:
+                frac = float(fi) / float(fc)
+        except (TypeError, ValueError, ZeroDivisionError):
+            frac = None
+    if frac is None:
+        return None
+    pct = int(base + span * max(0.0, min(1.0, frac)))
+    try:
+        last = int(last_pct)
+    except (TypeError, ValueError):
+        last = -1
+    return max(0, min(99, max(pct, last)))
+
+
+def ffmpeg_missing_message(quality_cap=1080):
+    """ffmpegが無いときに表示する説明と取得手順。"""
+    cap = normalize_quality_cap(quality_cap)
+    return (
+        "ffmpeg が見つかりませんでした。\n\n"
+        f"画質上限（{cap}p）の形式は映像と音声が別々のため、"
+        "1つのファイルに結合するには ffmpeg が必要です。\n\n"
+        "取得手順（どれか1つ）:\n"
+        "1. ターミナルで次を実行する（nico-playerと同じ方法。"
+        "requirements.txt にも入っています）\n"
+        "   py -m pip install imageio-ffmpeg\n"
+        "2. ffmpeg.exe を youtube_player.py と同じフォルダに置く\n"
+        "3. ffmpeg を PATH の通った場所に入れる\n\n"
+        "ffmpeg が無くても、結合不要な一体型形式（多くは360p程度"
+        "まで）ならそのまま保存できます。"
+    )
+
+
+def download_failure_text(message, quality_cap=1080):
+    """保存失敗の表示文。ffmpeg不足が原因なら取得手順を添える。"""
+    text = str(message or "不明なエラー").strip()
+    if "取得手順" in text:
+        # 既に手順込みの文（ffmpeg_missing_message等）は重ねない
+        return f"保存に失敗しました: {text}"
+    if "ffmpeg" in text.lower():
+        return f"保存に失敗しました: {text}\n\n" + \
+            ffmpeg_missing_message(quality_cap)
+    return f"保存に失敗しました: {text}"
+
+
+def saved_file_from_info(info, exists=os.path.exists):
+    """yt-dlpの結果から実際に出来上がったファイルのパスを拾う。
+
+    見つからなければ空文字（保存先フォルダだけ案内する）。
+    """
+    candidates = []
+    if isinstance(info, dict):
+        for req in info.get("requested_downloads") or []:
+            if isinstance(req, dict):
+                for key in ("filepath", "_filename"):
+                    if req.get(key):
+                        candidates.append(req[key])
+        for key in ("filepath", "_filename"):
+            if info.get(key):
+                candidates.append(info[key])
+    for path in candidates:
+        if (path and exists(path)
+                and not str(path).endswith((".part", ".ytdl"))):
+            return str(path)
+    return ""
 
 
 def playback_wait_seconds(video, audio, info=None, now=None,
@@ -2123,12 +2428,70 @@ def sapisidhash(sapisid, timestamp=None, origin=INNERTUBE_ORIGIN):
     return f"SAPISIDHASH {ts}_{digest}"
 
 
-def innertube_context():
-    return {"client": {
+def normalize_brand_account_id(value):
+    """ブランドアカウントIDとして保存・送信してよい形に整える。
+
+    空・不正な値は空文字（既定チャンネル）へ落とす。IDは
+    数字列（21桁程度）が通常だが、将来の形式変更に備えて
+    英数字・ハイフン・アンダースコアだけを許す。
+    """
+    if isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or len(value) > 64:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        return ""
+    return value
+
+
+def innertube_context(on_behalf_of_user=None):
+    """InnerTube context。ブランド選択時は user.onBehalfOfUser を付ける。
+
+    Cookie（ログイン）自体は共通で、どのチャンネルとして
+    振る舞うかだけをこの値で切り替える。空なら付けない
+    （従来どおり既定チャンネル）。
+    """
+    context = {"client": {
         "clientName": "WEB",
         "clientVersion": "2.20250101.00.00",
         "hl": "ja", "gl": "JP",
     }}
+    brand_id = normalize_brand_account_id(on_behalf_of_user)
+    if brand_id:
+        context["user"] = {"onBehalfOfUser": brand_id}
+    return context
+
+
+def apply_on_behalf_of_user(body, on_behalf_of_user=None):
+    """リクエストボディのcontextへブランド選択を反映した複製を返す。
+
+    元のボディは変更しない。brand_idが空なら既存の
+    onBehalfOfUserを取り除く（既定チャンネルへ戻す）。
+    contextが無いボディにはcontextを作らない（Music側は
+    music_contextで組み立てるため、ここでは触らない）。
+    """
+    if not isinstance(body, dict):
+        return body
+    context = body.get("context")
+    if not isinstance(context, dict):
+        return body
+    brand_id = normalize_brand_account_id(on_behalf_of_user)
+    new_context = dict(context)
+    user = dict(new_context.get("user") or {})
+    if brand_id:
+        user["onBehalfOfUser"] = brand_id
+    else:
+        user.pop("onBehalfOfUser", None)
+    if user:
+        new_context["user"] = user
+    else:
+        new_context.pop("user", None)
+    new_body = dict(body)
+    new_body["context"] = new_context
+    return new_body
 
 
 def innertube_headers(cookies, timestamp=None, origin=INNERTUBE_ORIGIN):
@@ -2470,11 +2833,204 @@ def detect_premium_guide(data):
     return detect_premium(data)
 
 
+def _brand_id_candidates(node, found=None):
+    """accountItem配下からブランドID候補をキー名ごとに集める。
+
+    応答の形は時期で揺れるため、既知の置き場所を優先順位付きで
+    拾う: pageIdToken.pageId（selectActiveIdentityEndpointの
+    supportedTokens内）が本命で、次に直接のpageId等、最後に
+    datasync系トークン。値はログへ出さない前提の識別子。
+    """
+    if found is None:
+        found = {}
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "pageIdToken" and isinstance(value, dict):
+                found.setdefault("page_id_token", value.get("pageId"))
+            elif key in ("pageId", "brandAccountId", "onBehalfOfUser"):
+                found.setdefault("direct", value)
+            elif key in ("datasyncIdToken", "dataSyncIdToken"):
+                if isinstance(value, dict):
+                    found.setdefault(
+                        "datasync",
+                        value.get("datasyncIdToken")
+                        or value.get("dataSyncIdToken")
+                        or value.get("datasyncId")
+                        or value.get("dataSyncId"))
+                else:
+                    found.setdefault("datasync", value)
+            elif key in ("datasyncId", "dataSyncId", "datasync_id"):
+                found.setdefault("datasync", value)
+            _brand_id_candidates(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _brand_id_candidates(value, found)
+    return found
+
+
+def _brand_id_from_datasync(value):
+    """datasyncId形式（"主ID||委任ID"）から委任側のIDを取り出す。
+
+    委任側が空（主アカウント自身）なら空文字を返し、既定
+    チャンネルとして扱う。"||"が無い単独値はそのまま使う。
+    """
+    if isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    if "||" in value:
+        parts = [p.strip() for p in value.split("||")]
+        delegated = parts[-1] if parts else ""
+        if not delegated or delegated == parts[0]:
+            return ""
+        return normalize_brand_account_id(delegated)
+    return normalize_brand_account_id(value)
+
+
+def _brand_id_from_account_item(item):
+    candidates = _brand_id_candidates(item)
+    for key in ("page_id_token", "direct"):
+        brand_id = normalize_brand_account_id(candidates.get(key))
+        if brand_id:
+            return brand_id
+    return _brand_id_from_datasync(candidates.get("datasync"))
+
+
+def parse_account_list(data):
+    """account/accounts_list応答からチャンネル一覧を取り出す。
+
+    戻り値: [{"name", "handle", "byline", "brand_account_id",
+    "is_selected", "has_channel"}, ...]（応答順、重複は除く）。
+    brand_account_idが空の項目は既定チャンネル（主アカウント）
+    か、IDの置き場所が読めなかった項目。どちらかは
+    brand_account_choices側で「選べる形か」として判定する。
+    """
+    accounts = []
+    seen = set()
+
+    def add(item):
+        name = _runs_text(item.get("accountName"))
+        handle = _runs_text(item.get("channelHandle"))
+        if not name and not handle:
+            return
+        brand_id = _brand_id_from_account_item(item)
+        key = (brand_id, name, handle)
+        if key in seen:
+            return
+        seen.add(key)
+        accounts.append({
+            "name": name or handle,
+            "handle": handle,
+            "byline": _runs_text(item.get("accountByline")),
+            "brand_account_id": brand_id,
+            "is_selected": bool(item.get("isSelected")),
+            "has_channel": bool(item.get("hasChannel", True)),
+        })
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key in ("accountItemRenderer", "accountItemViewModel"):
+                item = node.get(key)
+                if isinstance(item, dict):
+                    add(item)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data)
+    return accounts
+
+
+def brand_account_choices(accounts):
+    """選択UIに出してよいチャンネル一覧を返す（純関数）。
+
+    複数チャンネルがあり、かつIDで区別できる場合だけ返す。
+    単一チャンネル、またはIDが読めず区別できない場合は
+    空リスト（UIを出さない）。同じIDの重複は先勝ちで畳む。
+    空ID（既定チャンネル）は1件だけ選択肢として残す。
+    """
+    choices = []
+    seen_ids = set()
+    for account in accounts or []:
+        if not isinstance(account, dict):
+            continue
+        brand_id = normalize_brand_account_id(
+            account.get("brand_account_id"))
+        if brand_id in seen_ids:
+            continue
+        seen_ids.add(brand_id)
+        choice = dict(account)
+        choice["brand_account_id"] = brand_id
+        choices.append(choice)
+    if len(choices) < 2:
+        return []
+    return choices
+
+
+def effective_brand_account_id(accounts, saved_id, accounts_known=True):
+    """保存済み選択を現在の一覧に照らして有効なIDへ寄せる。
+
+    一覧が取れている（accounts_known）のに保存IDが一覧に無い
+    場合は、ログイン切り替え等で別アカウントになったとみて
+    空（既定）へ戻す。一覧が取れていない場合は保存値を保持
+    する（判定できないときに選択を消さない）。
+    """
+    saved = normalize_brand_account_id(saved_id)
+    if not accounts_known:
+        return saved
+    ids = {normalize_brand_account_id(a.get("brand_account_id"))
+           for a in (accounts or []) if isinstance(a, dict)}
+    if saved in ids:
+        return saved
+    return ""
+
+
+def account_info_from_list(accounts, saved_id, premium=None,
+                           accounts_known=True):
+    """チャンネル一覧＋保存選択から表示用アカウント情報を作る。
+
+    名前・ハンドルは選択中チャンネルのもの。PremiumはGoogle
+    アカウント単位の判定をそのまま使う（チャンネル切替で
+    変えない）。一覧が空ならNone。
+    """
+    accounts = [a for a in (accounts or []) if isinstance(a, dict)]
+    if not accounts:
+        return None
+    effective = effective_brand_account_id(
+        accounts, saved_id, accounts_known=accounts_known)
+    selected = None
+    for account in accounts:
+        if normalize_brand_account_id(
+                account.get("brand_account_id")) == effective:
+            selected = account
+            break
+    if selected is None:
+        # 全項目にIDがあり保存値が無効だった場合などは、
+        # サーバー側で選択中の項目（無ければ先頭）を表示する
+        selected = next(
+            (a for a in accounts if a.get("is_selected")), accounts[0])
+    return {
+        "name": selected.get("name") or "ログイン中",
+        "handle": selected.get("handle") or "",
+        "premium": premium,
+        "brand_account_id": effective,
+        "accounts": accounts,
+        "accounts_known": bool(accounts_known),
+    }
+
+
 def parse_account_info(data):
     """account/accounts_list等の応答からアカウント情報を取り出す。
 
-    戻り値: {"name", "handle", "premium"} または None（未ログイン等）。
+    戻り値: {"name", "handle", "premium", "brand_account_id",
+    "accounts", "accounts_known"} または None（未ログイン等）。
+    accountsはaccounts_listで読めたチャンネル一覧（読めなければ
+    空）。ここでの名前はサーバー側で選択中のチャンネルのもの
+    で、保存済みブランド選択の反映はaccount_info_from_list側。
     """
+    accounts = parse_account_list(data)
     found = {}
 
     def walk(node):
@@ -2486,11 +3042,6 @@ def parse_account_info(data):
                 found["name"] = _runs_text(header.get("accountName"))
                 found["handle"] = _runs_text(header.get("channelHandle"))
                 return
-            item = node.get("accountItemRenderer")
-            if isinstance(item, dict) and item.get("isSelected"):
-                found["name"] = _runs_text(item.get("accountName"))
-                found["handle"] = _runs_text(item.get("channelHandle"))
-                return
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
@@ -2499,9 +3050,20 @@ def parse_account_info(data):
 
     walk(data)
     if not found.get("name"):
+        selected = next(
+            (a for a in accounts if a.get("is_selected")),
+            accounts[0] if accounts else None)
+        if selected is None:
+            return None
+        found = {"name": selected.get("name") or "",
+                 "handle": selected.get("handle") or ""}
+    if not found.get("name"):
         return None
     return {"name": found["name"], "handle": found.get("handle") or "",
-            "premium": detect_premium(data)}
+            "premium": detect_premium(data),
+            "brand_account_id": "",
+            "accounts": accounts,
+            "accounts_known": False}
 
 
 def parse_video_state(data):
@@ -2540,18 +3102,19 @@ def parse_video_state(data):
 
 # ---- 書き込み系ペイロード
 
-def like_body(video_id, remove=False):
-    return {"context": innertube_context(),
+def like_body(video_id, remove=False, on_behalf_of_user=None):
+    return {"context": innertube_context(on_behalf_of_user),
             "target": {"videoId": video_id}}
 
 
-def subscribe_body(channel_id, unsubscribe=False):
-    return {"context": innertube_context(),
+def subscribe_body(channel_id, unsubscribe=False,
+                   on_behalf_of_user=None):
+    return {"context": innertube_context(on_behalf_of_user),
             "channelIds": [channel_id]}
 
 
 def playlist_edit_body(playlist_id, video_id=None, add=True,
-                       set_video_id=None):
+                       set_video_id=None, on_behalf_of_user=None):
     if add:
         action = {"action": "ACTION_ADD_VIDEO", "addedVideoId": video_id}
     else:
@@ -2560,8 +3123,93 @@ def playlist_edit_body(playlist_id, video_id=None, add=True,
             action["setVideoId"] = set_video_id
         elif video_id:
             action["removedVideoId"] = video_id
-    return {"context": innertube_context(),
+    return {"context": innertube_context(on_behalf_of_user),
             "playlistId": playlist_id, "actions": [action]}
+
+
+# 再生リストの公開範囲（playlist/create の privacyStatus）。
+# 既定は非公開（公式の新規作成ダイアログと同じく安全側）。
+PLAYLIST_PRIVACY_OPTIONS = (
+    ("PRIVATE", "非公開"),
+    ("UNLISTED", "限定公開"),
+    ("PUBLIC", "公開"),
+)
+# 公式の上限（タイトル150文字）。超えたら送る前に止める。
+PLAYLIST_TITLE_MAX = 150
+# あとで見る／高評価など、削除対象にしないシステム系リスト
+SYSTEM_PLAYLIST_IDS = ("WL", "LL", "LM", "RD", "OLAK")
+
+
+def playlist_privacy_label(privacy):
+    return dict(PLAYLIST_PRIVACY_OPTIONS).get(privacy, "非公開")
+
+
+def validate_playlist_title(title):
+    """再生リスト名を検証する。(整えた名前, エラー文) を返す。
+
+    問題なければエラー文は空文字。名前が空・長すぎる場合は
+    名前を空にして理由を返す（送信前にダイアログで止める用）。
+    """
+    cleaned = " ".join(str(title or "").split())
+    if not cleaned:
+        return "", "再生リスト名を入力してください。"
+    if len(cleaned) > PLAYLIST_TITLE_MAX:
+        return "", (f"再生リスト名は{PLAYLIST_TITLE_MAX}文字以内に"
+                    f"してください（現在{len(cleaned)}文字）。")
+    return cleaned, ""
+
+
+def playlist_create_body(title, privacy="PRIVATE", video_id=None,
+                         description="", on_behalf_of_user=None):
+    """playlist/create のペイロード。
+
+    video_id を渡すと、その動画入りで作成される（「再生リストに
+    追加」ダイアログ内の新規作成で使う）。公開範囲が不正な値は
+    非公開へ落とす（意図せず公開しないため）。
+    """
+    if privacy not in dict(PLAYLIST_PRIVACY_OPTIONS):
+        privacy = "PRIVATE"
+    body = {"context": innertube_context(on_behalf_of_user),
+            "title": title,
+            "description": description or "",
+            "privacyStatus": privacy}
+    if video_id:
+        body["videoIds"] = [video_id]
+    return body
+
+
+def playlist_delete_body(playlist_id, on_behalf_of_user=None):
+    """playlist/delete のペイロード。"""
+    return {"context": innertube_context(on_behalf_of_user),
+            "playlistId": playlist_id}
+
+
+def parse_created_playlist_id(data):
+    """playlist/create 応答から新しい再生リストIDを取り出す。
+
+    通常はトップレベルの playlistId。取れなければ None
+    （呼び出し側で失敗として扱う）。
+    """
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("playlistId")
+    if isinstance(pid, str) and pid:
+        return pid
+    return None
+
+
+def is_deletable_playlist(playlist_id):
+    """このアプリから削除してよい再生リストか。
+
+    自分で作った再生リスト（PL…）だけを対象にし、あとで見る（WL）・
+    高評価（LL）等のシステム系や、保存しただけの他人のリスト・
+    Mix（RD…）・アルバム（OLAK…）は対象外にする。
+    """
+    if not playlist_id or not isinstance(playlist_id, str):
+        return False
+    if playlist_id in SYSTEM_PLAYLIST_IDS:
+        return False
+    return playlist_id.startswith("PL")
 
 
 def parse_playback_tracking_url(data):
@@ -3049,6 +3697,256 @@ def _chat_send_params(data):
     return None
 
 
+def _find_all_dicts(node, key):
+    """入れ子の中の node[key]（dict）を出現順に全部返す。"""
+    found = []
+    if isinstance(node, dict):
+        value = node.get(key)
+        if isinstance(value, dict):
+            found.append(value)
+        for v in node.values():
+            found.extend(_find_all_dicts(v, key))
+    elif isinstance(node, list):
+        for v in node:
+            found.extend(_find_all_dicts(v, key))
+    return found
+
+
+# チャットの表示切り替え（公式の「トップチャット／すべてのチャット」）。
+# 入口の liveChatRenderer.header…viewSelector.sortFilterSubMenuRenderer
+# .subMenuItems に、表示ごとの reload continuation が入っている。
+# 切り替えはそのトークンで get_live_chat（リプレイは
+# get_live_chat_replay）を読み直すだけ。
+CHAT_VIEW_TOP = "top"
+CHAT_VIEW_ALL = "all"
+_CHAT_VIEW_LABELS = {CHAT_VIEW_TOP: "トップチャット",
+                     CHAT_VIEW_ALL: "すべてのチャット"}
+
+
+def chat_view_label(kind):
+    """表示種別の公式寄せ表示名。未知なら空文字。"""
+    return _CHAT_VIEW_LABELS.get(kind, "")
+
+
+def _chat_view_kind(title):
+    """メニュー項目のタイトルから表示種別を判定する。未知ならNone。
+
+    タイトルはロケール依存（トップチャット／すべてのチャット、
+    Top chat／All chat、旧表記ライブチャット等）なので、
+    既知の語で寄せる。「トップチャット」は「チャット」を含むため
+    トップ側を先に判定する。
+    """
+    text = str(title or "").strip().lower()
+    if not text:
+        return None
+    if "トップ" in text or "上位" in text or "top" in text:
+        return CHAT_VIEW_TOP
+    if ("すべて" in text or "all" in text or "ライブチャット" in text
+            or "live chat" in text or text == "チャット"):
+        return CHAT_VIEW_ALL
+    return None
+
+
+def _continuation_token_of(node):
+    """continuation を包む辞書からトークン文字列を取り出す。"""
+    if isinstance(node, str):
+        return node or None
+    if not isinstance(node, dict):
+        return None
+    if isinstance(node.get("continuation"), str) and node["continuation"]:
+        return node["continuation"]
+    for key in _CHAT_CONTINUATION_KEYS:
+        inner = node.get(key)
+        if isinstance(inner, dict) and inner.get("continuation"):
+            return inner["continuation"]
+    endpoint = node.get("continuationEndpoint")
+    if isinstance(endpoint, dict):
+        command = endpoint.get("continuationCommand") or {}
+        if command.get("token"):
+            return command["token"]
+    return None
+
+
+def parse_chat_views(container):
+    """チャット表示切り替えの選択肢を取り出す。
+
+    container は liveChatRenderer か liveChatContinuation
+    （コメント側の並び替えメニューを拾わないよう、チャットの
+    入れ物の中だけを探す）。
+    戻り値: [{"kind": "top"/"all", "title", "selected",
+              "continuation"}, ...]（トップ→すべての順）。
+    選択肢が取れなければ空リスト。
+    """
+    menu = _find_first_dict(container, "sortFilterSubMenuRenderer")
+    if not menu:
+        return []
+    items = []
+    for item in menu.get("subMenuItems") or []:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        if isinstance(title, dict):
+            title = _runs_text(title)
+        token = _continuation_token_of(item.get("continuation")) or \
+            _continuation_token_of(item.get("serviceEndpoint")) or \
+            _continuation_token_of(item)
+        if not token:
+            continue
+        items.append({
+            "kind": _chat_view_kind(title),
+            "title": str(title or ""),
+            "selected": bool(item.get("selected")),
+            "continuation": token,
+        })
+    # タイトルで判定できないロケールでも、公式の並び
+    # （トップ、すべて）の2件なら順序で割り当てる
+    if len(items) == 2 and all(i["kind"] is None for i in items):
+        items[0]["kind"] = CHAT_VIEW_TOP
+        items[1]["kind"] = CHAT_VIEW_ALL
+    views = []
+    seen = set()
+    for item in items:
+        if item["kind"] is None or item["kind"] in seen:
+            continue
+        seen.add(item["kind"])
+        views.append(item)
+    views.sort(key=lambda v: 0 if v["kind"] == CHAT_VIEW_TOP else 1)
+    return views
+
+
+def selected_chat_view(views):
+    """選択肢の中で選択中（selected）の種別。無ければNone。"""
+    for view in views or []:
+        if view.get("selected"):
+            return view.get("kind")
+    return None
+
+
+def chat_view_continuation(views, kind):
+    """指定した表示種別の continuation。無ければNone。"""
+    for view in views or []:
+        if view.get("kind") == kind and view.get("continuation"):
+            return view["continuation"]
+    return None
+
+
+def _chat_banner_from_renderer(banner, offset_ms=None):
+    """liveChatBannerRenderer を固定メッセージ表示用に変換する。
+
+    contents がチャットメッセージ（テキスト／Super Chat等）の
+    ときだけ返す。アンケート（pollRenderer）等のバナーは
+    固定メッセージではないのでNone（表示しない）。
+    戻り値: {"action_id", "header", "icon", "message", "offset"}
+    """
+    if not isinstance(banner, dict):
+        return None
+    contents = banner.get("contents")
+    message = _chat_message_from_item(contents, offset_ms)
+    if message is None and isinstance(contents, dict) \
+            and contents.get("message") is not None:
+        # contents が renderer 本体を直接持つ形
+        message = _chat_message_from_item(
+            {"liveChatTextMessageRenderer": contents}, offset_ms)
+    if message is None:
+        return None
+    header = _find_first_dict(banner, "liveChatBannerHeaderRenderer") \
+        or {}
+    header_text = _chat_runs_text(header.get("text")) or \
+        _runs_text(header.get("text"))
+    icon = ((header.get("icon") or {}).get("iconType") or "")
+    return {
+        "action_id": str(banner.get("actionId") or ""),
+        "header": header_text,
+        "icon": str(icon),
+        "message": message,
+        "offset": message.get("offset"),
+    }
+
+
+def _chat_banners_in(container):
+    """入れ物の中の固定メッセージバナーを重複なく取り出す。"""
+    banners = []
+    seen = set()
+    for renderer in _find_all_dicts(container, "liveChatBannerRenderer"):
+        banner = _chat_banner_from_renderer(renderer)
+        if banner is None:
+            continue
+        key = banner["action_id"] or banner["message"].get("id") or ""
+        if key and key in seen:
+            continue
+        seen.add(key)
+        banners.append(banner)
+    return banners
+
+
+def merge_banner_events(events, new_events):
+    """固定バナーの出来事（追加／解除）を履歴へ足す純関数。
+
+    events / new_events の要素:
+      {"type": "add", "banner": {...}, "offset": 秒 or None}
+      {"type": "remove", "action_id": str, "offset": 秒 or None}
+    同じバナーの追加が続けて来たら（表示切り替えや取り直しで
+    再送される）2件目は捨てる。解除の後の再追加は通す。
+    元のリストは変更しない。
+    """
+    merged = list(events or [])
+    for event in new_events or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "add":
+            banner = event.get("banner") or {}
+            action_id = banner.get("action_id") or ""
+            if action_id:
+                last = None
+                for old in merged:
+                    if old.get("type") == "add" and \
+                            (old.get("banner") or {}).get(
+                                "action_id") == action_id:
+                        last = "add"
+                    elif old.get("type") == "remove" and \
+                            old.get("action_id") == action_id:
+                        last = "remove"
+                if last == "add":
+                    continue
+            merged.append(event)
+        elif event.get("type") == "remove" and event.get("action_id"):
+            merged.append(event)
+    return merged
+
+
+def banners_at(events, position=None):
+    """再生位置時点で有効な固定バナーを返す純関数。
+
+    offset が position より先の出来事はまだ起きていないものとして
+    除く（DVR巻き戻し／リプレイのシークで、その時点の固定状態に
+    戻る）。offset不明（None）の追加は最初から有効、解除は
+    位置によらず有効として扱う。positionがNoneなら全部適用。
+    """
+    active = []
+    for event in events or []:
+        offset = event.get("offset")
+        if position is not None and offset is not None \
+                and offset > position:
+            continue
+        if event.get("type") == "add":
+            banner = event.get("banner")
+            if not banner:
+                continue
+            action_id = banner.get("action_id") or ""
+            active = [b for b in active
+                      if not action_id
+                      or b.get("action_id") != action_id]
+            active.append(banner)
+        elif event.get("type") == "remove":
+            action_id = event.get("action_id") or ""
+            if action_id:
+                active = [b for b in active
+                          if b.get("action_id") != action_id]
+            else:
+                active = []
+    return active
+
+
 def _chat_notice_text(data):
     """制限・低速モード等の案内文を拾う（取れた範囲で）。
 
@@ -3063,25 +3961,32 @@ def _chat_notice_text(data):
             _runs_text(restricted.get("message"))
         if text:
             return text
-    banner = _find_first_dict(data, "liveChatBannerRenderer")
-    if banner:
+    for banner in _find_all_dicts(data, "liveChatBannerRenderer"):
+        # 固定メッセージのバナーは案内文ではない（見出しに
+        # 「メンバー」等が入っていても投稿制限と誤認しない）
+        if _chat_banner_from_renderer(banner) is not None:
+            continue
         header = _find_first_dict(banner, "liveChatBannerHeaderRenderer")
-        if header:
-            text = _chat_runs_text(header.get("text")) or \
-                _runs_text(header.get("text"))
-            # バナーは固定メッセージ等にも使われるため、制限・低速モードに
-            # 関する文言のときだけ案内として扱う
-            keywords = ("低速", "slow", "制限", "restrict", "メンバー",
-                        "member", "登録者", "subscriber")
-            if text and any(k in text.lower() for k in keywords):
-                return text
+        if not header:
+            continue
+        text = _chat_runs_text(header.get("text")) or \
+            _runs_text(header.get("text"))
+        # バナーは固定メッセージ等にも使われるため、制限・低速モードに
+        # 関する文言のときだけ案内として扱う
+        keywords = ("低速", "slow", "制限", "restrict", "メンバー",
+                    "member", "登録者", "subscriber")
+        if text and any(k in text.lower() for k in keywords):
+            return text
     return ""
 
 
 def parse_live_chat_entry(data):
     """next応答からライブチャットの入口を取り出す。無ければNone。
 
-    戻り値: {"continuation", "is_replay", "send_params", "notice"}
+    戻り値: {"continuation", "is_replay", "send_params", "notice",
+             "views", "banners"}
+    views はトップ／すべての切り替え選択肢、banners は入口時点で
+    固定されているメッセージ（取れた場合のみ）。
     """
     renderer = _find_first_dict(data, "liveChatRenderer")
     if not renderer:
@@ -3095,6 +4000,8 @@ def parse_live_chat_entry(data):
         "is_replay": bool(renderer.get("isReplay")),
         "send_params": _chat_send_params(renderer),
         "notice": _chat_notice_text(renderer),
+        "views": parse_chat_views(renderer),
+        "banners": _chat_banners_in(renderer),
     }
 
 
@@ -3103,13 +4010,18 @@ def parse_live_chat(data):
 
     戻り値: {"messages", "continuation", "seek_continuation",
              "timeout_ms", "send_params", "notice",
-             "removed_ids", "removed_author_ids"}
+             "removed_ids", "removed_author_ids",
+             "views", "banners", "removed_banners"}
+    banners は固定メッセージの追加（addBannerToLiveChatCommand）、
+    removed_banners は解除（removeBannerForLiveChatCommand）で、
+    どちらもリプレイでは offset（秒）付き。
     """
     result = {
         "messages": [], "continuation": None, "seek_continuation": None,
         "timeout_ms": None, "send_params": _chat_send_params(data),
         "notice": _chat_notice_text(data),
         "removed_ids": [], "removed_author_ids": [],
+        "views": [], "banners": [], "removed_banners": [],
     }
     continuation = None
     try:
@@ -3124,6 +4036,8 @@ def parse_live_chat(data):
     result["timeout_ms"] = timeout
     result["seek_continuation"] = _chat_seek_continuation_of(
         continuation.get("continuations"))
+    # 表示切り替え直後の応答には header（選択肢）が付くことがある
+    result["views"] = parse_chat_views(continuation)
 
     def handle_action(action, offset_ms=None):
         if not isinstance(action, dict):
@@ -3143,6 +4057,28 @@ def parse_live_chat(data):
                 remove_author.get("externalChannelId"):
             result["removed_author_ids"].append(
                 str(remove_author["externalChannelId"]))
+            return
+        add_banner = action.get("addBannerToLiveChatCommand")
+        if isinstance(add_banner, dict):
+            renderer = _find_first_dict(
+                add_banner, "liveChatBannerRenderer")
+            banner = _chat_banner_from_renderer(renderer, offset_ms)
+            if banner:
+                result["banners"].append(banner)
+            return
+        remove_banner = action.get("removeBannerForLiveChatCommand")
+        if isinstance(remove_banner, dict) and \
+                remove_banner.get("targetActionId"):
+            offset = None
+            if offset_ms is not None:
+                try:
+                    offset = float(offset_ms) / 1000.0
+                except (TypeError, ValueError):
+                    offset = None
+            result["removed_banners"].append({
+                "action_id": str(remove_banner["targetActionId"]),
+                "offset": offset,
+            })
 
     for action in continuation.get("actions") or []:
         if isinstance(action, dict) and \
@@ -3155,24 +4091,27 @@ def parse_live_chat(data):
     return result
 
 
-def live_chat_poll_body(continuation, player_offset_ms=None):
+def live_chat_poll_body(continuation, player_offset_ms=None,
+                        on_behalf_of_user=None):
     """get_live_chat / get_live_chat_replay のリクエストボディ。
 
     リプレイで位置指定するときだけ currentPlayerState を付ける。
     """
-    body = {"context": innertube_context(), "continuation": continuation}
+    body = {"context": innertube_context(on_behalf_of_user),
+            "continuation": continuation}
     if player_offset_ms is not None:
         body["currentPlayerState"] = {
             "playerOffsetMs": str(max(0, int(player_offset_ms)))}
     return body
 
 
-def live_chat_send_body(params, text, client_message_id=None):
+def live_chat_send_body(params, text, client_message_id=None,
+                        on_behalf_of_user=None):
     """live_chat/send_message のリクエストボディ。"""
     if client_message_id is None:
         client_message_id = str(time.time_ns())
     return {
-        "context": innertube_context(),
+        "context": innertube_context(on_behalf_of_user),
         "params": params,
         "clientMessageId": str(client_message_id),
         "richMessage": {"textSegments": [{"text": text}]},
@@ -3394,6 +4333,24 @@ def chat_message_style(message, dark=True, failed_emoji_urls=()):
     return page, background
 
 
+def chat_banner_html(banner, dark=True, failed_emoji_urls=()):
+    """固定メッセージバナーの表示用HTMLを返す純関数。
+
+    見出し（「○○さんが固定しました」等。取れなければ
+    「固定メッセージ」）＋本文（名前の色分け・絵文字は通常の
+    チャット行と同じ chat_message_style）で組み立てる。
+    """
+    banner = banner or {}
+    colors = _CHAT_COLORS[bool(dark)]
+    header = banner.get("header") or "固定メッセージ"
+    page, _background = chat_message_style(
+        banner.get("message") or {}, dark=dark,
+        failed_emoji_urls=failed_emoji_urls)
+    return (f'<p style="margin:0; line-height:135%; '
+            f'color:{colors["author"]}">'
+            f'<b>{html.escape(str(header))}</b></p>' + page)
+
+
 # ---------------------------------------------------------------- 詳細の説明文
 
 _DESC_TOKEN_RE = re.compile(
@@ -3575,10 +4532,16 @@ MUSIC_KIND_LABELS = {
 }
 
 
-def music_context(mobile=False):
-    """Music InnerTubeのcontext。mobile=Trueは同期歌詞取得用。"""
+def music_context(mobile=False, on_behalf_of_user=None):
+    """Music InnerTubeのcontext。mobile=Trueは同期歌詞取得用。
+
+    ブランド選択時は通常InnerTubeと同じく
+    user.onBehalfOfUserを付ける（ホーム・ライブラリ・検索が
+    選択チャンネルのものになる想定。同期歌詞のAndroid名義
+    でも同じ形で付ける）。
+    """
     if mobile:
-        return {"client": {
+        context = {"client": {
             "clientName": "ANDROID_MUSIC",
             "clientVersion": "7.27.52",
             "androidSdkVersion": 30,
@@ -3586,11 +4549,16 @@ def music_context(mobile=False):
             "osVersion": "11",
             "hl": "ja", "gl": "JP",
         }}
-    return {"client": {
-        "clientName": "WEB_REMIX",
-        "clientVersion": "1.20250101.01.00",
-        "hl": "ja", "gl": "JP",
-    }}
+    else:
+        context = {"client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20250101.01.00",
+            "hl": "ja", "gl": "JP",
+        }}
+    brand_id = normalize_brand_account_id(on_behalf_of_user)
+    if brand_id:
+        context["user"] = {"onBehalfOfUser": brand_id}
+    return context
 
 
 def music_headers(cookies, timestamp=None):
@@ -3876,6 +4844,19 @@ def _parse_music_two_row_item(renderer, shelf=""):
         subtitle, shelf)
 
 
+def music_entry_key(entry):
+    """Music項目の重複判定キー（種別＋ID＋タイトル）。
+
+    同じ曲が複数の棚／ページに出るホームの重複排除に使う。
+    IDが同じでも種別やタイトルが違えば別項目として残す。
+    """
+    entry = entry or {}
+    return (entry.get("kind"),
+            entry.get("video_id") or entry.get("browse_id")
+            or entry.get("playlist_id"),
+            entry.get("title"))
+
+
 def parse_music_items(data, limit=100, dedupe=True):
     """Music応答から曲・アルバム・アーティスト・プレイリストを抜き出す。
 
@@ -3890,9 +4871,7 @@ def parse_music_items(data, limit=100, dedupe=True):
         if not entry or len(items) >= limit:
             return
         if dedupe:
-            key = (entry["kind"], entry.get("video_id")
-                   or entry.get("browse_id") or entry.get("playlist_id"),
-                   entry["title"])
+            key = music_entry_key(entry)
             if key in seen:
                 return
             seen.add(key)
@@ -3975,6 +4954,146 @@ def parse_music_collection(data, limit=200):
     }
 
 
+# ---- Musicホームの続き読み込み（continuation）
+
+_MUSIC_SHELF_RENDERERS = (
+    "musicCarouselShelfRenderer", "musicShelfRenderer",
+    "musicCardShelfRenderer", "musicPlaylistShelfRenderer",
+)
+
+
+def music_home_continuation_token(data):
+    """Musicホーム応答から次のページのcontinuationトークンを取る。
+
+    形は2通りある:
+    - sectionListRenderer / sectionListContinuation の
+      continuations[].nextContinuationData.continuation（初回ページ）
+    - 棚の外に置かれた continuationItemRenderer の
+      continuationEndpoint.continuationCommand.token（続きページの
+      appendContinuationItemsAction 等）
+    棚（shelf）の内側にあるcontinuationは棚単体の続きなので拾わない。
+    無ければNone。
+    """
+    section_tokens = []
+    item_tokens = []
+
+    def continuations_token(renderer):
+        for cont in renderer.get("continuations") or []:
+            if not isinstance(cont, dict):
+                continue
+            for key in ("nextContinuationData", "reloadContinuationData"):
+                inner = cont.get(key)
+                if isinstance(inner, dict) and inner.get("continuation"):
+                    return inner["continuation"]
+        return None
+
+    def walk(node, in_shelf):
+        if isinstance(node, dict):
+            for key in ("sectionListRenderer", "sectionListContinuation"):
+                inner = node.get(key)
+                if isinstance(inner, dict):
+                    token = continuations_token(inner)
+                    if token:
+                        section_tokens.append(token)
+            if not in_shelf:
+                renderer = node.get("continuationItemRenderer")
+                if isinstance(renderer, dict):
+                    try:
+                        token = (renderer["continuationEndpoint"]
+                                 ["continuationCommand"]["token"])
+                    except (KeyError, TypeError):
+                        token = None
+                    if token:
+                        item_tokens.append(token)
+            child_in_shelf = in_shelf or any(
+                key in node for key in _MUSIC_SHELF_RENDERERS)
+            for value in node.values():
+                walk(value, child_in_shelf)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, in_shelf)
+
+    walk(data, False)
+    if section_tokens:
+        return section_tokens[0]
+    if item_tokens:
+        return item_tokens[0]
+    return None
+
+
+def parse_music_home_page(data, limit=120):
+    """Musicホーム1ページ分を {items, continuation} で返す。"""
+    return {
+        "items": parse_music_items(data, limit=limit),
+        "continuation": music_home_continuation_token(data),
+    }
+
+
+def new_music_entries(existing, candidates):
+    """candidatesのうちexistingにも候補内にも重複しない分だけ返す。
+
+    続きページを既存リストへ足すときの重複排除（先勝ち）。
+    """
+    seen = {music_entry_key(entry) for entry in existing or []}
+    fresh = []
+    for entry in candidates or []:
+        key = music_entry_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        fresh.append(entry)
+    return fresh
+
+
+def next_music_home_continuation(previous, received):
+    """続きページで受け取ったトークンを次回用に確定する。
+
+    同じトークンが返ってきたら、同じページを繰り返し取る無限ループに
+    なるため「続きはここまで」としてNoneにする。
+    """
+    if not received or received == previous:
+        return None
+    return received
+
+
+def music_home_should_load_more(value, maximum, page_step,
+                                has_continuation, loading, margin=10,
+                                now=None, retry_after=0.0):
+    """スクロール位置が末尾近くで、続きを自動取得すべきか。
+
+    value / maximum / page_step は縦スクロールバーの値（行単位）。
+    表示範囲の下端が末尾からmargin行以内に入ったら取得する。
+    リストが画面に収まってスクロールできない（maximum=0）場合は
+    自動取得せず「もっと見る」ボタンに任せる。失敗直後の
+    クールダウン（retry_after）中も自動取得しない。
+    """
+    if not has_continuation or loading:
+        return False
+    if now is not None and now < retry_after:
+        return False
+    try:
+        value = float(value)
+        maximum = float(maximum)
+        page_step = max(float(page_step), 0.0)
+    except (TypeError, ValueError):
+        return False
+    if maximum <= 0:
+        return False
+    return value + page_step >= maximum - margin
+
+
+def music_home_status_text(count, has_continuation, added=None):
+    """Musicホームの状態表示（件数＋続きの有無）。"""
+    if not count:
+        return "Musicホームを取得できませんでした（空の応答）。"
+    text = f"おすすめ: {count}件"
+    if added is not None:
+        text += (f"（+{added}件）" if added
+                 else "（新しい項目はありませんでした）")
+    text += "（続きあり）" if has_continuation else "（続きはここまで）"
+    return text
+
+
 def music_entry_label(entry):
     """Music一覧の1行表示テキスト。"""
     title = entry.get("title") or "(無題)"
@@ -3995,6 +5114,100 @@ def music_entry_label(entry):
     if meta:
         label += " — " + " / ".join(str(m) for m in meta)
     return label
+
+
+# ---------------------------------------------------------------- リスト行
+# 動画／Musicリストのカスタム行（youtube_player.VideoRowDelegate）が
+# 描く部品。1行テキスト（entry_label）とは別に、タイトル2行＋
+# チャンネル名1行＋メタ1行へ分けて渡す。描画側はここで作った辞書を
+# itemに持たせ、表示中の行だけ描くので大量行でも重くならない。
+
+def entry_video_id(entry):
+    """再生中判定に使う動画ID。Musicのアルバム等（browse_id）は除く。"""
+    if not entry:
+        return None
+    video_id = entry.get("video_id") or entry.get("id")
+    if video_id and _VIDEO_ID_RE.match(str(video_id)):
+        return str(video_id)
+    return video_id_from_url(entry.get("url") or "")
+
+
+def is_now_playing_entry(entry, current_video_id):
+    """entryが現在再生中の動画かどうか。"""
+    if not current_video_id:
+        return False
+    return entry_video_id(entry) == str(current_video_id)
+
+
+def video_row_parts(entry, extra=""):
+    """リスト行の表示部品を作る。
+
+    戻り値: {title, channel, meta, badge, duration_text, tooltip}
+    - badge: サムネイル左上の小バッジ（"Shorts"／"ライブ"／
+      Musicの種別名。曲・通常動画は空）
+    - duration_text: サムネイル右下の再生時間（無ければ空）
+    - meta: 投稿日・アルバム名・E・extra（履歴の「○○から」等）を
+      "・" でつないだ1行
+    - tooltip: 全文（タイトル／チャンネル／メタ＋再生時間）
+    """
+    entry = entry or {}
+    title = " ".join(str(entry.get("title") or "(無題)").split())
+    kind = entry.get("kind")
+    channel = str(entry.get("artist") or entry.get("channel") or "")
+    if not channel and kind:
+        # アルバム／アーティスト等は歌手名がsubtitle側にしか無いことがある
+        channel = str(entry.get("subtitle") or "")
+    badge = ""
+    if entry.get("is_shorts") or is_shorts_entry(entry):
+        badge = "Shorts"
+    elif entry.get("is_live"):
+        badge = "ライブ"
+    elif kind and kind not in ("song", "video"):
+        badge = MUSIC_KIND_LABELS.get(kind, str(kind))
+    duration = entry.get("duration")
+    duration_text = format_time(duration) if duration else ""
+    meta = []
+    album = entry.get("album")
+    if album and str(album) != title:
+        meta.append(str(album))
+    published = format_published(entry.get("published"))
+    if published:
+        meta.append(published)
+    if entry.get("is_live") and badge != "ライブ":
+        meta.append("ライブ")
+    if entry.get("explicit"):
+        meta.append("E")
+    if extra:
+        meta.append(str(extra))
+    meta_text = "・".join(meta)
+    tooltip_lines = [title]
+    if channel:
+        tooltip_lines.append(channel)
+    detail = "・".join(
+        part for part in (meta_text, duration_text) if part)
+    if detail:
+        tooltip_lines.append(detail)
+    return {
+        "title": title,
+        "channel": channel,
+        "meta": meta_text,
+        "badge": badge,
+        "duration_text": duration_text,
+        "tooltip": "\n".join(tooltip_lines),
+    }
+
+
+def video_row_height(title_line_h, channel_line_h, meta_line_h,
+                     thumb_h=63):
+    """リスト行の高さ。タイトル2行＋チャンネル＋メタが収まる最小値。
+
+    サムネイル（112x63）＋上下余白12pxを下限にし、フォントが大きい
+    環境では文字側に合わせて伸ばす。nico-playerの82pxより少し詰めて、
+    縦1080の右パネルで見える件数を確保する。
+    """
+    text_h = 6 + int(title_line_h) * 2 + 2 + int(channel_line_h) \
+        + 1 + int(meta_line_h) + 6
+    return max(int(thumb_h) + 12, text_h)
 
 
 def parse_music_lyrics_browse_id(data):
@@ -4200,6 +5413,40 @@ def click_toggle_due(last_at, now, debounce=CLICK_TOGGLE_DEBOUNCE):
         return float(now) - float(last_at or 0.0) >= float(debounce)
     except (TypeError, ValueError):
         return True
+
+
+# ---------------------------------------------------------------------------
+# 分離パネルの追従（nico-playerのマグネット）
+# 分離中、右パネルをメインウィンドウの右横へ吸着させる判定と配置計算。
+# Qtのgeometry/move/resizeはGUI側が行い、ここは数値だけを扱う。
+# ---------------------------------------------------------------------------
+
+PANEL_MAGNET_GAP = 8  # メインウィンドウ右端と分離パネルの間隔（nicoと同じ）
+
+
+def panel_magnet_should_sync(detached, magnet_on, *, fullscreen=False,
+                             minimized=False):
+    """分離パネルをメインウィンドウ横へ吸着し直してよいか。
+
+    追従OFF・合体中は自由配置なので触らない。全画面中はメインの
+    geometryが画面全体になり、吸着させるとパネルが画面外へ飛ぶため
+    その場に残す（全画面を抜けたときの移動・リサイズで吸着し直す）。
+    最小化中もgeometryが当てにならないので触らない。
+    """
+    return bool(detached and magnet_on
+                and not fullscreen and not minimized)
+
+
+def detached_panel_geometry(main_x, main_y, main_w, main_h, panel_w,
+                            gap=PANEL_MAGNET_GAP):
+    """吸着先の分離パネルgeometry (x, y, w, h)。
+
+    nico-playerと同じく、メインウィンドウの右横（gapだけ空ける）に
+    上端をそろえ、高さはメインに合わせ、幅はパネルの今の幅を保つ。
+    画面端への丸めはしない（nicoと同じで、右端に寄せるとはみ出す）。
+    """
+    return (int(main_x) + int(main_w) + int(gap), int(main_y),
+            max(1, int(panel_w)), max(1, int(main_h)))
 
 
 def slider_ratio_from_pos(x, groove_x, groove_width, handle_width,

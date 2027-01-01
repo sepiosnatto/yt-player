@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""YouTube用簡易再生ツール 段階3試作（ログイン連携＋字幕一覧等）。
+"""YouTube用簡易再生ツール YT-player（ログイン連携＋字幕一覧等）。
 
 左に再生画面（libmpv埋め込み）、右にホーム／詳細／検索／マイページ。
 ログインは別プロセスの login_helper.py（pywebview/WebView2）で行い、
@@ -26,12 +26,22 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# exe版（PyInstaller onedir）では __file__ が _internal/ の中を指すため、
+# 基準フォルダは exe と同じ場所にする（data/・downloads/・tools/・
+# libmpv-2.dll・deno.exe はすべて exe の隣。yt_core.app_base_dir 参照）。
+_IS_FROZEN = bool(getattr(sys, "frozen", False))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _SCRIPT_DIR)
+import yt_core  # noqa: E402
+BASE_DIR = yt_core.app_base_dir(sys.executable, __file__, _IS_FROZEN)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 DATA_DIR = os.path.join(BASE_DIR, "data")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
@@ -40,6 +50,8 @@ COOKIES_PATH = os.path.join(DATA_DIR, "cookies.txt")
 ACCOUNT_PATH = os.path.join(DATA_DIR, "account.json")
 PROFILE_DIR = os.path.join(DATA_DIR, "webview2_profile")
 LOGIN_HELPER = os.path.join(BASE_DIR, "login_helper.py")
+# ⬇ 動画の保存先（nico-playerと同じくアプリと同じフォルダの downloads）
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 
 # mpvのログから音声ストリームのHTTP 403を拾うためのパターン
 _HTTP_403_RE = re.compile(r"HTTP error 403|403 Forbidden", re.IGNORECASE)
@@ -52,7 +64,8 @@ _STREAM_LAVF_RECONNECT = (
     "reconnect_delay_max=5"
 )
 
-# libmpv-2.dll をスクリプトと同じフォルダから読めるようにする
+# libmpv-2.dll をアプリフォルダから読めるようにする。PATH の先頭に
+# 置くことで、同梱 deno.exe / ffmpeg.exe も yt-dlp 等から見つかる。
 os.environ["PATH"] = BASE_DIR + os.pathsep + os.environ.get("PATH", "")
 if hasattr(os, "add_dll_directory"):
     try:
@@ -60,8 +73,13 @@ if hasattr(os, "add_dll_directory"):
     except OSError:
         pass
 
-sys.path.insert(0, BASE_DIR)
-import yt_core  # noqa: E402
+# exe版のログインは同じ exe の再起動で受ける（run_login_helper 参照）。
+# Qt（yt_icons / PySide6）を読む前に分岐し、pywebview と競合させない。
+if "--login-helper" in sys.argv[1:]:
+    import login_helper  # noqa: E402
+    raise SystemExit(login_helper.main(
+        [a for a in sys.argv[1:] if a != "--login-helper"]))
+
 import yt_icons  # noqa: E402
 
 
@@ -79,15 +97,23 @@ def _masked_log_args(args):
         yt_core.mask_ytdl_log_text(a, max_len=2000) for a in args)
 
 
+def _safe_print(text):
+    # --noconsole の exe では stdout が無い場合があるため握る
+    try:
+        print(text, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _log(*args, **_kwargs):
     """詳細ログ（既定OFF）。"""
     if _VERBOSE_LOG:
-        print(_masked_log_args(args), flush=True)
+        _safe_print(_masked_log_args(args))
 
 
 def _warn_log(*args, **_kwargs):
     """エラー・フォールバック等の最小限の状態（常時、伏せ字付き）。"""
-    print(_masked_log_args(args), flush=True)
+    _safe_print(_masked_log_args(args))
 
 
 def _set_verbose_log(settings):
@@ -101,8 +127,8 @@ try:
     )
     from PySide6.QtGui import (
         QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon,
-        QPainter, QPixmap,
-        QTextDocument,
+        QPainter, QPainterPath, QPixmap,
+        QTextDocument, QTextLayout, QTextOption,
     )
     from PySide6.QtWidgets import (
         QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication,
@@ -668,6 +694,265 @@ class ChatItemDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+# リスト行のitemデータ役割。UserRole=エントリ、+1=キュー内位置（既存）、
+# +2=チャット用（別リスト）なので、行部品と再生中フラグは+3/+4を使う。
+ROW_PARTS_ROLE = Qt.UserRole + 3
+ROW_NOW_PLAYING_ROLE = Qt.UserRole + 4
+
+
+class VideoRowDelegate(QStyledItemDelegate):
+    """動画／Musicリストの1行を描くデリゲート。
+
+    行ウィジェット（setItemWidget）は大量行で重くなるため使わず、
+    表示中の行だけを描く。構成は nico-player の行（82px）に寄せつつ
+    少し詰めた形:
+      [サムネイル112x63] タイトル（最大2行、超過は…）
+                         チャンネル名／アーティスト（1行、超過は…）
+                         投稿日・アルバム等メタ（1行、超過は…）
+    再生時間はサムネイル右下、Shorts／ライブ／Music種別は左上の
+    バッジ、現在再生中は左端のアクセント帯＋▶＋薄い背景で示す。
+    エントリを持たない行（棚見出し・取得中メッセージ）は素の
+    テキスト行として描く。クリック・右クリックは QListWidget 側の
+    既存処理（itemClicked／customContextMenuRequested）がそのまま効く。
+    """
+    _PAD_X = 6
+    _PAD_Y = 6
+    _GAP = 8
+
+    def __init__(self, dark_fn, current_id_fn, parent=None):
+        super().__init__(parent)
+        self._dark_fn = dark_fn
+        self._current_id_fn = current_id_fn
+        self._height_cache = {}
+        self._title_lines_cache = {}
+
+    # ---- フォント（nicoの12/11/10pxに合わせ、タイトルだけ少し大きく）
+    @staticmethod
+    def _fonts(base):
+        title = QFont(base)
+        title.setPixelSize(13)
+        title.setWeight(QFont.DemiBold)
+        channel = QFont(base)
+        channel.setPixelSize(11)
+        meta = QFont(base)
+        meta.setPixelSize(10)
+        badge = QFont(base)
+        badge.setPixelSize(10)
+        badge.setWeight(QFont.DemiBold)
+        return title, channel, meta, badge
+
+    def _row_height(self, base_font):
+        key = (base_font.family(), base_font.pixelSize(),
+               base_font.pointSize())
+        height = self._height_cache.get(key)
+        if height is None:
+            title, channel, meta, _badge = self._fonts(base_font)
+            height = yt_core.video_row_height(
+                QFontMetrics(title).lineSpacing(),
+                QFontMetrics(channel).lineSpacing(),
+                QFontMetrics(meta).lineSpacing(),
+                thumb_h=THUMB_H)
+            self._height_cache[key] = height
+        return height
+
+    def _parts(self, index):
+        parts = index.data(ROW_PARTS_ROLE)
+        if isinstance(parts, dict):
+            return parts
+        entry = index.data(Qt.UserRole)
+        if isinstance(entry, dict):
+            return yt_core.video_row_parts(entry)
+        return None
+
+    def _is_now_playing(self, index):
+        flag = index.data(ROW_NOW_PLAYING_ROLE)
+        if flag is not None:
+            # キューは同じ動画が複数あっても現在位置だけ光らせる
+            return bool(flag)
+        return yt_core.is_now_playing_entry(
+            index.data(Qt.UserRole), self._current_id_fn())
+
+    def sizeHint(self, option, index):  # noqa: N802 - Qtの命名
+        if self._parts(index) is None:
+            hint = index.data(Qt.SizeHintRole)
+            height = hint.height() if hint is not None else 24
+            return QSize(option.rect.width() or 360, height)
+        return QSize(option.rect.width() or 360,
+                     self._row_height(option.font))
+
+    def _title_lines(self, title, font, width):
+        """タイトルを最大2行に折り、3行目以降は2行目末尾を…にする。"""
+        key = (title, width, font.family(), font.pixelSize())
+        lines = self._title_lines_cache.get(key)
+        if lines is not None:
+            return lines
+        layout = QTextLayout(title, font)
+        text_option = QTextOption()
+        text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(text_option)
+        layout.beginLayout()
+        first = layout.createLine()
+        if not first.isValid():
+            lines = [title]
+        else:
+            first.setLineWidth(width)
+            first_text = title[first.textStart():
+                               first.textStart() + first.textLength()]
+            second = layout.createLine()
+            if not second.isValid():
+                lines = [first_text]
+            else:
+                second.setLineWidth(width)
+                rest_start = second.textStart()
+                third = layout.createLine()
+                if third.isValid():
+                    second_text = QFontMetrics(font).elidedText(
+                        title[rest_start:], Qt.ElideRight, width)
+                else:
+                    second_text = title[
+                        rest_start:rest_start + second.textLength()]
+                lines = [first_text, second_text]
+        layout.endLayout()
+        if len(self._title_lines_cache) > 500:
+            self._title_lines_cache.clear()
+        self._title_lines_cache[key] = lines
+        return lines
+
+    @staticmethod
+    def _draw_badge(painter, font, text, x, y, bg, fg="#ffffff",
+                    align_right=False):
+        fm = QFontMetrics(font)
+        w = fm.horizontalAdvance(text) + 8
+        h = fm.lineSpacing() + 2
+        if align_right:
+            x -= w
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(bg))
+        painter.drawRoundedRect(QRect(x, y, w, h), 3, 3)
+        painter.setFont(font)
+        painter.setPen(QColor(fg))
+        painter.drawText(QRect(x, y, w, h), Qt.AlignCenter, text)
+        painter.restore()
+        return w, h
+
+    def paint(self, painter, option, index):
+        dark = self._dark_fn()
+        rect = option.rect
+        parts = self._parts(index)
+        selected = bool(option.state & QStyle.State_Selected)
+        painter.save()
+        painter.setClipRect(rect)
+        if parts is None:
+            self._paint_plain(painter, option, index, dark, selected)
+            painter.restore()
+            return
+        now_playing = self._is_now_playing(index)
+        # 背景: 選択＞再生中＞ホバー
+        if selected:
+            painter.fillRect(rect, QColor("#33475c" if dark else "#cfe0f2"))
+        elif now_playing:
+            painter.fillRect(rect, QColor("#263645" if dark else "#e3edf7"))
+        elif option.state & QStyle.State_MouseOver:
+            painter.fillRect(rect, QColor("#333333" if dark else "#ececec"))
+        if now_playing:
+            painter.fillRect(QRect(rect.left(), rect.top(), 3,
+                                   rect.height()),
+                             QColor("#4ea1ff" if dark else "#0066cc"))
+        title_font, channel_font, meta_font, badge_font = \
+            self._fonts(option.font)
+        # サムネイル（112x63固定、角丸）
+        thumb = QRect(rect.left() + self._PAD_X,
+                      rect.top() + (rect.height() - THUMB_H) // 2,
+                      THUMB_W, THUMB_H)
+        icon = index.data(Qt.DecorationRole)
+        if icon is not None:
+            path = QPainterPath()
+            path.addRoundedRect(thumb, 4, 4)
+            painter.save()
+            painter.setClipPath(path)
+            painter.drawPixmap(thumb, icon.pixmap(THUMB_W, THUMB_H))
+            painter.restore()
+        else:
+            painter.fillRect(thumb, QColor("#444444"))
+        if parts["badge"]:
+            badge_bg = "#cc0000" if parts["badge"] in ("Shorts", "ライブ") \
+                else "#b3000000"
+            self._draw_badge(painter, badge_font, parts["badge"],
+                             thumb.left() + 3, thumb.top() + 3, badge_bg)
+        if now_playing:
+            badge_h = QFontMetrics(badge_font).lineSpacing() + 2
+            self._draw_badge(painter, badge_font, "▶",
+                             thumb.left() + 3,
+                             thumb.bottom() - badge_h - 2, "#0066cc")
+        if parts["duration_text"]:
+            fm = QFontMetrics(badge_font)
+            badge_h = fm.lineSpacing() + 2
+            self._draw_badge(painter, badge_font, parts["duration_text"],
+                             thumb.right() - 2,
+                             thumb.bottom() - badge_h - 2,
+                             "#b3000000", align_right=True)
+        # 文字側
+        text_x = thumb.right() + 1 + self._GAP
+        text_w = max(40, rect.right() - self._PAD_X - text_x + 1)
+        title_color = "#e8e8e8" if dark else "#1a1a1a"
+        if now_playing:
+            title_color = "#7db8ff" if dark else "#0055aa"
+        y = rect.top() + self._PAD_Y
+        title_lh = QFontMetrics(title_font).lineSpacing()
+        painter.setFont(title_font)
+        painter.setPen(QColor(title_color))
+        for line in self._title_lines(parts["title"], title_font, text_w):
+            painter.drawText(QRect(text_x, y, text_w, title_lh),
+                             Qt.AlignLeft | Qt.AlignVCenter, line)
+            y += title_lh
+        # タイトルが1行でもチャンネル・メタの位置は揃える
+        y = rect.top() + self._PAD_Y + title_lh * 2 + 2
+        channel_lh = QFontMetrics(channel_font).lineSpacing()
+        if parts["channel"]:
+            painter.setFont(channel_font)
+            painter.setPen(QColor("#b8b8b8" if dark else "#555555"))
+            painter.drawText(
+                QRect(text_x, y, text_w, channel_lh),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                QFontMetrics(channel_font).elidedText(
+                    parts["channel"], Qt.ElideRight, text_w))
+        y += channel_lh + 1
+        meta_lh = QFontMetrics(meta_font).lineSpacing()
+        if parts["meta"]:
+            painter.setFont(meta_font)
+            painter.setPen(QColor("#9aa0a6" if dark else "#777777"))
+            painter.drawText(
+                QRect(text_x, y, text_w, meta_lh),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                QFontMetrics(meta_font).elidedText(
+                    parts["meta"], Qt.ElideRight, text_w))
+        # 区切り線
+        painter.setPen(QColor("#3a3a3a" if dark else "#dddddd"))
+        painter.drawLine(rect.left() + self._PAD_X, rect.bottom(),
+                         rect.right() - self._PAD_X, rect.bottom())
+        painter.restore()
+
+    def _paint_plain(self, painter, option, index, dark, selected):
+        """棚見出し・取得中メッセージ等の素のテキスト行。"""
+        rect = option.rect
+        if selected:
+            painter.fillRect(rect, QColor("#33475c" if dark else "#cfe0f2"))
+        text = index.data(Qt.DisplayRole) or ""
+        font = QFont(option.font)
+        item_font = index.data(Qt.FontRole)
+        if item_font is not None:
+            font = QFont(item_font)
+        painter.setFont(font)
+        painter.setPen(QColor("#e8e8e8" if dark else "#222222"))
+        text_w = max(40, rect.width() - self._PAD_X * 2)
+        painter.drawText(
+            QRect(rect.left() + self._PAD_X, rect.top(), text_w,
+                  rect.height()),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            QFontMetrics(font).elidedText(text, Qt.ElideRight, text_w))
+
+
 class YtdlTimingLogger:
     """yt-dlpの各メッセージを、extract開始からの経過秒つきで1行ずつ出す。
 
@@ -925,7 +1210,8 @@ def _has_m3u8_video(info):
     return False
 
 
-def search_videos(query, include_shorts, cookies=None):
+def search_videos(query, include_shorts, cookies=None,
+                  brand_account_id=None):
     """キーワード検索。InnerTubeを直接叩いて先頭ページ分だけ取る。
 
     yt-dlpに検索結果URLを渡すと、件数上限を付けても続きを
@@ -934,11 +1220,7 @@ def search_videos(query, include_shorts, cookies=None):
     paramsを付ける。失敗したらytsearch30へ落とす。
     """
     body = {
-        "context": {"client": {
-            "clientName": "WEB",
-            "clientVersion": "2.20250101.00.00",
-            "hl": "ja", "gl": "JP",
-        }},
+        "context": yt_core.innertube_context(brand_account_id),
         "query": query,
     }
     if not include_shorts:
@@ -992,8 +1274,19 @@ class InnerTubeError(Exception):
         self.message = message
 
 
-def innertube_post(endpoint, body, cookies, timeout=20):
-    """InnerTubeへPOSTする。失敗時はInnerTubeError（握りつぶさない）。"""
+def innertube_post(endpoint, body, cookies, timeout=20,
+                   brand_account_id=None):
+    """InnerTubeへPOSTする。失敗時はInnerTubeError（握りつぶさない）。
+
+    ブランドアカウント選択の単一の注入点: brand_account_idが
+    あればcontext.user.onBehalfOfUserへ入れる。ただし
+    account/*（一覧取得そのもの）には付けない。一覧は
+    Googleアカウント全体のチャンネルを取るためのもので、
+    Premium判定もアカウント単位のため既定のまま取る。
+    再生取得（yt-dlp/SABR）はこの経路を通らないので対象外。
+    """
+    if brand_account_id and not endpoint.startswith("account/"):
+        body = yt_core.apply_on_behalf_of_user(body, brand_account_id)
     url = (f"https://www.youtube.com/youtubei/v1/{endpoint}"
            f"?key={yt_core.INNERTUBE_API_KEY}&prettyPrint=false")
     req = urllib.request.Request(
@@ -1016,23 +1309,35 @@ def innertube_post(endpoint, body, cookies, timeout=20):
         raise InnerTubeError(0, f"通信に失敗しました: {e}") from e
 
 
-def innertube_browse(cookies, browse_id=None, params=None):
+def innertube_browse(cookies, browse_id=None, params=None,
+                     brand_account_id=None):
     body = {"context": yt_core.innertube_context()}
     if browse_id:
         body["browseId"] = browse_id
     if params:
         body["params"] = params
-    return innertube_post("browse", body, cookies)
+    return innertube_post("browse", body, cookies,
+                          brand_account_id=brand_account_id)
 
 
-def fetch_account(cookies):
-    """アカウント名・Premium判定。
+def fetch_account(cookies, saved_brand_account_id=""):
+    """アカウント名・Premium判定・チャンネル一覧。
 
     accounts_list → account_menu の順に試し、どちらも読めなければ
     「ログイン中」表示へフォールバックする（期限切れ判定は
     起動時checkと401/403で行う。ここで誤判定して再ログインを
     迫らないため）。
+
+    ブランド選択: accounts_listが読めた場合だけ一覧を確定
+    （accounts_known=True）とし、保存済みIDが一覧に無ければ
+    既定へ戻した値を brand_account_id に入れる。名前・
+    ハンドルは選択中チャンネルのもの。PremiumはGoogle
+    アカウント単位のため、選択によらず同じ判定を使う。
+    account_menuだけ読めた／どちらも読めない場合は一覧不明
+    として保存済み選択を保持する（accounts_known=False）。
+    一覧取得自体にはonBehalfOfUserを付けない。
     """
+    saved = yt_core.normalize_brand_account_id(saved_brand_account_id)
     premium = None
     for endpoint in ("account/accounts_list", "account/account_menu"):
         try:
@@ -1045,15 +1350,36 @@ def fetch_account(cookies):
         if account:
             if account.get("premium") is None:
                 account["premium"] = _premium_from_guide(cookies)
+            if endpoint == "account/accounts_list":
+                accounts = account.get("accounts") or []
+                if accounts:
+                    selected = yt_core.account_info_from_list(
+                        accounts, saved,
+                        premium=account.get("premium"),
+                        accounts_known=True)
+                    if selected:
+                        return selected
+                # 一覧項目が無い＝単一チャンネル。保存済み選択は
+                # 無効なので既定へ戻す（UIも出ない）。
+                account["accounts"] = []
+                account["accounts_known"] = True
+                account["brand_account_id"] = ""
+                return account
+            account["accounts"] = account.get("accounts") or []
+            account["accounts_known"] = False
+            account["brand_account_id"] = saved
             return account
         if premium is None:
             premium = yt_core.detect_premium(data)
     if premium is None:
         premium = _premium_from_guide(cookies)
-    return {"name": "ログイン中", "handle": "", "premium": premium}
+    return {"name": "ログイン中", "handle": "", "premium": premium,
+            "brand_account_id": saved, "accounts": [],
+            "accounts_known": False}
 
 
 def _premium_from_guide(cookies):
+    # PremiumはGoogleアカウント単位のためブランドIDは付けない
     try:
         data = innertube_post(
             "guide", {"context": yt_core.innertube_context()}, cookies)
@@ -1062,26 +1388,30 @@ def _premium_from_guide(cookies):
     return yt_core.detect_premium_guide(data)
 
 
-def fetch_home(cookies, shorts=False):
+def fetch_home(cookies, shorts=False, brand_account_id=None):
     """ホームのおすすめ。通常とShortsは混ぜない。"""
     if shorts:
         # FEshortsはWEBクライアントではHTTP 400になる（2026-12-28実測）。
         # ホーム応答内のShorts棚から抜き出す。
-        data = innertube_browse(cookies, "FEwhat_to_watch")
+        data = innertube_browse(cookies, "FEwhat_to_watch",
+                                brand_account_id=brand_account_id)
         return [e for e in yt_core.parse_innertube_videos(data, limit=120)
                 if e["is_shorts"]]
-    data = innertube_browse(cookies, "FEwhat_to_watch")
+    data = innertube_browse(cookies, "FEwhat_to_watch",
+                            brand_account_id=brand_account_id)
     return [e for e in yt_core.parse_innertube_videos(data)
             if not e["is_shorts"]]
 
 
-def fetch_subscriptions_feed(cookies):
-    data = innertube_browse(cookies, "FEsubscriptions")
+def fetch_subscriptions_feed(cookies, brand_account_id=None):
+    data = innertube_browse(cookies, "FEsubscriptions",
+                            brand_account_id=brand_account_id)
     return yt_core.parse_innertube_videos(data)
 
 
-def fetch_my_playlists(cookies):
-    data = innertube_browse(cookies, "FElibrary")
+def fetch_my_playlists(cookies, brand_account_id=None):
+    data = innertube_browse(cookies, "FElibrary",
+                            brand_account_id=brand_account_id)
     playlists = yt_core.parse_innertube_playlists(data)
     # あとで見る/高評価は常に先頭に置く
     head = [{"id": "WL", "title": "あとで見る", "count_text": ""},
@@ -1090,30 +1420,60 @@ def fetch_my_playlists(cookies):
     return head + rest
 
 
-def fetch_playlist_videos(cookies, playlist_id):
-    data = innertube_browse(cookies, f"VL{playlist_id}")
+def fetch_playlist_videos(cookies, playlist_id,
+                          brand_account_id=None):
+    data = innertube_browse(cookies, f"VL{playlist_id}",
+                            brand_account_id=brand_account_id)
     return yt_core.parse_innertube_videos(data, limit=200)
 
 
-def edit_watch_later(cookies, entry, remove):
+def edit_watch_later(cookies, entry, remove,
+                     brand_account_id=None):
     """あとで見るの追加／削除。削除時はsetVideoIdをWLから探して使う。"""
     video_id = entry["id"]
     set_video_id = entry.get("set_video_id")
     if remove and not set_video_id:
-        for e in fetch_playlist_videos(cookies, "WL"):
+        for e in fetch_playlist_videos(
+                cookies, "WL", brand_account_id=brand_account_id):
             if e["id"] == video_id and e.get("set_video_id"):
                 set_video_id = e["set_video_id"]
                 break
     body = yt_core.playlist_edit_body(
         "WL", video_id=video_id, add=not remove,
         set_video_id=set_video_id)
-    return innertube_post("browse/edit_playlist", body, cookies)
+    return innertube_post("browse/edit_playlist", body, cookies,
+                          brand_account_id=brand_account_id)
 
 
-def fetch_video_state(cookies, video_id):
+def create_playlist(cookies, title, privacy="PRIVATE", video_id=None,
+                    brand_account_id=None):
+    """再生リストを新規作成し、新しいIDを返す。
+
+    video_id 指定時はその動画入りで作る。HTTP成功でもIDが返らなければ
+    失敗として InnerTubeError を投げる（成功したことにしない）。
+    """
+    body = yt_core.playlist_create_body(title, privacy, video_id=video_id)
+    data = innertube_post("playlist/create", body, cookies,
+                          brand_account_id=brand_account_id)
+    playlist_id = yt_core.parse_created_playlist_id(data)
+    if not playlist_id:
+        raise InnerTubeError(
+            0, "作成応答に再生リストIDが含まれていませんでした。")
+    return playlist_id
+
+
+def delete_playlist(cookies, playlist_id, brand_account_id=None):
+    """自分の再生リストを削除する（playlist/delete）。"""
+    body = yt_core.playlist_delete_body(playlist_id)
+    return innertube_post("playlist/delete", body, cookies,
+                          brand_account_id=brand_account_id)
+
+
+def fetch_video_state(cookies, video_id, brand_account_id=None):
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
-                 "videoId": video_id}, cookies)
+                 "videoId": video_id}, cookies,
+        brand_account_id=brand_account_id)
     return yt_core.parse_video_state(data)
 
 
@@ -1132,7 +1492,8 @@ def fetch_sponsor_segments(video_id, categories):
     return yt_core.parse_sponsor_segments(data, categories)
 
 
-def fetch_comments(cookies, video_id, continuation=None):
+def fetch_comments(cookies, video_id, continuation=None,
+                   brand_account_id=None):
     """通常コメントを取る（ログイン不要。あればCookieも使う）。
 
     continuationが無ければnext応答から継続トークンを取り、
@@ -1141,58 +1502,69 @@ def fetch_comments(cookies, video_id, continuation=None):
     if continuation:
         data = innertube_post(
             "next", {"context": yt_core.innertube_context(),
-                     "continuation": continuation}, cookies)
+                     "continuation": continuation}, cookies,
+            brand_account_id=brand_account_id)
         return yt_core.parse_comments(data)
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
-                 "videoId": video_id}, cookies)
+                 "videoId": video_id}, cookies,
+        brand_account_id=brand_account_id)
     result = yt_core.parse_comments(data)
     if result["comments"] or not result["continuation"]:
         return result
     entry = result.get("live_chat")
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
-                 "continuation": result["continuation"]}, cookies)
+                 "continuation": result["continuation"]}, cookies,
+        brand_account_id=brand_account_id)
     result = yt_core.parse_comments(data)
     if entry and not result.get("live_chat"):
         result["live_chat"] = entry
     return result
 
 
-def fetch_live_chat_entry(cookies, video_id):
-    """next応答からライブチャットの入口（continuation等）を取る。"""
+def fetch_live_chat_entry(cookies, video_id, brand_account_id=None):
+    """next応答からライブチャットの入口（continuation等）を取る。
+
+    投稿用paramsはこの応答で決まるため、入口取得の時点で
+    選択チャンネルを付ける（投稿だけ付け替えても効かない）。
+    """
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
-                 "videoId": video_id}, cookies)
+                 "videoId": video_id}, cookies,
+        brand_account_id=brand_account_id)
     return yt_core.parse_live_chat_entry(data)
 
 
 def fetch_live_chat(cookies, continuation, replay=False,
-                    player_offset_ms=None):
+                    player_offset_ms=None, brand_account_id=None):
     """ライブチャット／チャットリプレイを1ページ取る。"""
     endpoint = ("live_chat/get_live_chat_replay" if replay
                 else "live_chat/get_live_chat")
     data = innertube_post(
         endpoint,
         yt_core.live_chat_poll_body(continuation, player_offset_ms),
-        cookies)
+        cookies, brand_account_id=brand_account_id)
     return yt_core.parse_live_chat(data)
 
 
-def send_live_chat(cookies, params, text):
+def send_live_chat(cookies, params, text, brand_account_id=None):
     """ライブチャットへ投稿する。送信できたメッセージを返す（無ければNone）。"""
     data = innertube_post(
         "live_chat/send_message",
-        yt_core.live_chat_send_body(params, text), cookies)
+        yt_core.live_chat_send_body(params, text), cookies,
+        brand_account_id=brand_account_id)
     return yt_core.parse_live_chat_send_result(data)
 
 
-def music_post(endpoint, body, cookies, mobile=False, timeout=20):
+def music_post(endpoint, body, cookies, mobile=False, timeout=20,
+               brand_account_id=None):
     """YouTube Music InnerTubeへPOSTする。失敗時はInnerTubeError。"""
     url = (f"{yt_core.MUSIC_ORIGIN}/youtubei/v1/{endpoint}"
            f"?key={yt_core.MUSIC_API_KEY}&prettyPrint=false")
     payload = dict(body)
-    payload["context"] = yt_core.music_context(mobile=mobile)
+    payload["context"] = yt_core.music_context(
+        mobile=mobile, on_behalf_of_user=brand_account_id)
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
         headers=yt_core.music_headers(cookies))
@@ -1213,30 +1585,51 @@ def music_post(endpoint, body, cookies, mobile=False, timeout=20):
         raise InnerTubeError(0, f"通信に失敗しました: {e}") from e
 
 
-def fetch_music_home(cookies):
-    data = music_post("browse", {"browseId": "FEmusic_home"}, cookies)
-    return yt_core.parse_music_items(data, limit=120)
+def fetch_music_home(cookies, continuation=None,
+                     brand_account_id=None):
+    """Musicホーム1ページ分 {items, continuation} を取る。
+
+    continuationがあれば続きページ、無ければ初回ページ。
+    トークンそのものはログに出さない（有無と件数だけ）。
+    """
+    if continuation:
+        data = music_post("browse", {"continuation": continuation},
+                          cookies, brand_account_id=brand_account_id)
+    else:
+        data = music_post("browse", {"browseId": "FEmusic_home"}, cookies,
+                          brand_account_id=brand_account_id)
+    page = yt_core.parse_music_home_page(data, limit=120)
+    _log(f"[yt-player] music home: "
+         f"page={'more' if continuation else 'first'} "
+         f"entries={len(page['items'])} "
+         f"continuation={'yes' if page['continuation'] else 'no'}",
+         flush=True)
+    return page
 
 
-def fetch_music_search(cookies, query, filter_key="all"):
+def fetch_music_search(cookies, query, filter_key="all",
+                       brand_account_id=None):
     body = {"query": query}
     params = yt_core.MUSIC_SEARCH_PARAMS.get(filter_key)
     if params:
         body["params"] = params
-    data = music_post("search", body, cookies)
+    data = music_post("search", body, cookies,
+                      brand_account_id=brand_account_id)
     entries = yt_core.parse_music_items(data, limit=60)
     if entries:
         return entries, None
     # Music検索が空なら通常YouTube検索へ落とす（理由は表示側へ返す）
-    fallback = search_videos(query, False, cookies)
+    fallback = search_videos(query, False, cookies,
+                             brand_account_id=brand_account_id)
     for entry in fallback:
         entry.setdefault("kind", "video")
     return fallback, "Music検索が空だったため通常検索の結果を表示しています。"
 
 
-def fetch_music_library(cookies, section):
+def fetch_music_library(cookies, section, brand_account_id=None):
     browse_id = yt_core.MUSIC_LIBRARY_BROWSE[section]
-    data = music_post("browse", {"browseId": browse_id}, cookies)
+    data = music_post("browse", {"browseId": browse_id}, cookies,
+                      brand_account_id=brand_account_id)
     entries = yt_core.parse_music_items(data, limit=200)
     notice = yt_core.music_response_notice(data)
     # 値そのものは出さず、認証が付いたかと件数・案内文だけ残す
@@ -1246,12 +1639,14 @@ def fetch_music_library(cookies, section):
     return entries, notice
 
 
-def fetch_music_collection(cookies, browse_id):
-    data = music_post("browse", {"browseId": browse_id}, cookies)
+def fetch_music_collection(cookies, browse_id,
+                           brand_account_id=None):
+    data = music_post("browse", {"browseId": browse_id}, cookies,
+                      brand_account_id=brand_account_id)
     return yt_core.parse_music_collection(data, limit=300)
 
 
-def fetch_music_lyrics(cookies, video_id):
+def fetch_music_lyrics(cookies, video_id, brand_account_id=None):
     """歌詞を取る。同期歌詞（Android名義）→通常歌詞の順に試す。
 
     歌詞タブ自体が無い曲はNone。取得失敗もNoneに落とし、
@@ -1260,7 +1655,8 @@ def fetch_music_lyrics(cookies, video_id):
     if not video_id:
         return None
     try:
-        data = music_post("next", {"videoId": video_id}, cookies)
+        data = music_post("next", {"videoId": video_id}, cookies,
+                          brand_account_id=brand_account_id)
     except InnerTubeError:
         return None
     browse_id = yt_core.parse_music_lyrics_browse_id(data)
@@ -1269,7 +1665,8 @@ def fetch_music_lyrics(cookies, video_id):
     for mobile in (True, False):
         try:
             data = music_post("browse", {"browseId": browse_id},
-                              cookies, mobile=mobile)
+                              cookies, mobile=mobile,
+                              brand_account_id=brand_account_id)
         except InnerTubeError:
             continue
         lyrics = yt_core.parse_music_lyrics(data)
@@ -1288,7 +1685,7 @@ def fetch_artwork(url):
         return resp.read()
 
 
-def report_playback(cookies, video_id):
+def report_playback(cookies, video_id, brand_account_id=None):
     """再生開始をYouTube側へ報告する（履歴・おすすめ学習用）。
 
     player応答のvideostatsPlaybackUrlが取れた場合だけ叩く。
@@ -1299,7 +1696,7 @@ def report_playback(cookies, video_id):
                    "videoId": video_id,
                    "playbackContext": {"contentPlaybackContext": {
                        "html5Preference": "HTML5_PREF_WANTS"}}},
-        cookies)
+        cookies, brand_account_id=brand_account_id)
     url = yt_core.parse_playback_tracking_url(data)
     if not url:
         return False
@@ -1313,12 +1710,37 @@ def report_playback(cookies, video_id):
 
 
 def run_login_helper(mode):
-    """login_helper.pyを別プロセスで実行し、終了コードを返す。"""
-    proc = subprocess.run(
-        [sys.executable, LOGIN_HELPER, "--mode", mode,
-         "--profile", PROFILE_DIR, "--cookies", COOKIES_PATH],
-        capture_output=True, text=True, timeout=900)
-    return proc.returncode, (proc.stdout or "").strip()
+    """ログイン用ヘルパーを別プロセスで実行し、(終了コード, メッセージ)。
+
+    ソース実行では login_helper.py、exe版では同じ exe の
+    --login-helper 再起動（yt_core.login_helper_command）。
+    結果メッセージは一時ファイルでも受け取る（--noconsole の exe は
+    stdout が当てにならないため。stdout があればそちらを優先）。
+    """
+    result_path = None
+    try:
+        fd, result_path = tempfile.mkstemp(
+            prefix="yt_player_login_", suffix=".txt")
+        os.close(fd)
+        cmd = yt_core.login_helper_command(
+            sys.executable, _IS_FROZEN, LOGIN_HELPER, mode,
+            PROFILE_DIR, COOKIES_PATH, result_path=result_path)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=900)
+        message = (proc.stdout or "").strip()
+        if not message and result_path:
+            try:
+                with open(result_path, encoding="utf-8") as f:
+                    message = f.read().strip()
+            except OSError:
+                pass
+        return proc.returncode, message
+    finally:
+        if result_path:
+            try:
+                os.remove(result_path)
+            except OSError:
+                pass
 
 
 def fetch_rss(channel_id):
@@ -1356,13 +1778,163 @@ def fetch_first_cues(candidates):
 
 
 def find_deno():
-    """deno実行ファイルの場所。PATH優先、無ければPythonのScripts。"""
+    """deno実行ファイルの場所。
+
+    exe版は全部入り zip ルートの同梱 deno.exe が本命。次に PATH、
+    最後に Python の Scripts（ソース実行で yt-dlp[deno] 同梱分）。
+    """
+    bundled = yt_core.bundled_deno_path(BASE_DIR)
+    if bundled:
+        return bundled
     found = shutil.which("deno")
     if found:
         return found
     cand = os.path.join(sysconfig.get_path("scripts"),
                         "deno" + (sysconfig.get_config_var("EXE") or ""))
     return cand if os.path.exists(cand) else None
+
+
+def find_ffmpeg():
+    """yt-dlpが映像+音声の結合に使うffmpegを探す（無ければNone）。
+
+    nico-playerと同じ順序: PATH → アプリと同じフォルダの
+    ffmpeg.exe / ffmpeg → imageio-ffmpeg同梱バイナリ
+    （py -m pip install imageio-ffmpeg で入る。requirements.txt
+    にも入れてある）。同梱バイナリはファイル名が ffmpeg.exe では
+    ないため、ffmpeg.exe の名前で一時フォルダへコピーして渡す
+    （そのままだとyt-dlpが見つけられない場合があるため）。
+    """
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        cand = os.path.join(BASE_DIR, name)
+        if os.path.isfile(cand):
+            return cand
+    try:
+        import imageio_ffmpeg
+        src = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
+    if not src or not os.path.isfile(src):
+        return None
+    target_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    if os.path.basename(src).lower() == target_name:
+        return src
+    try:
+        dst_dir = os.path.join(
+            tempfile.gettempdir(), "yt_player_cache", "bin")
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, target_name)
+        need_copy = True
+        if os.path.isfile(dst):
+            try:
+                need_copy = os.path.getsize(dst) != os.path.getsize(src)
+            except OSError:
+                need_copy = True
+        if need_copy:
+            shutil.copy2(src, dst)
+        return dst if os.path.isfile(dst) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def download_video_file(url, *, merge, ffmpeg_path, quality_cap,
+                        codec_pref, cookiefile, use_ad_context,
+                        pot_enabled, progress):
+    """動画を downloads フォルダへ保存し、出来上がったパスを返す。
+
+    取得は再生と同じ ydl_extract 経路（Cookie・player_client・
+    PO Token・Cookieなし再取得等のフォールバック込み）を1回だけ
+    使う。保存自体はその info を yt-dlp の process_info へ渡す形で、
+    player取得を二重に走らせない。画質は再生の画質上限設定と同じ
+    （yt_core.download_format_selector）。progress は表示用文字列
+    （"42" のような%数字、または「結合中…」等）を受け取る関数で、
+    ワーカースレッドから呼ばれる。
+    """
+    info = ydl_extract(
+        url, cookiefile=cookiefile, use_ad_context=use_ad_context,
+        pot_enabled=pot_enabled, quality_cap=quality_cap)
+    if not isinstance(info, dict) or not info:
+        raise RuntimeError("動画情報を取得できませんでした")
+    info.pop("_yt_player_extract_timing", None)
+    if info.get("entries"):
+        # プレイリスト等はまるごと保存しない。対象動画の分だけ拾う
+        want = yt_core.video_id_from_url(url)
+        entries = [e for e in info["entries"] if e]
+        match = [e for e in entries if e.get("id") == want]
+        if not match:
+            raise RuntimeError(
+                "単体動画として取得できませんでした"
+                "（プレイリスト等のURLは保存対象外です）")
+        info = match[0]
+    if info.get("is_live"):
+        raise RuntimeError(
+            "ライブ配信中は保存できません。"
+            "アーカイブになってからお試しください")
+    if merge:
+        video, audio = yt_core.select_formats(
+            info, quality_cap=quality_cap, codec_pref=codec_pref)
+    else:
+        video, audio = yt_core.select_combined_format(
+            info, quality_cap=quality_cap), None
+        if video is None:
+            raise RuntimeError(
+                yt_core.ffmpeg_missing_message(quality_cap)
+                + "\n\nこの動画には結合不要な一体型形式が"
+                "ありませんでした。")
+    # 広告待ち（available_at）前に開くと403になる形式があるため、
+    # 再生と同じだけ待ってから落とす（SABR経路は保存では使わない）
+    wait = yt_core.playback_wait_seconds(video, audio, info)
+    if wait > 0:
+        progress("広告待ちのため少し待っています…")
+        time.sleep(wait)
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    state = {"last": -1}
+
+    def prog_hook(d):
+        try:
+            pct = yt_core.download_progress_percent(d, state["last"])
+            if pct is not None and pct != state["last"]:
+                state["last"] = pct
+                progress(str(pct))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def pp_hook(d):
+        try:
+            if d.get("status") == "started":
+                progress("結合中…")
+        except Exception:  # noqa: BLE001
+            pass
+
+    opts = {
+        "outtmpl": os.path.join(
+            DOWNLOAD_DIR, "%(title)s [%(id)s].%(ext)s"),
+        "format": yt_core.download_format_selector(
+            quality_cap, codec_pref, merge=merge),
+        "noplaylist": True,
+        "overwrites": False,
+        "concurrent_fragment_downloads": 4,
+        "quiet": True,
+        "noprogress": True,
+        "logger": YtdlTimingLogger(
+            time.perf_counter(), verbose=_VERBOSE_LOG),
+        "progress_hooks": [prog_hook],
+        "postprocessor_hooks": [pp_hook],
+    }
+    if merge:
+        opts["merge_output_format"] = \
+            yt_core.download_merge_output_format(codec_pref)
+    if ffmpeg_path:
+        opts["ffmpeg_location"] = ffmpeg_path
+    if cookiefile and os.path.exists(cookiefile):
+        opts["cookiefile"] = cookiefile
+    import yt_dlp
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        result = ydl.process_info(info)
+    saved = yt_core.saved_file_from_info(result or info)
+    return saved or DOWNLOAD_DIR
 
 
 class SabrRelay:
@@ -1373,8 +1945,10 @@ class SabrRelay:
     その場合も伏せ字を通す（エラーは例外側で伝わる）。
     """
 
-    def __init__(self, command):
+    def __init__(self, command, env=None):
         self.command = command
+        # exe版は同梱 deno-cache を DENO_DIR で指す（yt_core.sabr_deno_env）
+        self.env = env
         self.proc = None
         self.ready = None
         self.error = None
@@ -1385,7 +1959,7 @@ class SabrRelay:
         self.proc = subprocess.Popen(
             self.command, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-            errors="replace",
+            errors="replace", env=self.env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         threading.Thread(target=self._reader, daemon=True).start()
         if not self._event.wait(timeout):
@@ -1452,12 +2026,24 @@ class RightPanel(QWidget):
         self.detach_btn = QPushButton("分離")
         self.detach_btn.setToolTip("パネルを別ウィンドウに分離 / 合体")
         self.detach_btn.clicked.connect(lambda: self.detach_requested.emit())
+        # 追従（nico-playerのマグネット）: 分離中だけ出す。ONの間、
+        # 分離パネルがメインウィンドウの右横に吸着して付いてくる。
+        # OFFの間は自由配置。状態は設定に保存する。
+        self.magnet_btn = QPushButton("追従")
+        self.magnet_btn.setCheckable(True)
+        self.magnet_btn.setChecked(
+            bool(host.settings.get("panel_magnet", True)))
+        self.magnet_btn.setToolTip(
+            "分離中、動画のウィンドウの横に合わせて追従します")
+        self.magnet_btn.toggled.connect(
+            lambda checked: host.on_panel_magnet_toggled(checked))
+        self.magnet_btn.setVisible(False)
         self.music_btn = QPushButton("Music")
         self.music_btn.setCheckable(True)
         self.music_btn.setToolTip("Musicモードと動画モードを切り替える")
         self.music_btn.clicked.connect(
             lambda checked: host.set_music_mode(checked))
-        for btn in (self.detach_btn, self.music_btn):
+        for btn in (self.detach_btn, self.magnet_btn, self.music_btn):
             btn.setFixedHeight(26)
             btn.setCursor(Qt.PointingHandCursor)
         # 音量はnico-playerと同じく右パネル最上段の右端に置く。
@@ -1472,6 +2058,7 @@ class RightPanel(QWidget):
         self.vol_slider.setToolTip("音量（0〜100、↑ / ↓キー）")
         self.vol_slider.valueChanged.connect(host.on_volume_changed)
         top.addWidget(self.detach_btn)
+        top.addWidget(self.magnet_btn)
         top.addWidget(self.music_btn)
         top.addStretch(1)
         top.addWidget(self.vol_icon)
@@ -1701,8 +2288,7 @@ class RightPanel(QWidget):
             lambda: self.host.load_home(self.home_shorts_btn.isChecked()))
         lay.addWidget(self.home_retry_btn)
         self.home_list = QListWidget()
-        self.home_list.setWordWrap(True)
-        self.home_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(self.home_list)
         self.home_list.itemClicked.connect(
             lambda item: self.host.play_list_item(self.home_list, item))
         self.host.attach_video_menu(self.home_list)
@@ -1754,12 +2340,46 @@ class RightPanel(QWidget):
         self.chat_status = QLabel("")
         self.chat_status.setWordWrap(True)
         lay.addWidget(self.chat_status)
+        # 表示切り替え（公式のチャット上部メニュー寄せ）。
+        # 選択肢がサーバーから取れたときだけ出す
+        self.emoji_loader = EmojiLoader()
+        view_row = QHBoxLayout()
+        self.chat_view_combo = QComboBox()
+        self.chat_view_combo.setToolTip(
+            "トップチャットは一部を省いた表示、"
+            "すべてのチャットは省かずに表示します")
+        self.chat_view_combo.activated.connect(
+            lambda _index: self.host.on_chat_view_changed(
+                self.chat_view_combo.currentData()))
+        view_row.addWidget(self.chat_view_combo)
+        view_row.addStretch(1)
+        self.chat_view_row = QWidget()
+        self.chat_view_row.setLayout(view_row)
+        self.chat_view_row.setVisible(False)
+        lay.addWidget(self.chat_view_row)
+        # 固定メッセージのバナー（リストの上に常駐）。
+        # 絵文字画像はチャット行と同じキャッシュから供給する
+        self.chat_banner = QTextBrowser()
+        self.chat_banner.setOpenExternalLinks(False)
+        self.chat_banner.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.chat_banner.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.chat_banner.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.chat_banner.setDocument(_ChatDocument(self.emoji_loader))
+        self.chat_banner.document().setDocumentMargin(6)
+        self.chat_banner.document().documentLayout() \
+            .documentSizeChanged.connect(self._resize_chat_banner)
+        self.chat_banner.setVisible(False)
+        self._chat_banner_shown = None
+        self._chat_banner_current = None
+        lay.addWidget(self.chat_banner)
         self.chat_list = QListWidget()
         self.chat_list.setWordWrap(True)
         self.chat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         # 名前・本文・絵文字を色分けして描く（ChatItemDelegate）。
         # 幅が変わったら行の高さを取り直す
-        self.emoji_loader = EmojiLoader()
         self.chat_delegate = ChatItemDelegate(
             self.emoji_loader,
             lambda: self.host.settings.get("theme", "dark") != "light",
@@ -1844,9 +2464,96 @@ class RightPanel(QWidget):
         self.chat_new_btn.setVisible(False)
         self.chat_status.setText("")
         self.chat_notice.setText("")
+        self.set_chat_banner(None)
+
+    def set_chat_views(self, views, current_kind):
+        """トップ／すべての切り替え選択肢をドロップダウンへ反映する。
+
+        2種類そろわない配信では行ごと隠す（切り替え先が無い）。
+        """
+        combo = self.chat_view_combo
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for view in views or []:
+                combo.addItem(
+                    yt_core.chat_view_label(view.get("kind"))
+                    or view.get("title") or "",
+                    view.get("kind"))
+            index = combo.findData(current_kind)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        finally:
+            combo.blockSignals(False)
+        self.chat_view_row.setVisible(combo.count() >= 2)
+
+    def set_chat_banner(self, banner, force=False):
+        """固定メッセージバナーを出す／消す（同じ内容なら描き直さない）。"""
+        dark = self.host.settings.get("theme", "dark") != "light"
+        message = (banner or {}).get("message") or {}
+        signature = None
+        if banner:
+            signature = (banner.get("action_id"), banner.get("header"),
+                         message.get("id"), message.get("text"), dark,
+                         tuple(sorted(
+                             segment["url"]
+                             for segment in message.get("segments") or []
+                             if segment.get("url")
+                             in self.emoji_loader.failed)))
+        if not force and signature == self._chat_banner_shown:
+            return
+        self._chat_banner_shown = signature
+        self._chat_banner_current = banner
+        if not banner:
+            self.chat_banner.setVisible(False)
+            return
+        self.chat_banner.setStyleSheet(
+            "QTextBrowser{background:%s;border:1px solid %s;"
+            "border-left:3px solid #ffd600;border-radius:4px;}"
+            % ("#333333" if dark else "#eeeeee",
+               "#4e5058" if dark else "#c8ccd2"))
+        self.chat_banner.setHtml(yt_core.chat_banner_html(
+            banner, dark=dark,
+            failed_emoji_urls=self.emoji_loader.failed))
+        self.chat_banner.setVisible(True)
+        self._resize_chat_banner()
+
+    def refresh_chat_banner(self):
+        """テーマ変更時などに固定バナーを描き直す。"""
+        self.set_chat_banner(
+            getattr(self, "_chat_banner_current", None), force=True)
+
+    def _resize_chat_banner(self, size=None):
+        if not self.chat_banner.isVisible():
+            return
+        if size is None:
+            size = self.chat_banner.document().size()
+        height = math.ceil(size.height()) + 2
+        if height > 200:
+            # 長い固定メッセージはバナー内スクロールで読む
+            self.chat_banner.setVerticalScrollBarPolicy(
+                Qt.ScrollBarAsNeeded)
+            height = 200
+        else:
+            self.chat_banner.setVerticalScrollBarPolicy(
+                Qt.ScrollBarAlwaysOff)
+        if self.chat_banner.height() != height:
+            self.chat_banner.setFixedHeight(height)
 
     def _on_emoji_changed(self, url):
         """絵文字画像の取得完了で、その絵文字を含む行を描き直す。"""
+        banner = getattr(self, "_chat_banner_current", None)
+        if banner:
+            message = banner.get("message") or {}
+            urls = [segment.get("url")
+                    for segment in message.get("segments") or []]
+            if url in urls or url == message.get("sticker_url"):
+                # 失敗時はショートカット表記へ落ちるので描き直す。
+                # 成功時は文書がキャッシュから引くため再描画だけ
+                if url in self.emoji_loader.failed:
+                    self.refresh_chat_banner()
+                else:
+                    self.chat_banner.viewport().update()
         for row in range(self.chat_list.count()):
             item = self.chat_list.item(row)
             message = item.data(Qt.UserRole + 2) or {}
@@ -2090,8 +2797,7 @@ class RightPanel(QWidget):
         self.search_status = QLabel("")
         lay.addWidget(self.search_status)
         self.search_list = QListWidget()
-        self.search_list.setWordWrap(True)
-        self.search_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(self.search_list)
         self.search_list.itemClicked.connect(
             lambda item: self.host.play_list_item(self.search_list, item))
         self.host.attach_video_menu(self.search_list)
@@ -2133,8 +2839,7 @@ class RightPanel(QWidget):
         h_lay = QVBoxLayout(self.history_page)
         h_lay.setContentsMargins(0, 0, 0, 0)
         self.history_list = QListWidget()
-        self.history_list.setWordWrap(True)
-        self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(self.history_list)
         self.history_list.itemClicked.connect(
             lambda item: self.host.play_list_item(
                 self.history_list, item, resume=True))
@@ -2157,13 +2862,22 @@ class RightPanel(QWidget):
         self.playlists_list.itemClicked.connect(
             lambda item: self.host.load_playlist_videos(
                 item.data(Qt.UserRole)))
+        self.host.attach_playlist_menu(self.playlists_list)
         l_lay.addWidget(self.playlists_list)
+        pl_btn_row = QHBoxLayout()
+        self.new_playlist_btn = QPushButton("再生リストを新規作成")
+        self.new_playlist_btn.clicked.connect(
+            lambda: self.host.show_create_playlist_dialog())
+        pl_btn_row.addWidget(self.new_playlist_btn, 1)
+        self.delete_playlist_btn = QPushButton("選択中を削除")
+        self.delete_playlist_btn.clicked.connect(
+            self.host.delete_selected_playlist)
+        pl_btn_row.addWidget(self.delete_playlist_btn)
+        l_lay.addLayout(pl_btn_row)
         self.playlist_videos_label = QLabel("")
         l_lay.addWidget(self.playlist_videos_label)
         self.playlist_videos_list = QListWidget()
-        self.playlist_videos_list.setWordWrap(True)
-        self.playlist_videos_list.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(self.playlist_videos_list)
         self.playlist_videos_list.itemClicked.connect(
             lambda item: self.host.play_list_item(self.playlist_videos_list, item))
         self.host.attach_video_menu(self.playlist_videos_list)
@@ -2201,8 +2915,7 @@ class RightPanel(QWidget):
         self.feed_label = QLabel("新着")
         c_lay.addWidget(self.feed_label)
         self.feed_list = QListWidget()
-        self.feed_list.setWordWrap(True)
-        self.feed_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(self.feed_list)
         self.feed_list.itemClicked.connect(
             lambda item: self.host.play_list_item(self.feed_list, item))
         self.host.attach_video_menu(self.feed_list)
@@ -2227,8 +2940,7 @@ class RightPanel(QWidget):
     # ---- Musicモード
     def _music_list(self):
         lst = QListWidget()
-        lst.setWordWrap(True)
-        lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(lst)
         lst.itemClicked.connect(
             lambda item, lw=lst: self.host.on_music_item_clicked(lw, item))
         return lst
@@ -2266,7 +2978,17 @@ class RightPanel(QWidget):
         row.addWidget(reload_btn)
         lay.addLayout(row)
         self.music_home_list = self._music_list()
+        # 末尾近くまでスクロールしたら続きを自動取得する
+        self.music_home_list.verticalScrollBar().valueChanged.connect(
+            lambda value: self.host.on_music_home_scrolled(value))
         lay.addWidget(self.music_home_list, 1)
+        # 続きがあるときだけ出す（自動取得が効かない短いリストや
+        # 失敗後の再試行用）
+        self.music_home_more_btn = QPushButton("もっと見る（続きを読み込む）")
+        self.music_home_more_btn.setVisible(False)
+        self.music_home_more_btn.clicked.connect(
+            lambda: self.host.load_more_music_home())
+        lay.addWidget(self.music_home_more_btn)
         return page
 
     def _build_music_now(self):
@@ -2318,8 +3040,7 @@ class RightPanel(QWidget):
         self.queue_status.setWordWrap(True)
         q_lay.addWidget(self.queue_status)
         self.queue_list = QListWidget()
-        self.queue_list.setWordWrap(True)
-        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.host.style_video_list(self.queue_list)
         self.queue_list.itemClicked.connect(self.host.on_queue_clicked)
         q_lay.addWidget(self.queue_list, 1)
 
@@ -2623,6 +3344,39 @@ class SettingsDialog(QDialog):
             "高評価・あとで見るなどの連携が使えるようになります。")
         login_btn.clicked.connect(self.host.on_login_clicked)
         acc_lay.addWidget(login_btn)
+        # ブランドアカウント選択は複数チャンネルのときだけ出す。
+        # 単一チャンネルでは欄ごと作らない（既定のまま）。
+        brand_choices = self.host.brand_account_choices()
+        if len(brand_choices) >= 2:
+            acc_lay.addWidget(QLabel(
+                "使用するチャンネル（ブランドアカウント）:"))
+            self.brand_combo = QComboBox()
+            self.brand_combo.setCursor(Qt.PointingHandCursor)
+            self.brand_combo.setToolTip(
+                "ホーム・登録・リスト・高評価などの書き込み・"
+                "Music・ライブチャット投稿に使うチャンネルです。\n"
+                "ログイン自体と再生取得は共通で、選択は保存されます。")
+            current_brand_id = self.host._brand_account_id()
+            current_index = 0
+            for index, choice in enumerate(brand_choices):
+                label = choice.get("name") or "チャンネル"
+                if choice.get("handle"):
+                    label += f"（{choice['handle']}）"
+                if not choice.get("brand_account_id"):
+                    label += "（既定）"
+                self.brand_combo.addItem(
+                    label, choice.get("brand_account_id") or "")
+                if (choice.get("brand_account_id") or "") \
+                        == current_brand_id:
+                    current_index = index
+            self.brand_combo.setCurrentIndex(current_index)
+            self.brand_combo.currentIndexChanged.connect(
+                self._on_brand_changed)
+            acc_lay.addWidget(self.brand_combo)
+            acc_lay.addWidget(self._note(
+                "切り替えるとホーム・リスト・Music・ライブチャットを"
+                "新しいチャンネルで取り直します。Premium判定と"
+                "再生取得はGoogleアカウント共通です。"))
         logout_btn = QPushButton("連携解除（Cookieファイルを削除）")
         logout_btn.setCursor(Qt.PointingHandCursor)
         logout_btn.clicked.connect(self.host.on_logout_clicked)
@@ -2675,6 +3429,21 @@ class SettingsDialog(QDialog):
             "環境変数 YT_PLAYER_VERBOSE_LOG=1 でも有効化でき、"
             "そちらが設定より優先されます。"))
 
+    def _on_brand_changed(self, index):
+        brand_id = self.brand_combo.itemData(index) or ""
+        if self.host.set_brand_account(brand_id):
+            self.account_label.setText(
+                self.host.login_summary_text())
+        else:
+            # 切り替えられなかった場合は表示を現在の選択へ戻す
+            current = self.host._brand_account_id()
+            for i in range(self.brand_combo.count()):
+                if (self.brand_combo.itemData(i) or "") == current:
+                    self.brand_combo.blockSignals(True)
+                    self.brand_combo.setCurrentIndex(i)
+                    self.brand_combo.blockSignals(False)
+                    break
+
     def _on_theme(self, theme):
         self._update_theme_label(theme)
         self.host.set_theme(theme)
@@ -2708,10 +3477,10 @@ class SettingsDialog(QDialog):
             lambda v: self.host.update_setting("sabr_enabled", v))
         relay_lay.addWidget(self.sabr_chk)
         relay_lay.addWidget(self._note(
-            "tools/fetch_sabr_relay.py で依存を取得済みで、"
-            "ログイン済みのときだけ有効です。通常動画・Shortsは"
-            "公式プレイヤーと同じSABR経路で受け、失敗時は従来経路へ"
-            "自動で戻ります。ライブは従来経路のままです。"))
+            "ログイン済みのときだけ有効です（exe版は依存同梱済み、"
+            "ソース実行では tools/fetch_sabr_relay.py で取得が必要）。"
+            "通常動画・Shortsは公式プレイヤーと同じSABR経路で受け、"
+            "失敗時は従来経路へ自動で戻ります。ライブは従来経路のままです。"))
         self.pot_chk = QCheckBox("PO Token providerを使う（要取得）")
         self.pot_chk.setChecked(
             bool(self.host.settings.get("pot_enabled", False)))
@@ -2719,9 +3488,11 @@ class SettingsDialog(QDialog):
             lambda v: self.host.update_setting("pot_enabled", v))
         relay_lay.addWidget(self.pot_chk)
         relay_lay.addWidget(self._note(
-            "tools/fetch_pot_provider.py で生成スクリプトを取得済みの"
-            "ときだけ有効です。有効時は取得クライアントが mweb に"
-            "切り替わり、失敗時は従来経路へ自動で戻ります。"))
+            "exe版には同梱していません（既定OFFで、SABR中継が本命の"
+            "ため）。ソース実行で tools/fetch_pot_provider.py により"
+            "生成スクリプトを取得済みのときだけ有効です。有効時は"
+            "取得クライアントが mweb に切り替わり、失敗時は従来経路へ"
+            "自動で戻ります。"))
 
         action_lay = self._group(lay, "再生・検索")
         self.loop_chk = QCheckBox("Shortsを自動ループする")
@@ -2793,8 +3564,9 @@ class SettingsDialog(QDialog):
         info_lay.addWidget(name_lbl)
         info_lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
         desc = QLabel(
-            "段階3試作です。字幕一覧・SponsorBlock・コメント表示・"
-            "ライブチャットとMusicモードは実装済みです。")
+            "nico-player風にYouTubeを見るための簡易再生ツールです。"
+            "字幕一覧・SponsorBlock・コメント表示・ライブチャット・"
+            "Musicモード・動画の保存に対応しています。")
         desc.setWordWrap(True)
         info_lay.addWidget(desc)
 
@@ -2805,6 +3577,8 @@ class SettingsDialog(QDialog):
 class MainWindow(QMainWindow):
     # mpvのlog_handler（別スレッド）からメインスレッドへ403を伝える
     audio_error_403 = Signal(str)
+    # 保存ワーカー（別スレッド）から進捗表示をメインスレッドへ伝える
+    download_progress = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -2876,9 +3650,14 @@ class MainWindow(QMainWindow):
         self.login_expired = False
         self.account = self._load_account_cache() if self.logged_in else None
         self.watch_later_ids = set()
+        self._shown_playlist_id = None  # マイページで中身を表示中のリスト
         self._liked = None
         self._subscribed = None
         self._login_busy = False
+        # ⬇ 動画保存の状態（保存中はボタン無効化＋進捗%表示）
+        self._downloading = False
+        self._url_edited = False  # URL枠を手で編集した直後か
+        self._download_status_before = None
         # SponsorBlock / コメント
         self._sponsor_segments = []
         self._sponsor_skipped = set()
@@ -2903,12 +3682,23 @@ class MainWindow(QMainWindow):
         self._chat_failures = 0
         self._chat_cooldown_until = 0.0
         self._chat_sending = False
+        self._chat_views = []         # トップ／すべての選択肢
+        self._chat_view_kind = None   # "top" / "all" / None
+        self._chat_banner_events = []  # 固定バナーの追加／解除履歴
         self._chat_poll_timer = QTimer(self)
         self._chat_poll_timer.setSingleShot(True)
         self._chat_poll_timer.timeout.connect(self._poll_live_chat)
         # Musicモード / キュー（連続再生はリスト内だけ）
         self.music_mode = False
         self._music_home_loaded = False
+        # Musicホームの続き読み込み状態（モード切替・再読み込み・
+        # ログイン状態変化でリセットする）
+        self._music_home_entries = []
+        self._music_home_continuation = None
+        self._music_home_loading = False
+        self._music_home_generation = 0  # 古い応答を捨てる世代番号
+        self._music_home_last_shelf = None
+        self._music_home_retry_after = 0.0  # 失敗後の自動再試行待ち
         self._music_library_section = None
         self._collection_entries = []
         self._collection_title = ""
@@ -2953,6 +3743,8 @@ class MainWindow(QMainWindow):
         # 左ペインが狭いときはボタンを潰さず、URL欄が先に縮む
         self.url_input.setMinimumWidth(120)
         self.url_input.returnPressed.connect(self.on_url_play)
+        self.url_input.textEdited.connect(
+            lambda _text: setattr(self, "_url_edited", True))
         self.url_play_btn = QPushButton()
         self.url_play_btn.setToolTip("URLから読み込んで再生（Enterでも再生）")
         self.url_play_btn.setFixedSize(26, 26)
@@ -2961,11 +3753,20 @@ class MainWindow(QMainWindow):
         self.url_play_btn.clicked.connect(self.on_url_play)
         url_lay.addWidget(self.url_input, 1)
         url_lay.addWidget(self.url_play_btn, 0)
+        # ⬇ 動画を保存: nico-playerと同じく上部バー、URL枠の右・
+        # 設定（歯車）の左にアイコンだけで置く（保存中は無効化＋%表示）
+        self.save_btn = _icon_button(
+            "動画を保存（画質上限設定と同じ画質）", 36, 20)
+        self.save_btn.setFixedHeight(30)
+        # 保存中の「99%」が幅36に収まるよう文字は小さめにしておく
+        self.save_btn.setStyleSheet("font-size: 11px;")
+        self.save_btn.clicked.connect(self.download_video)
         self.settings_btn = _icon_button("設定を開く", 34, 20)
         self.settings_btn.setFixedHeight(30)
         self.settings_btn.clicked.connect(
             lambda: SettingsDialog(self).exec())
         top.addWidget(self.url_bar, 1)
+        top.addWidget(self.save_btn)
         top.addWidget(self.settings_btn)
 
         self.splitter = QSplitter(Qt.Horizontal)
@@ -3148,6 +3949,7 @@ class MainWindow(QMainWindow):
         self._pos_save_counter = 0
 
         self.audio_error_403.connect(self.on_audio_error_403)
+        self.download_progress.connect(self._on_download_progress)
         # 初回クリック時の待ちを減らすため、yt-dlp の import を裏で先に済ませる
         threading.Thread(target=_preload_yt_dlp, daemon=True).start()
         QTimer.singleShot(0, self.init_player)
@@ -3311,9 +4113,89 @@ class MainWindow(QMainWindow):
             os.remove(ACCOUNT_PATH)
 
     def premium_state(self):
+        # PremiumはGoogleアカウント単位。ブランド選択では変えない
         detected = (self.account or {}).get("premium")
         return yt_core.effective_premium(
             detected, self.settings.get("premium_override", "auto"))
+
+    def _brand_account_id(self):
+        """現在選択中のブランドID（未ログイン時は空）。
+
+        各取得の開始時点でスナップショットして渡す。切り替え
+        前に発行されたcontinuation等へ新しいIDを混ぜないため。
+        """
+        if not self.logged_in:
+            return ""
+        return yt_core.normalize_brand_account_id(
+            self.settings.get("brand_account_id"))
+
+    def brand_account_choices(self):
+        """設定UIへ出す選択肢。単一チャンネルでは空（出さない）。"""
+        if not self.logged_in:
+            return []
+        return yt_core.brand_account_choices(
+            (self.account or {}).get("accounts"))
+
+    def set_brand_account(self, brand_account_id):
+        """ブランドアカウント選択を保存し、関係する表示を取り直す。
+
+        Cookie・ログイン自体は変えない。ホーム／登録／リスト／
+        Music（_update_login_uiがリセット）／ライブチャット入口
+        （投稿用paramsが旧チャンネルのものになるため）／
+        高評価・登録状態を取り直す。再生中の動画・yt-dlp/SABR
+        経路は止めない（対象外）。
+        """
+        brand_id = yt_core.normalize_brand_account_id(brand_account_id)
+        choices = self.brand_account_choices()
+        selected = next(
+            (c for c in choices
+             if c.get("brand_account_id") == brand_id), None)
+        if selected is None or brand_id == self._brand_account_id():
+            return False
+        self.update_setting("brand_account_id", brand_id)
+        account = dict(self.account or {})
+        account["name"] = selected.get("name") or account.get("name")
+        account["handle"] = selected.get("handle") or ""
+        account["brand_account_id"] = brand_id
+        self.account = account
+        self._save_account_cache()
+        self.watch_later_ids = set()
+        self._shown_playlist_id = None
+        self.panel.playlist_videos_list.clear()
+        self.panel.playlist_videos_label.setText("")
+        self._liked = None
+        self._subscribed = None
+        self._refresh_detail_buttons()
+        self._update_login_ui()
+        self._load_watch_later_ids()
+        self.load_home(self.panel.home_shorts_mode)
+        if self.panel.lists_page.isVisible():
+            self.load_my_playlists()
+        if self.panel.channels_page.isVisible():
+            self.load_subscriptions_feed()
+        video_id = (self.current_info or {}).get("id")
+        if video_id:
+            cookies = dict(self.cookies)
+            snapshot = brand_id
+
+            def state_done(state):
+                if (self.current_info or {}).get("id") != video_id:
+                    return
+                if snapshot != self._brand_account_id():
+                    return
+                self._liked = state.get("liked")
+                self._subscribed = state.get("subscribed")
+                self._refresh_detail_buttons()
+
+            self.run_worker(
+                lambda: fetch_video_state(
+                    cookies, video_id, brand_account_id=snapshot),
+                state_done, lambda _msg: None)
+        # 投稿名義・投稿用params等を新チャンネルで取り直す
+        self._restart_identity_bound_views()
+        self.status_label.setText(
+            f"チャンネルを「{account['name']}」に切り替えました。")
+        return True
 
     def login_summary_text(self):
         if self.login_expired:
@@ -3332,13 +4214,20 @@ class MainWindow(QMainWindow):
 
     def _update_login_ui(self):
         # ログイン状態でMusicホーム／ライブラリの中身が変わるため取り直す
-        self._music_home_loaded = False
+        # （続き読み込みのトークンも古い状態のものなので捨てる）
+        home_was_active = getattr(self, "_music_home_loaded", False) \
+            or getattr(self, "_music_home_loading", False)
+        self._reset_music_home_state()
         self._music_library_section = None
         for btn in self.panel.music_library_buttons.values():
             btn.setChecked(False)
         self.panel.music_library_list.clear()
         self.panel.music_library_status.setText(
             yt_core.music_library_status_text(self.logged_in))
+        if home_was_active and getattr(self, "music_mode", False):
+            # 表示中／取得中だったホームは新しい状態で取り直す
+            # （捨てた応答の代わりが来ず「取得中」で止まるのを避ける）
+            self.load_music_home()
         if self.logged_in and self.music_mode \
                 and self.panel.music_tabs.currentIndex() == 3:
             self.load_music_library("liked")
@@ -3434,6 +4323,9 @@ class MainWindow(QMainWindow):
         self.logged_in = False
         self.login_expired = False
         self.account = None
+        # 別アカウントで入り直したときに前任者の選択を送らない
+        if self.settings.get("brand_account_id"):
+            self.update_setting("brand_account_id", "")
         self.watch_later_ids = set()
         for path in (COOKIES_PATH, ACCOUNT_PATH):
             try:
@@ -3461,14 +4353,30 @@ class MainWindow(QMainWindow):
         if not self.logged_in:
             return
         cookies = dict(self.cookies)
+        saved_brand_id = self._brand_account_id()
 
         def done(account):
             self.account = account
+            # 一覧が確定していて保存選択が無効だった場合は
+            # 設定も既定へ戻し、旧IDで取った表示を取り直す
+            selection_cleared = bool(
+                account.get("accounts_known")
+                and saved_brand_id
+                and not account.get("brand_account_id"))
+            if account.get("accounts_known"):
+                effective = yt_core.normalize_brand_account_id(
+                    account.get("brand_account_id"))
+                if effective != saved_brand_id:
+                    self.update_setting("brand_account_id", effective)
             self._save_account_cache()
             self._update_login_ui()
             self._load_watch_later_ids()
+            if selection_cleared:
+                self.load_home(self.panel.home_shorts_mode)
+                self._restart_identity_bound_views()
 
-        self.run_worker(lambda: fetch_account(cookies), done,
+        self.run_worker(
+            lambda: fetch_account(cookies, saved_brand_id), done,
                         lambda msg: self._handle_innertube_error(
                             msg, "アカウント情報の取得"))
 
@@ -3476,8 +4384,10 @@ class MainWindow(QMainWindow):
         if not self.logged_in:
             return
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
         self.run_worker(
-            lambda: fetch_playlist_videos(cookies, "WL"),
+            lambda: fetch_playlist_videos(
+                cookies, "WL", brand_account_id=brand_id),
             lambda entries: setattr(
                 self, "watch_later_ids",
                 {e["id"] for e in entries}),
@@ -3526,11 +4436,16 @@ class MainWindow(QMainWindow):
             ("fwd10_btn", "forward10", 22), ("next_btn", "next", 20),
             ("fs_btn", "fullscreen", 20), ("url_play_btn", "url_play", 18),
             ("settings_btn", "settings", 20),
+            ("save_btn", "download", 20),
         )
         for attr, name, size in specs:
             btn = getattr(self, attr, None)
-            if btn is not None:
-                btn.setIcon(yt_icons.make_icon(name, color, size))
+            if btn is None:
+                continue
+            # 保存中は%表示を優先し、アイコンで上書きしない
+            if attr == "save_btn" and getattr(self, "_downloading", False):
+                continue
+            btn.setIcon(yt_icons.make_icon(name, color, size))
         panel = getattr(self, "panel", None)
         vol_icon = getattr(panel, "vol_icon", None)
         if vol_icon is not None:
@@ -3641,6 +4556,9 @@ class MainWindow(QMainWindow):
         if panel is not None and hasattr(panel, "chat_list"):
             panel.chat_list.doItemsLayout()
             panel.chat_list.viewport().update()
+            panel.refresh_chat_banner()
+        # リスト行の色もテーマで変わる
+        self._refresh_video_row_views()
         if panel is not None and hasattr(panel, "refresh_description"):
             panel.refresh_description()
 
@@ -3782,23 +4700,68 @@ class MainWindow(QMainWindow):
             self.splitter.widget(1).setParent(None)
             self.panel.detached = True
             self.panel.detach_btn.setText("戻す")
+            self.panel.magnet_btn.setVisible(True)
             # ウィンドウとして扱わないとタイトルバーが無く、
             # 画面上部に張り付いて動かせなくなる
             self.panel.setWindowFlags(Qt.Window)
             self.panel.setWindowTitle("右パネル（分離中）")
             self.panel.resize(420, 720)
-            geo = self.geometry()
-            self.panel.move(geo.x() + 80, geo.y() + 80)
+            # 追従ONなら最初からメインの右横に吸着させる（nico式）。
+            # OFFなら従来どおり少しずらした位置へ自由配置で出す。
+            if not self._sync_detached_panel():
+                geo = self.geometry()
+                self.panel.move(geo.x() + 80, geo.y() + 80)
             self.panel.show()
             self.panel.raise_()
             self.panel.activateWindow()
         else:
             self.panel.detached = False
             self.panel.detach_btn.setText("分離")
+            self.panel.magnet_btn.setVisible(False)
             self.panel.setWindowFlags(Qt.Widget)
             self.splitter.addWidget(self.panel)
             self.splitter.setSizes([860, 400])
             self.panel.show()
+
+    def on_panel_magnet_toggled(self, checked):
+        """追従トグル（分離中のみ表示）。状態は設定に保存する。"""
+        self.update_setting("panel_magnet", bool(checked))
+        if checked:
+            # ONにした瞬間にメインの右横へ吸着させる（nico式）。
+            # OFFにしたときはその場のまま自由配置になる。
+            self._sync_detached_panel()
+
+    def _sync_detached_panel(self):
+        """追従ONの分離パネルをメインウィンドウの右横へ吸着させる。
+
+        吸着させたらTrue。合体中・追従OFF・全画面中・最小化中は
+        パネルに触らずFalse（自由配置／その場に残す。全画面を
+        抜けたときの移動・リサイズで吸着し直す）。
+        """
+        panel = getattr(self, "panel", None)
+        if panel is None:
+            return False
+        if not yt_core.panel_magnet_should_sync(
+                panel.detached, panel.magnet_btn.isChecked(),
+                fullscreen=bool(getattr(self, "_fullscreen", False)),
+                minimized=self.isMinimized()):
+            return False
+        geo = self.geometry()
+        x, y, w, h = yt_core.detached_panel_geometry(
+            geo.x(), geo.y(), geo.width(), geo.height(), panel.width())
+        if panel.pos().x() != x or panel.pos().y() != y:
+            panel.move(x, y)
+        if panel.width() != w or panel.height() != h:
+            panel.resize(w, h)
+        return True
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._sync_detached_panel()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_detached_panel()
 
     # ---- 再生
     def on_url_play(self):
@@ -3809,6 +4772,111 @@ class MainWindow(QMainWindow):
             self._refresh_queue_ui()
             self.play_entry({"url": url, "id": yt_core.video_id_from_url(url),
                              "is_shorts": yt_core.is_shorts_url(url)})
+
+    # ---- 動画の保存（nico-playerの⬇ボタン式） ----
+    def _set_downloading(self, downloading):
+        """上部バーの保存ボタンを保存中 / 通常に切り替える。"""
+        self._downloading = bool(downloading)
+        if downloading:
+            self._download_status_before = self.status_label.text()
+            self.save_btn.setEnabled(False)
+            self.save_btn.setIcon(QIcon())
+            self.save_btn.setText("…")
+            self.save_btn.setToolTip("保存中です（完了すると通知します）")
+            self.status_label.setText("保存の準備中…")
+        else:
+            self.save_btn.setEnabled(True)
+            self.save_btn.setText("")
+            self.save_btn.setToolTip(
+                "動画を保存（画質上限設定と同じ画質）")
+            self._apply_button_icons()
+            # 進捗表示のままなら、保存前の状態表示へ戻す
+            # （保存中に別の動画へ切り替わっていたら触らない）
+            current = self.status_label.text()
+            if current.startswith(("保存", "結合中", "広告待ち")):
+                self.status_label.setText(
+                    self._download_status_before or "")
+            self._download_status_before = None
+
+    def _on_download_progress(self, text):
+        """保存ワーカーからの進捗（%数字 or 状態文）を表示する。"""
+        if not self._downloading:
+            return
+        if text.isdigit():
+            self.save_btn.setText(f"{text}%")
+            self.save_btn.setToolTip(f"保存中です（{text}%）")
+            self.status_label.setText(f"保存中… {text}%")
+        else:
+            self.status_label.setText(text)
+
+    def download_video(self):
+        """再生中（またはURL枠に貼った）動画を downloads へ保存する。
+
+        画質は再生の画質上限設定と同じ。ffmpeg があれば映像+音声を
+        結合して上限画質で保存し、無ければ結合が必要な旨と取得手順を
+        表示した上で、結合不要な一体型形式（低画質）での保存も選べる。
+        """
+        if self._downloading:
+            return
+        url = yt_core.download_target_url(
+            self.url_input.text(), self._url_edited,
+            current_entry=self.current_entry,
+            current_info=self.current_info)
+        if not url:
+            self.notice(
+                "保存できる動画がありません。\n"
+                "動画を再生するか、URL枠に動画のURLを貼ってから"
+                "押してください。")
+            return
+        if (not self._url_edited and self.current_info
+                and self.current_info.get("is_live")):
+            self.notice(
+                "ライブ配信中は保存できません。\n"
+                "アーカイブになってからお試しください。")
+            return
+        quality_cap = yt_core.normalize_quality_cap(
+            self.settings.get("quality_cap", 1080))
+        codec_pref = self.settings.get("codec_pref", "vp9")
+        ffmpeg_path = find_ffmpeg()
+        merge = ffmpeg_path is not None
+        if not merge:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("ffmpegが見つかりません")
+            box.setText(yt_core.ffmpeg_missing_message(quality_cap))
+            combined_btn = box.addButton(
+                "一体型形式で保存", QMessageBox.AcceptRole)
+            box.addButton("やめる", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is not combined_btn:
+                return
+        use_ad = yt_core.should_use_ad_context(
+            self.logged_in, self.premium_state(),
+            self.settings.get("premium_override", "auto"))
+        cookiefile = COOKIES_PATH if self.logged_in else None
+        pot_enabled = bool(self.settings.get("pot_enabled", False))
+        self._set_downloading(True)
+
+        def on_done(saved_path):
+            self._set_downloading(False)
+            QMessageBox.information(
+                self, "保存完了",
+                f"動画を保存しました。\n{saved_path}")
+
+        def on_failed(message):
+            self._set_downloading(False)
+            QMessageBox.warning(
+                self, "保存エラー",
+                yt_core.download_failure_text(message, quality_cap))
+
+        self.run_worker(
+            lambda: download_video_file(
+                url, merge=merge, ffmpeg_path=ffmpeg_path,
+                quality_cap=quality_cap, codec_pref=codec_pref,
+                cookiefile=cookiefile, use_ad_context=use_ad,
+                pot_enabled=pot_enabled,
+                progress=self.download_progress.emit),
+            on_done, on_failed)
 
     def play_entry(self, entry, resume=False):
         if not entry:
@@ -3832,6 +4900,7 @@ class MainWindow(QMainWindow):
         token = self._play_token
         self._waiting_playback = False
         self.current_entry = entry
+        self._url_edited = False
         self._current_is_music = entry.get("kind") in ("song", "video") \
             or bool(entry.get("browse_id")) and bool(entry.get("video_id"))
         if self._current_is_music:
@@ -3840,6 +4909,7 @@ class MainWindow(QMainWindow):
             self._show_artwork = False
         self._apply_artwork_visibility()
         self._refresh_queue_ui()
+        self._refresh_video_row_views()  # 各リストの再生中表示を移す
         # 一覧・履歴が知っている尺を先に押さえる（総時間表示用）
         self._known_duration = float(entry.get("duration") or 0)
         if entry.get("id"):
@@ -4047,7 +5117,7 @@ class MainWindow(QMainWindow):
             deno, relay_dir, video_id, COOKIES_PATH,
             quality_cap=int(self.settings.get("quality_cap", 1080)),
             start_seconds=start)
-        relay = SabrRelay(command)
+        relay = SabrRelay(command, env=yt_core.sabr_deno_env(relay_dir))
         ready = relay.start()
         return relay, ready
 
@@ -4209,6 +5279,7 @@ class MainWindow(QMainWindow):
             if entries:
                 info = entries[0]
         self.current_info = info
+        self._refresh_video_row_views()  # URL再生等でも再生中表示を合わせる
         if info.get("duration"):
             self._known_duration = max(
                 self._known_duration, float(info["duration"]))
@@ -4489,6 +5560,7 @@ class MainWindow(QMainWindow):
         self._refresh_detail_buttons()
         if self.logged_in and info.get("id"):
             cookies = dict(self.cookies)
+            brand_id = self._brand_account_id()
             video_id = info["id"]
 
             def state_done(state):
@@ -4499,11 +5571,15 @@ class MainWindow(QMainWindow):
                 self._refresh_detail_buttons()
 
             self.run_worker(
-                lambda: fetch_video_state(cookies, video_id), state_done,
+                lambda: fetch_video_state(
+                    cookies, video_id,
+                    brand_account_id=brand_id), state_done,
                 lambda _msg: None)
             # 再生履歴の報告（取れた場合だけ。失敗しても再生は止めない）
             self.run_worker(
-                lambda: report_playback(cookies, video_id),
+                lambda: report_playback(
+                    cookies, video_id,
+                    brand_account_id=brand_id),
                 lambda _ok: None, lambda _msg: None)
 
     def _apply_subtitle_controls(self):
@@ -4807,6 +5883,7 @@ class MainWindow(QMainWindow):
         else:
             self.panel.comment_more_btn.setEnabled(False)
         cookies = dict(self.cookies) if self.logged_in else {}
+        brand_id = self._brand_account_id()
 
         def done(result):
             if self._comment_video_id != video_id:
@@ -4846,7 +5923,9 @@ class MainWindow(QMainWindow):
             self.panel.comment_more_btn.setEnabled(True)
 
         self.run_worker(
-            lambda: fetch_comments(cookies, video_id, continuation),
+            lambda: fetch_comments(
+                cookies, video_id, continuation,
+                brand_account_id=brand_id),
             done, failed)
 
     @staticmethod
@@ -4893,7 +5972,11 @@ class MainWindow(QMainWindow):
         self._chat_failures = 0
         self._chat_cooldown_until = 0.0
         self._chat_sending = False
+        self._chat_views = []
+        self._chat_view_kind = None
+        self._chat_banner_events = []
         self.panel.clear_chat()
+        self.panel.set_chat_views([], None)
         self.panel.chat_input.clear()
         self.panel.set_detail_chat_mode(mode)
         self._refresh_chat_input()
@@ -4904,6 +5987,7 @@ class MainWindow(QMainWindow):
             return
         generation = self._chat_generation
         cookies = dict(self.cookies) if self.logged_in else {}
+        brand_id = self._brand_account_id()
         self.panel.chat_status.setText("チャットを取得中…")
 
         def done(entry):
@@ -4934,14 +6018,82 @@ class MainWindow(QMainWindow):
             self._refresh_chat_input()
 
         self.run_worker(
-            lambda: fetch_live_chat_entry(cookies, video_id),
+            lambda: fetch_live_chat_entry(
+                cookies, video_id, brand_account_id=brand_id),
             done, failed)
 
+    def _chat_status_text(self):
+        base = ("ライブチャット" if self._chat_mode == "live"
+                else "チャットリプレイ")
+        label = yt_core.chat_view_label(self._chat_view_kind)
+        if label and len(self._chat_views) >= 2:
+            return f"{base}（{label}）"
+        return base
+
+    def _refresh_chat_banner(self, position=None):
+        """再生位置時点で有効な固定バナーを出す（無ければ消す）。
+
+        表示時刻はメッセージと同じく少し先読みする
+        （ライブ5秒／リプレイ2秒）ので、固定された瞬間に
+        本文の流れとそろって出る。
+        """
+        if position is None:
+            position = self._position()
+        ahead = 5.0 if self._chat_mode == "live" else 2.0
+        active = yt_core.banners_at(
+            self._chat_banner_events, position + ahead)
+        # 公式は固定1件まで。複数残っていたら最後の1件を出す
+        self.panel.set_chat_banner(active[-1] if active else None)
+
+    def _record_chat_banners(self, result, live):
+        """応答の固定バナー追加／解除を履歴へ記録する。"""
+        events = []
+        for banner in result.get("banners") or []:
+            offset = banner.get("offset")
+            if offset is None and live:
+                # 受信時点のライブ端を固定された時刻として覚える
+                # （DVR巻き戻しでその時点より前では出さない）
+                offset = max(self._duration(), self._position())
+            events.append({"type": "add", "banner": banner,
+                           "offset": offset})
+        for removed in result.get("removed_banners") or []:
+            offset = removed.get("offset")
+            if offset is None and live:
+                offset = max(self._duration(), self._position())
+            events.append({"type": "remove",
+                           "action_id": removed.get("action_id"),
+                           "offset": offset})
+        if events:
+            self._chat_banner_events = yt_core.merge_banner_events(
+                self._chat_banner_events, events)
+
     def _begin_chat_with_entry(self, entry):
-        self._chat_initial_continuation = entry.get("continuation")
-        self._chat_continuation = entry.get("continuation")
+        views = entry.get("views") or []
+        if views:
+            self._chat_views = views
+        # ログイン後の取り直し等で入口を取り直しても、
+        # ユーザーが選んだ表示（トップ／すべて）は保つ
+        preferred = self._chat_view_kind
+        token = yt_core.chat_view_continuation(views, preferred) \
+            if preferred else None
+        if token:
+            self._chat_view_kind = preferred
+        else:
+            token = entry.get("continuation")
+            self._chat_view_kind = yt_core.selected_chat_view(views)
+        self.panel.set_chat_views(self._chat_views, self._chat_view_kind)
+        self._chat_initial_continuation = token
+        self._chat_continuation = token
         self._chat_send_params = entry.get("send_params")
         self._chat_notice = entry.get("notice") or ""
+        # 入口時点で固定されている分（開始時刻不明なので
+        # offsetなし＝最初から有効として記録する）。リプレイでは
+        # 開始時刻が分からない入口バナーを全編に出さず、
+        # リプレイ応答の追加／解除で追う
+        if self._chat_mode == "live":
+            self._record_chat_banners(
+                {"banners": entry.get("banners") or []}, live=False)
+        self._refresh_chat_banner()
         self._refresh_chat_input()
         if self._chat_mode == "replay":
             # 続きから再生の位置がまだmpvへ反映されていない場合がある
@@ -4971,6 +6123,7 @@ class MainWindow(QMainWindow):
         self._chat_poll_inflight = True
         continuation = self._chat_continuation
         cookies = dict(self.cookies) if self.logged_in else {}
+        brand_id = self._brand_account_id()
 
         def done(result):
             self._chat_poll_inflight = False
@@ -4999,7 +6152,9 @@ class MainWindow(QMainWindow):
             self._schedule_chat_poll(delay)
 
         self.run_worker(
-            lambda: fetch_live_chat(cookies, continuation),
+            lambda: fetch_live_chat(
+                cookies, continuation,
+                brand_account_id=brand_id),
             done, failed)
 
     def _fetch_replay_page(self, position, seek=False):
@@ -5019,6 +6174,7 @@ class MainWindow(QMainWindow):
         generation = self._chat_generation
         self._chat_replay_inflight = True
         cookies = dict(self.cookies) if self.logged_in else {}
+        brand_id = self._brand_account_id()
         offset_ms = int(max(0.0, position) * 1000)
 
         def done(result):
@@ -5047,7 +6203,8 @@ class MainWindow(QMainWindow):
         self.run_worker(
             lambda: fetch_live_chat(
                 cookies, continuation, replay=True,
-                player_offset_ms=offset_ms),
+                player_offset_ms=offset_ms,
+                brand_account_id=brand_id),
             done, failed)
 
     def _apply_chat_result(self, result, live):
@@ -5055,6 +6212,16 @@ class MainWindow(QMainWindow):
             self._chat_send_params = result["send_params"]
         if result.get("notice"):
             self._chat_notice = result["notice"]
+        if result.get("views"):
+            # 切り替え直後の応答で選択肢（トークン）が更新される。
+            # 現在の表示種別はユーザーの選択を正とする
+            self._chat_views = result["views"]
+            if self._chat_view_kind is None:
+                self._chat_view_kind = yt_core.selected_chat_view(
+                    self._chat_views)
+            self.panel.set_chat_views(
+                self._chat_views, self._chat_view_kind)
+        self._record_chat_banners(result, live=live)
         self.panel.remove_chat_items(
             result.get("removed_ids"), result.get("removed_author_ids"))
         if result.get("removed_ids") or result.get("removed_author_ids"):
@@ -5087,11 +6254,9 @@ class MainWindow(QMainWindow):
         if len(self._chat_history) > 2000:
             self._chat_history = self._chat_history[-2000:]
         self._chat_pending.extend(new_messages)
-        if self._chat_mode == "live":
-            self.panel.chat_status.setText("ライブチャット")
-        else:
-            self.panel.chat_status.setText("チャットリプレイ")
+        self.panel.chat_status.setText(self._chat_status_text())
         self._refresh_chat_input()
+        self._refresh_chat_banner()
         self._release_pending_chat(self._position())
 
     def _release_pending_chat(self, position):
@@ -5117,9 +6282,9 @@ class MainWindow(QMainWindow):
                  or m["offset"] <= position + 2.0]
         self.panel.append_chat_items(
             [self._chat_item(m) for m in shown[-500:]])
-        self.panel.chat_status.setText(
-            "ライブチャット" if self._chat_mode == "live"
-            else "チャットリプレイ")
+        self.panel.chat_status.setText(self._chat_status_text())
+        # 固定バナーもその時点の状態へ戻す
+        self._refresh_chat_banner(position)
         self._refresh_chat_input()
 
     @staticmethod
@@ -5133,6 +6298,10 @@ class MainWindow(QMainWindow):
         if self._chat_mode is None or self._closing:
             return
         self._release_pending_chat(position)
+        # DVR遅延待ちの固定バナーを、再生位置が追いついたら出す
+        # （同じ内容ならパネル側で描き直さない）
+        if self._chat_banner_events:
+            self._refresh_chat_banner(position)
         if self._chat_mode == "replay" \
                 and not self._chat_replay_exhausted \
                 and not self._chat_replay_inflight:
@@ -5154,16 +6323,64 @@ class MainWindow(QMainWindow):
             if known and min(known) - 5.0 <= target_pos <= max(known):
                 self._rebuild_chat_at(target_pos)
             else:
-                # 保持範囲外は位置指定で取り直す
+                # 保持範囲外は位置指定で取り直す。固定バナーの履歴は
+                # 残し、その時点の状態を先に出す（取り直し応答に
+                # 追加／解除があればそちらで更新される）
                 self._chat_history = []
                 self._chat_pending = []
                 self._chat_seen_ids = set()
                 self.panel.clear_chat()
+                self._refresh_chat_banner(target_pos)
                 self._fetch_replay_page(target_pos, seek=True)
         else:
             # ライブDVR: 保持している履歴の範囲なら表示を戻す。
             # ライブ端へ戻る場合は遅延待ちを全部出す。
             self._rebuild_chat_at(target_pos)
+
+    def on_chat_view_changed(self, kind):
+        """トップチャット／すべてのチャット切り替え。
+
+        公式と同じく、選択肢の reload continuation で読み直す。
+        表示中のメッセージは入れ替えるが、投稿用params・低速モード
+        の待ち・固定バナーの履歴はそのまま保つ。
+        """
+        if self._chat_mode is None or not kind \
+                or kind == self._chat_view_kind:
+            self.panel.set_chat_views(
+                self._chat_views, self._chat_view_kind)
+            return
+        token = yt_core.chat_view_continuation(self._chat_views, kind)
+        if not token:
+            self.panel.set_chat_views(
+                self._chat_views, self._chat_view_kind)
+            return
+        # 旧表示の取得中応答・ポーリングを捨てる
+        self._chat_generation += 1
+        self._chat_poll_timer.stop()
+        self._chat_poll_inflight = False
+        self._chat_replay_inflight = False
+        self._chat_view_kind = kind
+        self._chat_initial_continuation = token
+        self._chat_continuation = token
+        self._chat_seek_continuation = None
+        self._chat_history = []
+        self._chat_pending = []
+        self._chat_seen_ids = set()
+        self._chat_failures = 0
+        self._chat_replay_exhausted = False
+        self._chat_replay_retry_after = 0.0
+        self.panel.clear_chat()
+        self.panel.set_chat_views(self._chat_views, kind)
+        self._refresh_chat_banner()
+        self.panel.chat_status.setText(
+            f"{yt_core.chat_view_label(kind)}に切り替え中…")
+        self._refresh_chat_input()
+        if self._chat_mode == "replay":
+            # 現在位置から取り直す（seek用トークンは捨てたので
+            # 切り替え先の入口トークン＋位置指定になる）
+            self._fetch_replay_page(self._position(), seek=True)
+        else:
+            self._poll_live_chat()
 
     def _maybe_restart_chat_after_login(self):
         """未ログインで始めたライブチャットは、ログイン後に取り直す。
@@ -5175,6 +6392,21 @@ class MainWindow(QMainWindow):
                 and self._chat_video_id \
                 and not self._chat_send_params:
             self._start_live_chat(self._chat_video_id)
+
+    def _restart_identity_bound_views(self):
+        """ブランド切替後、旧チャンネルのトークンを持つ表示を取り直す。
+
+        ライブチャットは投稿用params・continuation・表示済み分を
+        捨てて入口から取り直す（旧paramsのまま新IDで投稿しない
+        ため）。通常コメントも継続トークンを捨てて読み直す。
+        """
+        if self._chat_video_id and self._chat_mode:
+            video_id = self._chat_video_id
+            mode = self._chat_mode
+            self._reset_chat(video_id, mode)
+            self._start_live_chat(video_id)
+        if self._comment_video_id and self._chat_mode != "live":
+            self._load_comments(self._comment_video_id)
 
     def _refresh_chat_input(self):
         if not hasattr(self, "panel"):
@@ -5204,6 +6436,7 @@ class MainWindow(QMainWindow):
         generation = self._chat_generation
         params = self._chat_send_params
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
         self._chat_sending = True
         self._refresh_chat_input()
 
@@ -5235,7 +6468,9 @@ class MainWindow(QMainWindow):
                 "可能性があります。")
 
         self.run_worker(
-            lambda: send_live_chat(cookies, params, text), done, failed)
+            lambda: send_live_chat(
+                cookies, params, text,
+                brand_account_id=brand_id), done, failed)
 
     def toggle_pause(self):
         if self.player is None or self._waiting_playback:
@@ -5805,7 +7040,12 @@ class MainWindow(QMainWindow):
     # ---- Musicモード
     def set_music_mode(self, on):
         """右パネル全体をMusic／動画で切り替える。再生は止めない。"""
-        self.music_mode = bool(on)
+        on = bool(on)
+        if not on and self.music_mode:
+            # Musicを離れたらホームの続き読み込み状態をリセットする
+            # （戻ったときに初回ページから取り直す。取得中の応答も捨てる）
+            self._reset_music_home_state(clear_list=True)
+        self.music_mode = on
         if on and self.panel.subtitle_list_mode:
             # 字幕一覧とMusicは排他。字幕一覧を閉じてから切り替える
             self.set_subtitle_list_mode(False)
@@ -5826,9 +7066,16 @@ class MainWindow(QMainWindow):
         return dict(self.cookies) if self.logged_in else None
 
     def _fill_music_list(self, list_widget, entries, shelf_headers=False):
-        list_widget.setIconSize(QSize(THUMB_W, THUMB_H))
         list_widget.clear()
-        last_shelf = None
+        return self._append_music_items(
+            list_widget, entries, shelf_headers=shelf_headers)
+
+    def _append_music_items(self, list_widget, entries,
+                            shelf_headers=False, last_shelf=None):
+        """entriesをリスト末尾へ足し、最後の棚見出しを返す。
+
+        続き読み込みで前ページと同じ棚が続く場合は見出しを繰り返さない。
+        """
         for entry in entries:
             if shelf_headers and entry.get("shelf") \
                     and entry["shelf"] != last_shelf:
@@ -5842,10 +7089,13 @@ class MainWindow(QMainWindow):
                 list_widget.addItem(header)
             item = QListWidgetItem(yt_core.music_entry_label(entry))
             item.setData(Qt.UserRole, entry)
+            parts = yt_core.video_row_parts(entry)
+            item.setData(ROW_PARTS_ROLE, parts)
+            item.setToolTip(parts["tooltip"])
             item.setIcon(self.thumb_loader.placeholder())
-            item.setSizeHint(QSize(0, THUMB_H + 4))
             list_widget.addItem(item)
             self.thumb_loader.queue(item, entry)
+        return last_shelf
 
     @staticmethod
     def _list_entries(list_widget):
@@ -5856,24 +7106,154 @@ class MainWindow(QMainWindow):
                 entries.append(entry)
         return entries
 
+    # ---- Musicホーム（続き読み込み付き）
+    def _reset_music_home_state(self, clear_list=False):
+        """ホームの続き読み込み状態を捨てる（取得中の応答も無効化）。"""
+        self._music_home_generation = \
+            getattr(self, "_music_home_generation", 0) + 1
+        self._music_home_loaded = False
+        self._music_home_entries = []
+        self._music_home_continuation = None
+        self._music_home_loading = False
+        self._music_home_last_shelf = None
+        self._music_home_retry_after = 0.0
+        panel = getattr(self, "panel", None)
+        btn = getattr(panel, "music_home_more_btn", None)
+        if btn is not None:
+            btn.setVisible(False)
+            btn.setEnabled(True)
+            btn.setText("もっと見る（続きを読み込む）")
+        if clear_list and panel is not None:
+            panel.music_home_list.clear()
+            panel.music_home_status.setText("Musicホームは未取得です。")
+
+    def _update_music_home_more_btn(self):
+        btn = self.panel.music_home_more_btn
+        btn.setVisible(bool(self._music_home_continuation))
+        btn.setEnabled(not self._music_home_loading)
+        btn.setText("続きを取得中…" if self._music_home_loading
+                    else "もっと見る（続きを読み込む）")
+
     def load_music_home(self):
+        """初回ページを取り直す（再読み込みでも続き状態はリセット）。"""
+        self._reset_music_home_state()
+        generation = self._music_home_generation
         self._music_home_loaded = True
+        self._music_home_loading = True
         self.panel.music_home_status.setText("Musicホームを取得中…")
         cookies = self._music_cookies()
+        brand_id = self._brand_account_id()
 
-        def done(entries):
-            self._fill_music_list(
-                self.panel.music_home_list, entries, shelf_headers=True)
+        def done(page):
+            if generation != self._music_home_generation:
+                return
+            self._music_home_loading = False
+            self._music_home_entries = list(page["items"])
+            self._music_home_continuation = page["continuation"]
+            self._music_home_last_shelf = self._fill_music_list(
+                self.panel.music_home_list, self._music_home_entries,
+                shelf_headers=True)
             self.panel.music_home_status.setText(
-                f"おすすめ: {len(entries)}件" if entries else
-                "Musicホームを取得できませんでした（空の応答）。")
+                yt_core.music_home_status_text(
+                    len(self._music_home_entries),
+                    bool(self._music_home_continuation)))
+            self._update_music_home_more_btn()
 
         def failed(msg):
+            if generation != self._music_home_generation:
+                return
+            self._music_home_loading = False
             self._music_home_loaded = False
+            self._music_home_continuation = None
             self.panel.music_home_status.setText(
                 f"Musicホームの取得に失敗しました。\n{msg}")
+            self._update_music_home_more_btn()
 
-        self.run_worker(lambda: fetch_music_home(cookies), done, failed)
+        self.run_worker(
+            lambda: fetch_music_home(
+                cookies, brand_account_id=brand_id), done, failed)
+
+    def load_more_music_home(self):
+        """continuationで続きページを取得して末尾へ足す。
+
+        失敗したらトークンを残し、「もっと見る」で再試行できる。
+        """
+        token = self._music_home_continuation
+        if not token or self._music_home_loading or not self.music_mode:
+            return
+        generation = self._music_home_generation
+        self._music_home_loading = True
+        self.panel.music_home_status.setText(
+            f"おすすめ: {len(self._music_home_entries)}件"
+            "（続きを取得中…）")
+        self._update_music_home_more_btn()
+        cookies = self._music_cookies()
+        brand_id = self._brand_account_id()
+
+        def done(page):
+            if generation != self._music_home_generation:
+                return
+            self._music_home_loading = False
+            fresh = yt_core.new_music_entries(
+                self._music_home_entries, page["items"])
+            self._music_home_entries.extend(fresh)
+            self._music_home_last_shelf = self._append_music_items(
+                self.panel.music_home_list, fresh, shelf_headers=True,
+                last_shelf=self._music_home_last_shelf)
+            self._music_home_continuation = \
+                yt_core.next_music_home_continuation(
+                    token, page["continuation"])
+            self.panel.music_home_status.setText(
+                yt_core.music_home_status_text(
+                    len(self._music_home_entries),
+                    bool(self._music_home_continuation),
+                    added=len(fresh)))
+            self._update_music_home_more_btn()
+            if fresh and self._music_home_continuation:
+                # 追加後もまだ末尾近くなら続けて取る
+                # （レイアウト更新後にスクロール位置で判定する）
+                QTimer.singleShot(
+                    0, lambda: generation
+                    == self._music_home_generation
+                    and self._maybe_load_more_music_home())
+
+        def failed(msg):
+            if generation != self._music_home_generation:
+                return
+            self._music_home_loading = False
+            # トークンは残す。「もっと見る」で即再試行でき、スクロール
+            # での自動再試行は少し待ってから（失敗の連打防止）
+            self._music_home_retry_after = time.monotonic() + 5.0
+            self.panel.music_home_status.setText(
+                f"おすすめ: {len(self._music_home_entries)}件\n"
+                f"続きの取得に失敗しました。"
+                f"「もっと見る」で再試行できます。\n{msg}")
+            self._update_music_home_more_btn()
+
+        self.run_worker(
+            lambda: fetch_music_home(
+                cookies, continuation=token,
+                brand_account_id=brand_id),
+            done, failed)
+
+    def on_music_home_scrolled(self, value):
+        self._maybe_load_more_music_home(value)
+
+    def _maybe_load_more_music_home(self, value=None):
+        """末尾近くまでスクロールしていたら続きを自動取得する。"""
+        if not getattr(self, "music_mode", False):
+            return
+        bar = self.panel.music_home_list.verticalScrollBar()
+        if value is None:
+            value = bar.value()
+        if yt_core.music_home_should_load_more(
+                value, bar.maximum(), bar.pageStep(),
+                bool(getattr(self, "_music_home_continuation", None)),
+                getattr(self, "_music_home_loading", False),
+                now=time.monotonic(),
+                retry_after=getattr(
+                    self, "_music_home_retry_after", 0.0)):
+            self.load_more_music_home()
 
     def on_panel_search(self):
         """常設検索バーからの検索。モードで検索先を切り替える。"""
@@ -5901,6 +7281,7 @@ class MainWindow(QMainWindow):
         filter_key = self.panel.music_search_filter.currentData() or "all"
         self.panel.music_search_status.setText("検索中…")
         cookies = self._music_cookies()
+        brand_id = self._brand_account_id()
 
         def done(result):
             entries, note = result
@@ -5909,7 +7290,9 @@ class MainWindow(QMainWindow):
                 (note + "\n" if note else "") + f"{len(entries)}件")
 
         self.run_worker(
-            lambda: fetch_music_search(cookies, query, filter_key),
+            lambda: fetch_music_search(
+                cookies, query, filter_key,
+                brand_account_id=brand_id),
             done,
             lambda msg: self.panel.music_search_status.setText(
                 f"検索失敗: {msg}"))
@@ -5942,6 +7325,7 @@ class MainWindow(QMainWindow):
             return
         self.panel.music_library_status.setText(f"{label}を取得中…")
         cookies = self._music_cookies()
+        brand_id = self._brand_account_id()
 
         def done(result):
             if self._music_library_section != section:
@@ -5970,7 +7354,9 @@ class MainWindow(QMainWindow):
                 self._mark_expired()
 
         self.run_worker(
-            lambda: fetch_music_library(cookies, section), done, failed)
+            lambda: fetch_music_library(
+                cookies, section, brand_account_id=brand_id),
+            done, failed)
 
     def on_music_item_clicked(self, list_widget, item):
         entry = item.data(Qt.UserRole)
@@ -6000,6 +7386,7 @@ class MainWindow(QMainWindow):
         self.panel.collection_list.clear()
         self.panel.collection_status.setText("取得中…")
         cookies = self._music_cookies()
+        brand_id = self._brand_account_id()
 
         def done(page):
             if getattr(self, "_collection_browse_id", None) != browse_id:
@@ -6023,7 +7410,8 @@ class MainWindow(QMainWindow):
                 f"取得に失敗しました。\n{msg}")
 
         self.run_worker(
-            lambda: fetch_music_collection(cookies, browse_id),
+            lambda: fetch_music_collection(
+                cookies, browse_id, brand_account_id=brand_id),
             done, failed)
 
     def close_music_collection(self):
@@ -6074,12 +7462,16 @@ class MainWindow(QMainWindow):
         for i, entry in enumerate(self.queue_entries):
             label = yt_core.music_entry_label(entry) \
                 if entry.get("kind") else yt_core.entry_label(entry)
-            if i == self.queue_index:
-                label = "▶ " + label
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, entry)
             item.setData(Qt.UserRole + 1, i)
+            parts = yt_core.video_row_parts(entry)
+            item.setData(ROW_PARTS_ROLE, parts)
+            item.setData(ROW_NOW_PLAYING_ROLE, i == self.queue_index)
+            item.setToolTip(parts["tooltip"])
+            item.setIcon(self.thumb_loader.placeholder())
             panel.queue_list.addItem(item)
+            self.thumb_loader.queue(item, entry)
         if self.queue_entries:
             panel.queue_list.setCurrentRow(max(0, self.queue_index))
             panel.queue_status.setText(
@@ -6242,6 +7634,7 @@ class MainWindow(QMainWindow):
         self._lyrics = None
         self.panel.lyrics_status.setText("歌詞を取得中…")
         cookies = self._music_cookies()
+        brand_id = self._brand_account_id()
 
         def done(lyrics):
             if self._lyrics_video_id != video_id:
@@ -6250,7 +7643,8 @@ class MainWindow(QMainWindow):
             self.panel.set_lyrics(lyrics)
 
         self.run_worker(
-            lambda: fetch_music_lyrics(cookies, video_id), done,
+            lambda: fetch_music_lyrics(
+                cookies, video_id, brand_account_id=brand_id), done,
             lambda _msg: done(None))
 
     def on_lyric_clicked(self, item):
@@ -6259,13 +7653,20 @@ class MainWindow(QMainWindow):
             self._seek_to(float(start))
 
     # ---- ホーム / リスト / 登録（公式）
-    def _make_video_item(self, list_widget, entry, label=None):
-        """サムネイル付きの動画リスト行を作る（読み込みは非同期）。"""
-        list_widget.setIconSize(QSize(THUMB_W, THUMB_H))
-        item = QListWidgetItem(label or yt_core.entry_label(entry))
+    def _make_video_item(self, list_widget, entry, extra=""):
+        """サムネイル付きの動画リスト行を作る（読み込みは非同期）。
+
+        extraはメタ行の末尾に足す短い注記（履歴の「○○から」等）。
+        """
+        label = yt_core.entry_label(entry)
+        if extra:
+            label += f"（{extra}）"
+        item = QListWidgetItem(label)
         item.setData(Qt.UserRole, entry)
+        parts = yt_core.video_row_parts(entry, extra=extra)
+        item.setData(ROW_PARTS_ROLE, parts)
+        item.setToolTip(parts["tooltip"])
         item.setIcon(self.thumb_loader.placeholder())
-        item.setSizeHint(QSize(0, THUMB_H + 4))
         list_widget.addItem(item)
         self.thumb_loader.queue(item, entry)
         return item
@@ -6282,6 +7683,7 @@ class MainWindow(QMainWindow):
         kind = "Shortsのおすすめ" if shorts else "おすすめ"
         self.panel.home_status.setText(f"{kind}を取得中…")
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
 
         def done(entries):
             self._fill_video_list(self.panel.home_list, entries)
@@ -6295,7 +7697,10 @@ class MainWindow(QMainWindow):
             if "HTTP 401" in msg or "HTTP 403" in msg:
                 self._mark_expired()
 
-        self.run_worker(lambda: fetch_home(cookies, shorts), done, failed)
+        self.run_worker(
+            lambda: fetch_home(
+                cookies, shorts, brand_account_id=brand_id),
+            done, failed)
 
     def load_my_playlists(self):
         if not self.logged_in:
@@ -6303,6 +7708,7 @@ class MainWindow(QMainWindow):
             return
         self.panel.lists_status.setText("再生リストを取得中…")
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
 
         def done(playlists):
             self.panel.playlists_list.clear()
@@ -6315,18 +7721,21 @@ class MainWindow(QMainWindow):
                 self.panel.playlists_list.addItem(item)
             self.panel.lists_status.setText(
                 f"再生リスト: {len(playlists)}件"
-                "（クリックで中身を表示）")
+                "（クリックで中身を表示、右クリックで削除）")
 
-        self.run_worker(lambda: fetch_my_playlists(cookies), done,
+        self.run_worker(lambda: fetch_my_playlists(
+                cookies, brand_account_id=brand_id), done,
                         lambda msg: self._handle_innertube_error(
                             msg, "再生リストの取得"))
 
     def load_playlist_videos(self, playlist):
         if not playlist or not self.require_login("再生リストの表示"):
             return
+        self._shown_playlist_id = playlist["id"]
         self.panel.playlist_videos_label.setText(
             f"{playlist['title']} を取得中…")
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
         pid = playlist["id"]
 
         def done(entries):
@@ -6336,7 +7745,9 @@ class MainWindow(QMainWindow):
             if pid == "WL":
                 self.watch_later_ids = {e["id"] for e in entries}
 
-        self.run_worker(lambda: fetch_playlist_videos(cookies, pid), done,
+        self.run_worker(
+            lambda: fetch_playlist_videos(
+                cookies, pid, brand_account_id=brand_id), done,
                         lambda msg: self._handle_innertube_error(
                             msg, "再生リストの中身の取得"))
 
@@ -6345,15 +7756,58 @@ class MainWindow(QMainWindow):
             return
         self.panel.feed_label.setText("新着（公式の登録チャンネル）取得中…")
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
 
         def done(entries):
             self._fill_video_list(self.panel.feed_list, entries)
             self.panel.feed_label.setText(
                 f"新着（公式の登録チャンネル）: {len(entries)}件")
 
-        self.run_worker(lambda: fetch_subscriptions_feed(cookies), done,
+        self.run_worker(lambda: fetch_subscriptions_feed(
+                cookies, brand_account_id=brand_id), done,
                         lambda msg: self._handle_innertube_error(
                             msg, "登録チャンネル新着の取得"))
+
+    # ---- リスト行の見た目（VideoRowDelegate）
+    def style_video_list(self, list_widget):
+        """動画／Musicリストにカスタム行デリゲートを付ける。
+
+        デリゲートは全リストで1つを共有し、表示中の行だけ描くので
+        大量行でも行ウィジェットのような重さにならない。
+        """
+        delegate = getattr(self, "_video_row_delegate", None)
+        if delegate is None:
+            delegate = VideoRowDelegate(
+                lambda: self.settings.get("theme", "dark") != "light",
+                self._current_row_video_id, parent=self)
+            self._video_row_delegate = delegate
+        list_widget.setItemDelegate(delegate)
+        list_widget.setIconSize(QSize(THUMB_W, THUMB_H))
+        list_widget.setWordWrap(False)
+        list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        list_widget.setMouseTracking(True)  # ホバー背景のため
+        list_widget.setSpacing(0)
+        return list_widget
+
+    def _current_row_video_id(self):
+        video_id = (self.current_info or {}).get("id")
+        if video_id:
+            return video_id
+        return yt_core.entry_video_id(self.current_entry)
+
+    def _refresh_video_row_views(self):
+        """再生中表示・テーマ変更を全動画リストへ反映する。"""
+        panel = getattr(self, "panel", None)
+        if panel is None:
+            return
+        for attr in ("home_list", "search_list", "history_list",
+                     "playlist_videos_list", "feed_list",
+                     "music_home_list", "music_search_list",
+                     "music_library_list", "collection_list",
+                     "queue_list"):
+            list_widget = getattr(panel, attr, None)
+            if list_widget is not None:
+                list_widget.viewport().update()
 
     # ---- 書き込み系（登録・高評価・あとで見る・再生リスト追加）
     def attach_video_menu(self, list_widget):
@@ -6381,6 +7835,7 @@ class MainWindow(QMainWindow):
 
     def _write_action(self, endpoint, body, what, on_done=None):
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
 
         def done(_result):
             self.status_label.setText(f"{what}が完了しました。")
@@ -6388,7 +7843,9 @@ class MainWindow(QMainWindow):
                 on_done()
 
         self.run_worker(
-            lambda: innertube_post(endpoint, body, cookies), done,
+            lambda: innertube_post(
+                endpoint, body, cookies,
+                brand_account_id=brand_id), done,
             lambda msg: self._handle_innertube_error(msg, what))
 
     def on_like_clicked(self):
@@ -6451,6 +7908,7 @@ class MainWindow(QMainWindow):
         remove = video_id in self.watch_later_ids
         what = "あとで見るからの削除" if remove else "あとで見るへの追加"
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
         entry = dict(entry)
 
         def done(_result):
@@ -6462,7 +7920,9 @@ class MainWindow(QMainWindow):
             self._refresh_detail_buttons()
 
         self.run_worker(
-            lambda: edit_watch_later(cookies, entry, remove), done,
+            lambda: edit_watch_later(
+                cookies, entry, remove,
+                brand_account_id=brand_id), done,
             lambda msg: self._handle_innertube_error(msg, what))
 
     def show_playlist_picker(self, entry):
@@ -6471,6 +7931,7 @@ class MainWindow(QMainWindow):
         if not self.require_login("再生リストへの追加"):
             return
         cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
         self.status_label.setText("再生リスト一覧を取得中…")
 
         def done(playlists):
@@ -6498,14 +7959,169 @@ class MainWindow(QMainWindow):
                     f"再生リスト「{pl['title']}」への追加")
 
             list_widget.itemClicked.connect(chosen)
+            new_btn = QPushButton("新規作成…（この動画入りで作ります）")
+            new_btn.clicked.connect(
+                lambda: self.show_create_playlist_dialog(
+                    entry, on_created=dialog.accept))
+            lay.addWidget(new_btn)
             close_btn = QPushButton("キャンセル")
             close_btn.clicked.connect(dialog.reject)
             lay.addWidget(close_btn)
             dialog.exec()
 
-        self.run_worker(lambda: fetch_my_playlists(cookies), done,
+        self.run_worker(lambda: fetch_my_playlists(
+                cookies, brand_account_id=brand_id), done,
                         lambda msg: self._handle_innertube_error(
                             msg, "再生リスト一覧の取得"))
+
+    def show_create_playlist_dialog(self, entry=None, on_created=None):
+        """再生リスト新規作成ダイアログ（名前＋公開範囲）。
+
+        entry を渡すとその動画入りで作成する（追加ダイアログ内
+        「新規作成」用）。成功したら on_created を呼び、マイページの
+        一覧も取り直す。失敗時はダイアログを開いたままエラー表示し、
+        名前を直して再試行できる。
+        """
+        if not self.require_login("再生リストの作成"):
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("再生リストを新規作成")
+        lay = QVBoxLayout(dialog)
+        if entry:
+            lay.addWidget(QLabel(
+                f"「{entry.get('title') or entry['id']}」入りの"
+                "再生リストを作成します。"))
+        name_input = QLineEdit()
+        name_input.setPlaceholderText("再生リスト名")
+        name_input.setMaxLength(yt_core.PLAYLIST_TITLE_MAX)
+        lay.addWidget(name_input)
+        privacy_row = QHBoxLayout()
+        privacy_row.addWidget(QLabel("公開範囲"))
+        privacy_combo = QComboBox()
+        for value, label in yt_core.PLAYLIST_PRIVACY_OPTIONS:
+            privacy_combo.addItem(label, value)
+        privacy_row.addWidget(privacy_combo, 1)
+        lay.addLayout(privacy_row)
+        error_label = QLabel("")
+        error_label.setWordWrap(True)
+        lay.addWidget(error_label)
+        btn_row = QHBoxLayout()
+        create_btn = QPushButton("作成")
+        cancel_btn = QPushButton("キャンセル")
+        btn_row.addWidget(create_btn, 1)
+        btn_row.addWidget(cancel_btn)
+        lay.addLayout(btn_row)
+        cancel_btn.clicked.connect(dialog.reject)
+        name_input.setFocus()
+
+        def submit():
+            title, error = yt_core.validate_playlist_title(
+                name_input.text())
+            if error:
+                error_label.setText(error)
+                name_input.setFocus()
+                return
+            privacy = privacy_combo.currentData()
+            cookies = dict(self.cookies)
+            brand_id = self._brand_account_id()
+            video_id = entry["id"] if entry else None
+            create_btn.setEnabled(False)
+            cancel_btn.setEnabled(False)
+            error_label.setText("作成中…")
+
+            def done(_playlist_id):
+                dialog.accept()
+                self.status_label.setText(
+                    f"再生リスト「{title}」を作成しました"
+                    f"（{yt_core.playlist_privacy_label(privacy)}）。")
+                self.load_my_playlists()
+                if on_created:
+                    on_created()
+
+            def failed(msg):
+                create_btn.setEnabled(True)
+                cancel_btn.setEnabled(True)
+                error_label.setText("")
+                self._handle_innertube_error(msg, "再生リストの作成")
+
+            self.run_worker(
+                lambda: create_playlist(
+                    cookies, title, privacy, video_id,
+                    brand_account_id=brand_id),
+                done, failed)
+
+        create_btn.clicked.connect(submit)
+        name_input.returnPressed.connect(submit)
+        dialog.exec()
+
+    def attach_playlist_menu(self, list_widget):
+        """マイページの再生リスト一覧に右クリック削除を付ける。"""
+        list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        list_widget.customContextMenuRequested.connect(
+            lambda pos, lw=list_widget: self._show_playlist_menu(lw, pos))
+
+    def _show_playlist_menu(self, list_widget, pos):
+        item = list_widget.itemAt(pos)
+        if not item:
+            return
+        playlist = item.data(Qt.UserRole)
+        if not isinstance(playlist, dict) or not playlist.get("id"):
+            return
+        menu = QMenu(list_widget)
+        delete_action = menu.addAction("この再生リストを削除…")
+        # あとで見る／高評価などは削除対象外（選べない形で見せる）
+        delete_action.setEnabled(
+            yt_core.is_deletable_playlist(playlist["id"]))
+        delete_action.triggered.connect(
+            lambda: self.confirm_delete_playlist(playlist))
+        menu.exec(list_widget.mapToGlobal(pos))
+
+    def delete_selected_playlist(self):
+        item = self.panel.playlists_list.currentItem()
+        playlist = item.data(Qt.UserRole) if item else None
+        if not playlist:
+            self.notice("削除する再生リストを一覧から選んでください。")
+            return
+        self.confirm_delete_playlist(playlist)
+
+    def confirm_delete_playlist(self, playlist):
+        """確認ダイアログを経て自分の再生リストを削除する。"""
+        if not playlist or not playlist.get("id"):
+            return
+        if not yt_core.is_deletable_playlist(playlist["id"]):
+            self.notice(
+                f"「{playlist.get('title') or playlist['id']}」は"
+                "削除できません。\nあとで見る／高評価などのシステム系や、"
+                "保存しただけの再生リストは対象外です。")
+            return
+        if not self.require_login("再生リストの削除"):
+            return
+        answer = QMessageBox.question(
+            self, "再生リストの削除",
+            f"再生リスト「{playlist.get('title') or playlist['id']}」を"
+            "削除しますか？\n中身も含めて元に戻せません。")
+        if answer != QMessageBox.Yes:
+            return
+        cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
+        pid = playlist["id"]
+        title = playlist.get("title") or pid
+        self.status_label.setText(f"再生リスト「{title}」を削除中…")
+
+        def done(_result):
+            self.status_label.setText(
+                f"再生リスト「{title}」を削除しました。")
+            if self._shown_playlist_id == pid:
+                self._shown_playlist_id = None
+                self.panel.playlist_videos_list.clear()
+                self.panel.playlist_videos_label.setText("")
+            self.load_my_playlists()
+
+        self.run_worker(
+            lambda: delete_playlist(
+                cookies, pid, brand_account_id=brand_id), done,
+                        lambda msg: self._handle_innertube_error(
+                            msg, "再生リストの削除"))
 
     # ---- 検索
     def on_search(self):
@@ -6520,8 +8136,11 @@ class MainWindow(QMainWindow):
         include = self.panel.include_shorts_chk.isChecked()
         self.panel.search_status.setText("検索中…")
         cookies = dict(self.cookies) if self.logged_in else None
+        brand_id = self._brand_account_id()
         self.run_worker(
-            lambda: search_videos(query, include, cookies),
+            lambda: search_videos(
+                query, include, cookies,
+                brand_account_id=brand_id),
             self.on_search_done,
             lambda msg: self.panel.search_status.setText(f"検索失敗: {msg}"))
 
@@ -6543,11 +8162,9 @@ class MainWindow(QMainWindow):
         self.panel.history_list.clear()
         for item_data in self.history.items:
             entry = dict(item_data)
-            label = yt_core.entry_label(entry)
             pos = yt_core.resume_position(entry)
-            if pos:
-                label += f"（{yt_core.format_time(pos)}から）"
-            self._make_video_item(self.panel.history_list, entry, label)
+            extra = f"{yt_core.format_time(pos)}から" if pos else ""
+            self._make_video_item(self.panel.history_list, entry, extra)
 
     def _load_channels(self):
         import json
