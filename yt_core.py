@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 APP_NAME = "YT-player"
 # 段階3完了＋仕上げ（ダウンロード・exe化等）で 0.4.0。
 # リリースタグ（v0.4.0 等）とそろえること。表示は設定→アプリ情報。
-APP_VERSION = "0.4.5"
+APP_VERSION = "0.4.6"
 
 
 def app_base_dir(executable, file_path, frozen):
