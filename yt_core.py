@@ -6,6 +6,7 @@ PySide6 / yt-dlp / libmpv に依存しない部分だけを置く。
 """
 from __future__ import annotations
 
+import html
 import json
 import math
 import os
@@ -1521,6 +1522,42 @@ def format_time(seconds):
     return f"{m}:{s:02d}"
 
 
+# ライブ遅れ表示のヒステリシス。ライブ端からの遅れ（duration - pos）は
+# セグメント到着のたびに数秒揺れるため、単一閾値（旧: 5秒超で表示）だと
+# 通常遅延がちょうど閾値付近の配信で表示/非表示がちらつく。
+# 表示開始は7秒超、消去は5秒以下に分け、値自体も指数移動平均で均す。
+LIVE_BEHIND_SHOW_SECONDS = 7.0
+LIVE_BEHIND_HIDE_SECONDS = 5.0
+
+
+def update_live_behind(state, behind):
+    """ライブ遅れ表示の状態遷移（純関数）。
+
+    state: 前回の状態 dict（{"shown": bool, "smoothed": float}）または None。
+    behind: ライブ端からの遅れ秒数。
+    戻り値: (表示する遅れ秒数 or None, 新しい状態)。
+    None のときは「ライブ」だけを表示する。
+    """
+    try:
+        behind = max(0.0, float(behind))
+    except (TypeError, ValueError):
+        behind = 0.0
+    if state is None:
+        smoothed = behind
+        shown = False
+    else:
+        # tick は約250ms間隔。alpha=0.25 で時定数約1秒。
+        smoothed = state["smoothed"] + 0.25 * (behind - state["smoothed"])
+        shown = bool(state["shown"])
+    if shown:
+        if smoothed <= LIVE_BEHIND_HIDE_SECONDS:
+            shown = False
+    elif smoothed > LIVE_BEHIND_SHOW_SECONDS:
+        shown = True
+    new_state = {"shown": shown, "smoothed": smoothed}
+    return (smoothed if shown else None), new_state
+
+
 def _parse_published_datetime(value):
     """投稿日時として解釈できる値だけ aware datetime にする。
 
@@ -2621,26 +2658,83 @@ def chat_mode_from_info(info):
     return None
 
 
-def _chat_runs_text(node):
-    """チャット本文のrunsを文字列にする。カスタム絵文字はショートカット表記。"""
+def _chat_thumbnail_url(image, min_width=48):
+    """thumbnails配列から表示に足る最小の画像URLを選ぶ。無ければNone。"""
+    thumbs = []
+    for thumb in (image or {}).get("thumbnails") or []:
+        if isinstance(thumb, dict) and isinstance(thumb.get("url"), str) \
+                and thumb["url"].startswith(("http://", "https://")):
+            try:
+                width = int(thumb.get("width") or 0)
+            except (TypeError, ValueError):
+                width = 0
+            thumbs.append((width, thumb["url"]))
+    if not thumbs:
+        return None
+    thumbs.sort()
+    for width, url in thumbs:
+        if width >= min_width:
+            return url
+    return thumbs[-1][1]
+
+
+def _chat_runs_segments(node):
+    """チャット本文のrunsをセグメント列にする。
+
+    各要素は {"text": str}（bold/italics付きの場合あり）か
+    {"emoji": ショートカット表記, "url": 画像URL or None,
+     "custom": bool}。画像URLが取れた絵文字は表示側で画像にし、
+    取れない・読み込み失敗のときはショートカット表記で出す。
+    """
     if not isinstance(node, dict):
-        return ""
+        return []
     if node.get("simpleText"):
-        return node["simpleText"]
-    parts = []
+        return [{"text": str(node["simpleText"])}]
+    segments = []
     for run in node.get("runs") or []:
         if not isinstance(run, dict):
             continue
         if run.get("text"):
-            parts.append(run["text"])
+            segment = {"text": str(run["text"])}
+            if run.get("bold"):
+                segment["bold"] = True
+            if run.get("italics"):
+                segment["italics"] = True
+            segments.append(segment)
             continue
         emoji = run.get("emoji") or {}
+        if not isinstance(emoji, dict):
+            continue
         shortcuts = emoji.get("shortcuts") or []
-        if shortcuts:
-            parts.append(str(shortcuts[0]))
-        elif emoji.get("emojiId"):
-            parts.append(str(emoji["emojiId"]))
+        label = str(shortcuts[0]) if shortcuts else str(
+            emoji.get("emojiId") or "")
+        if not label:
+            continue
+        segments.append({
+            "emoji": label,
+            "url": _chat_thumbnail_url(emoji.get("image")),
+            "custom": bool(emoji.get("isCustomEmoji")),
+        })
+    return segments
+
+
+def _chat_runs_text(node):
+    """チャット本文のrunsを文字列にする。カスタム絵文字はショートカット表記。"""
+    parts = []
+    for segment in _chat_runs_segments(node):
+        parts.append(segment.get("text") or segment.get("emoji") or "")
     return "".join(parts)
+
+
+def _chat_argb_hex(value):
+    """rendererの色（ARGB整数）を #rrggbb にする。取れなければNone。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number == 0:
+        return None
+    return "#{:06x}".format(number & 0xFFFFFF)
 
 
 def _chat_author_roles(renderer):
@@ -2683,10 +2777,13 @@ def _chat_message_from_item(item, offset_ms=None):
             break
     if renderer is None:
         return None
-    text = _chat_runs_text(renderer.get("message"))
+    segments = _chat_runs_segments(renderer.get("message"))
+    text = "".join(s.get("text") or s.get("emoji") or "" for s in segments)
     if kind == "membership" and not text:
-        text = _chat_runs_text(renderer.get("headerSubtext")) or \
-            _chat_runs_text(renderer.get("headerPrimaryText"))
+        segments = _chat_runs_segments(renderer.get("headerSubtext")) or \
+            _chat_runs_segments(renderer.get("headerPrimaryText"))
+        text = "".join(
+            s.get("text") or s.get("emoji") or "" for s in segments)
     amount = _runs_text(renderer.get("purchaseAmountText"))
     if not text and not amount and kind != "membership":
         return None
@@ -2701,8 +2798,21 @@ def _chat_message_from_item(item, offset_ms=None):
         "author": _runs_text(renderer.get("authorName")),
         "author_id": str(renderer.get("authorExternalChannelId") or ""),
         "text": text,
+        "segments": segments,
         "kind": kind,
         "amount": amount,
+        # Super Chat/メンバー加入の公式色（ARGB整数→#rrggbb）。
+        # 無い配信・通常メッセージではNoneで、表示側の既定色を使う
+        "body_bg": _chat_argb_hex(renderer.get("bodyBackgroundColor")),
+        "header_bg": _chat_argb_hex(renderer.get("headerBackgroundColor")),
+        "body_text_color": _chat_argb_hex(renderer.get("bodyTextColor")),
+        "header_text_color": _chat_argb_hex(
+            renderer.get("headerTextColor")),
+        "author_color": _chat_argb_hex(
+            renderer.get("authorNameTextColor")),
+        "sticker_url": _chat_thumbnail_url(
+            renderer.get("sticker"), min_width=96)
+        if kind == "paid_sticker" else None,
         "roles": _chat_author_roles(renderer),
         "timestamp_text": _runs_text(renderer.get("timestampText")),
         "offset": offset,
@@ -2995,3 +3105,240 @@ def chat_role_label(roles):
     if roles.get("member"):
         labels.append("メンバー")
     return "・".join(labels)
+
+
+# チャット表示の色（公式寄せ）。ダーク/ライト両テーマで読める明度に調整
+_CHAT_COLORS = {
+    True: {   # ダークテーマ（背景 #2b2b2b、本文 #e8e8e8）
+        "author": "#aaaaaa", "member": "#3ecf5a",
+        "moderator": "#7aa2ff", "owner_bg": "#ffd600",
+        "owner_text": "#111111", "emoji": "#c9a86a",
+        "body": "#e8e8e8", "membership_bg": "#0f7a44",
+    },
+    False: {  # ライトテーマ（背景 #ffffff、本文 #222222）
+        "author": "#606060", "member": "#12805c",
+        "moderator": "#065fd4", "owner_bg": "#ffd600",
+        "owner_text": "#111111", "emoji": "#8a6d3b",
+        "body": "#222222", "membership_bg": "#0f7a44",
+    },
+}
+
+
+def _hex_luminance(color):
+    """#rrggbb の相対輝度（0〜1）。読めなければNone。"""
+    if not isinstance(color, str) or len(color) != 7 \
+            or not color.startswith("#"):
+        return None
+    try:
+        r, g, b = (int(color[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+    except ValueError:
+        return None
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def chat_message_style(message, dark=True, failed_emoji_urls=()):
+    """チャット1件の表示用 (HTML, 背景色 or None) を返す純関数。
+
+    投稿者名は役割で色分けする（一般=灰、メンバー=緑、
+    モデレーター=青、配信者=黄背景に黒文字。公式の見分け方）。
+    Super Chat/メンバー加入は公式色があればそれを背景にし、
+    文字色も公式指定か背景の明度から決める。
+    絵文字は画像URLがあれば <img>（表示側がキャッシュから供給）、
+    無い・読み込み失敗（failed_emoji_urls）の分は色付き
+    ショートカット表記にする。
+    """
+    message = message or {}
+    colors = _CHAT_COLORS[bool(dark)]
+    roles = message.get("roles") or {}
+    kind = message.get("kind")
+    failed = set(failed_emoji_urls or ())
+
+    background = None
+    body_color = colors["body"]
+    author_color = colors["author"]
+    if kind in ("paid", "paid_sticker", "membership"):
+        background = message.get("body_bg") or message.get("header_bg")
+        if background is None and kind == "membership":
+            background = colors["membership_bg"]
+        if background is None and kind in ("paid", "paid_sticker"):
+            background = "#1565c0" if dark else "#bbdefb"
+        text_color = message.get("body_text_color") or \
+            message.get("header_text_color")
+        if text_color:
+            body_color = text_color
+        elif (_hex_luminance(background) or 0) > 0.55:
+            body_color = "#111111"
+        else:
+            body_color = "#ffffff"
+        author_color = message.get("author_color") or body_color
+    elif roles.get("moderator"):
+        author_color = colors["moderator"]
+    elif roles.get("member"):
+        author_color = colors["member"]
+
+    author = html.escape(message.get("author") or "（名前なし）")
+    if roles.get("owner") and background is None:
+        head = (f'<span style="background-color:{colors["owner_bg"]};'
+                f'color:{colors["owner_text"]}"><b>&nbsp;{author}'
+                f'&nbsp;</b></span>')
+    else:
+        head = f'<span style="color:{author_color}"><b>{author}</b></span>'
+    role = chat_role_label(roles)
+    if role:
+        role_color = author_color if background is None else body_color
+        head += (f' <span style="color:{role_color}">'
+                 f'（{html.escape(role)}）</span>')
+    if message.get("amount"):
+        head += f' <b>[{html.escape(str(message["amount"]))}]</b>'
+
+    segments = message.get("segments")
+    if not segments:
+        text = message.get("text") or ""
+        if kind == "membership" and not text:
+            text = "メンバーになりました"
+        segments = [{"text": text}] if text else []
+    body_parts = []
+    for segment in segments:
+        if segment.get("emoji") is not None:
+            url = segment.get("url")
+            label = html.escape(str(segment["emoji"]))
+            if url and url not in failed:
+                body_parts.append(
+                    f'<img src="{html.escape(url, quote=True)}" '
+                    f'width="18" height="18">')
+            else:
+                emoji_color = colors["emoji"] if background is None \
+                    else body_color
+                body_parts.append(
+                    f'<span style="color:{emoji_color}">{label}</span>')
+            continue
+        text = html.escape(str(segment.get("text") or ""))
+        if segment.get("bold"):
+            text = f"<b>{text}</b>"
+        if segment.get("italics"):
+            text = f"<i>{text}</i>"
+        body_parts.append(text)
+    sticker = message.get("sticker_url")
+    if sticker and sticker not in failed:
+        body_parts.append(
+            f' <img src="{html.escape(sticker, quote=True)}" '
+            f'width="48" height="48">')
+
+    body = "".join(body_parts)
+    inner = head + (f'&nbsp;&nbsp;{body}' if body else "")
+    page = (f'<p style="margin:0; line-height:135%; '
+            f'color:{body_color}">{inner}</p>')
+    return page, background
+
+
+# ---------------------------------------------------------------- 詳細の説明文
+
+_DESC_TOKEN_RE = re.compile(
+    r"(?P<url>https?://[^\s<>\"'。、，（）「」『』【】]+)"
+    r"|(?P<ts>(?<![\d:/])(?:\d{1,3}:[0-5]\d|[0-5]?\d):[0-5]\d(?![\d:]))"
+    r"|(?P<tag>(?<!\S)#[^\s#<>\"'。、，（）「」『』【】]+)")
+_DESC_TRAIL = "。、，,.!?！？;；:：)）]」』】〉》"
+
+
+def _desc_trim_token(token):
+    """URL/ハッシュタグ末尾の句読点・閉じ括弧を本文側へ戻す。"""
+    trail = ""
+    while token and token[-1] in _DESC_TRAIL:
+        # URL内の対応する括弧は残す（.../a_(b) の形）
+        if token[-1] == ")" and token.count("(") >= token.count(")"):
+            break
+        trail = token[-1] + trail
+        token = token[:-1]
+    return token, trail
+
+
+def _timestamp_seconds(text):
+    parts = [int(p) for p in text.split(":")]
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
+
+
+def _desc_line_html(line, link_color, tag_color):
+    out = []
+    pos = 0
+    for m in _DESC_TOKEN_RE.finditer(line):
+        out.append(html.escape(line[pos:m.start()]))
+        kind = m.lastgroup
+        token = m.group()
+        if kind == "ts":
+            seconds = _timestamp_seconds(token)
+            out.append(
+                f'<a href="seek:{seconds}" '
+                f'style="color:{link_color}; text-decoration:none">'
+                f'{html.escape(token)}</a>')
+            pos = m.end()
+            continue
+        token, trail = _desc_trim_token(token)
+        if not token or (kind == "tag" and len(token) < 2):
+            out.append(html.escape(m.group()))
+            pos = m.end()
+            continue
+        if kind == "url":
+            out.append(
+                f'<a href="{html.escape(token, quote=True)}" '
+                f'style="color:{link_color}; text-decoration:none">'
+                f'{html.escape(token)}</a>')
+        else:
+            out.append(
+                f'<span style="color:{tag_color}">'
+                f'{html.escape(token)}</span>')
+        out.append(html.escape(trail))
+        pos = m.end()
+    out.append(html.escape(line[pos:]))
+    return "".join(out)
+
+
+def description_html(text, dark=True):
+    """説明文を表示用HTMLにする純関数。
+
+    段落（空行）と改行を保持し、URLはリンク、0:00形式の
+    タイムスタンプは seek:秒 のリンク（クリックでシーク）、
+    ハッシュタグは色分けする。本文はすべてエスケープする。
+    """
+    link_color = "#6cb2f5" if dark else "#065fd4"
+    tag_color = "#8ab4f8" if dark else "#065fd4"
+    body_color = "#e8e8e8" if dark else "#222222"
+    muted = "#aaaaaa" if dark else "#606060"
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return (f'<p style="margin:0; color:{muted}">'
+                f'（説明はありません）</p>')
+    paragraphs = []
+    current = []
+    for line in normalized.split("\n"):
+        if line.strip():
+            current.append(_desc_line_html(line, link_color, tag_color))
+        elif current:
+            paragraphs.append(current)
+            current = []
+    if current:
+        paragraphs.append(current)
+    body = "".join(
+        '<p style="margin:0 0 10px 0">' + "<br>".join(lines) + "</p>"
+        for lines in paragraphs)
+    return (f'<div style="line-height:155%; color:{body_color}">'
+            f'{body}</div>')
+
+
+def description_preview(text, max_chars=160, max_lines=3):
+    """折りたたみ時の冒頭プレビュー (文字列, 省略したか) を返す純関数。"""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.strip() for line in normalized.split("\n")
+             if line.strip()]
+    if not lines:
+        return "（説明はありません）", False
+    preview = "\n".join(lines[:max_lines])
+    truncated = len(lines) > max_lines
+    if len(preview) > max_chars:
+        preview = preview[:max_chars].rstrip()
+        truncated = True
+    if truncated:
+        preview += "…"
+    return preview, truncated

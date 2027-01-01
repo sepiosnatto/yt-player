@@ -795,6 +795,30 @@ class TestLabels(unittest.TestCase):
         self.assertEqual(yt_core.format_time(3661), "1:01:01")
         self.assertEqual(yt_core.format_time(None), "--:--")
 
+    def test_live_behind_hysteresis_no_flicker(self):
+        # 通常遅延が旧閾値5秒付近で揺れても表示は出ない
+        state = None
+        for behind in (4.6, 5.4, 4.8, 5.6, 5.0, 5.9, 4.7):
+            shown, state = yt_core.update_live_behind(state, behind)
+            self.assertIsNone(shown)
+        # 明確に巻き戻したら表示され、閾値付近へ戻ってもすぐ消えない
+        for _ in range(20):
+            shown, state = yt_core.update_live_behind(state, 30.0)
+        self.assertIsNotNone(shown)
+        self.assertAlmostEqual(shown, 30.0, delta=1.0)
+        for behind in (6.0, 5.5, 6.5, 5.2):
+            shown, state = yt_core.update_live_behind(state, behind)
+        # 平滑化が進んでも5秒以下に落ちるまでは表示が残る
+        for _ in range(40):
+            shown, state = yt_core.update_live_behind(state, 3.0)
+        self.assertIsNone(shown)
+
+    def test_live_behind_invalid_input(self):
+        shown, state = yt_core.update_live_behind(None, None)
+        self.assertIsNone(shown)
+        shown, state = yt_core.update_live_behind(state, -10)
+        self.assertIsNone(shown)
+
     def test_entry_label_shorts_badge(self):
         label = yt_core.entry_label(
             {"title": "短い動画", "channel": "ch", "duration": 45,
@@ -1882,3 +1906,153 @@ class LiveChatTest(unittest.TestCase):
         result = yt_core.parse_comments(self._next_data(is_replay=True))
         self.assertTrue(result["live_chat"]["is_replay"])
         self.assertEqual(result["live_chat"]["continuation"], "FIRST")
+
+    def test_parse_chat_segments_emoji_and_colors(self):
+        data = {"continuationContents": {"liveChatContinuation": {
+            "continuations": [],
+            "actions": [
+                {"addChatItemAction": {"item": {
+                    "liveChatTextMessageRenderer": {
+                        "id": "e1",
+                        "authorName": {"simpleText": "@alice"},
+                        "message": {"runs": [
+                            {"text": "やあ", "bold": True},
+                            {"emoji": {
+                                "shortcuts": [":_chillcat:"],
+                                "isCustomEmoji": True,
+                                "image": {"thumbnails": [
+                                    {"url": "https://img.example/24.png",
+                                     "width": 24},
+                                    {"url": "https://img.example/48.png",
+                                     "width": 48},
+                                    {"url": "https://img.example/96.png",
+                                     "width": 96}]}}},
+                            {"emoji": {"shortcuts": [":_noimg:"]}},
+                        ]}}}}},
+                {"addChatItemAction": {"item": {
+                    "liveChatPaidMessageRenderer": {
+                        "id": "e2",
+                        "authorName": {"simpleText": "@bob"},
+                        "message": {"runs": [{"text": "応援"}]},
+                        "purchaseAmountText": {"simpleText": "¥500"},
+                        "bodyBackgroundColor": 0xFFFFCA28,
+                        "bodyTextColor": 0xFF000000,
+                        "authorNameTextColor": 0xFF333333}}}},
+            ]}}}
+        messages = yt_core.parse_live_chat(data)["messages"]
+        segments = messages[0]["segments"]
+        self.assertEqual(segments[0], {"text": "やあ", "bold": True})
+        self.assertEqual(segments[1]["emoji"], ":_chillcat:")
+        self.assertEqual(segments[1]["url"], "https://img.example/48.png")
+        self.assertTrue(segments[1]["custom"])
+        self.assertIsNone(segments[2]["url"])
+        self.assertEqual(messages[0]["text"], "やあ:_chillcat::_noimg:")
+        paid = messages[1]
+        self.assertEqual(paid["body_bg"], "#ffca28")
+        self.assertEqual(paid["body_text_color"], "#000000")
+        self.assertEqual(paid["author_color"], "#333333")
+
+    def test_chat_message_style_role_colors(self):
+        base = {"author": "@alice", "kind": "text", "text": "hi"}
+        page, bg = yt_core.chat_message_style(base, dark=True)
+        self.assertIsNone(bg)
+        self.assertIn("color:#aaaaaa", page)          # 一般は灰
+        self.assertIn("<b>@alice</b>", page)
+        page, _ = yt_core.chat_message_style(
+            dict(base, roles={"member": True}), dark=True)
+        self.assertIn("color:#3ecf5a", page)          # メンバーは緑
+        page, _ = yt_core.chat_message_style(
+            dict(base, roles={"moderator": True, "member": True}),
+            dark=True)
+        self.assertIn("color:#7aa2ff", page)          # モデレーター優先で青
+        page, _ = yt_core.chat_message_style(
+            dict(base, roles={"owner": True}), dark=True)
+        self.assertIn("background-color:#ffd600", page)  # 配信者は黄背景
+        self.assertIn("color:#111111", page)
+        page, _ = yt_core.chat_message_style(base, dark=False)
+        self.assertIn("color:#606060", page)          # ライトテーマの灰
+
+    def test_chat_message_style_emoji_and_escape(self):
+        message = {"author": "@a<b>", "kind": "text", "segments": [
+            {"text": "<script>"},
+            {"emoji": ":_cat:", "url": "https://img.example/cat.png"},
+            {"emoji": ":_dog:", "url": None},
+        ]}
+        page, _ = yt_core.chat_message_style(message, dark=True)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("@a&lt;b&gt;", page)
+        self.assertIn('<img src="https://img.example/cat.png"', page)
+        self.assertIn(":_dog:", page)                 # 画像なしは表記
+        page, _ = yt_core.chat_message_style(
+            message, dark=True,
+            failed_emoji_urls={"https://img.example/cat.png"})
+        self.assertNotIn("<img", page)                # 失敗時は表記へ
+        self.assertIn(":_cat:", page)
+
+    def test_chat_message_style_paid_and_membership(self):
+        paid = {"author": "@bob", "kind": "paid", "amount": "¥500",
+                "text": "応援", "body_bg": "#ffca28"}
+        page, bg = yt_core.chat_message_style(paid, dark=True)
+        self.assertEqual(bg, "#ffca28")
+        self.assertIn("color:#111111", page)          # 明るい背景は黒文字
+        self.assertIn("[¥500]", page)
+        dark_paid = dict(paid, body_bg="#1565c0",
+                         body_text_color="#ffffff")
+        page, bg = yt_core.chat_message_style(dark_paid, dark=True)
+        self.assertIn("color:#ffffff", page)          # 公式指定を優先
+        member = {"author": "@carol", "kind": "membership", "text": ""}
+        page, bg = yt_core.chat_message_style(member, dark=True)
+        self.assertEqual(bg, "#0f7a44")               # 既定の緑背景
+        self.assertIn("メンバーになりました", page)
+        sticker = {"author": "@dan", "kind": "paid_sticker",
+                   "amount": "¥200", "text": "",
+                   "sticker_url": "https://img.example/sticker.png"}
+        page, bg = yt_core.chat_message_style(sticker, dark=True)
+        self.assertIn("sticker.png", page)
+        self.assertIsNotNone(bg)
+
+
+class DescriptionHtmlTest(unittest.TestCase):
+    def test_paragraphs_and_escape(self):
+        page = yt_core.description_html(
+            "一行目\n二行目\n\n<script>alert(1)</script>", dark=True)
+        self.assertIn("一行目<br>二行目", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>", page)
+        self.assertEqual(page.count("<p "), 2)  # 空行で段落が分かれる
+
+    def test_url_link_trailing_punctuation(self):
+        page = yt_core.description_html(
+            "詳細は https://example.com/a_(b)。次は"
+            "（https://example.com/x）です", dark=True)
+        self.assertIn('href="https://example.com/a_(b)"', page)
+        self.assertIn('href="https://example.com/x"', page)
+        self.assertIn("</a>。次は", page)
+
+    def test_timestamp_seek_links(self):
+        page = yt_core.description_html(
+            "0:00 開始\n12:34 本題\n1:02:03 終わり\n23:10:99 は時刻でない",
+            dark=True)
+        self.assertIn('href="seek:0"', page)
+        self.assertIn('href="seek:754"', page)
+        self.assertIn('href="seek:3723"', page)
+        self.assertNotIn('seek:83499', page)
+
+    def test_hashtag_colored_not_escaped(self):
+        page = yt_core.description_html("#天気 #live。 本文#タグでない",
+                                        dark=False)
+        self.assertIn('>#天気</span>', page)
+        self.assertIn('>#live</span>。', page)
+        self.assertNotIn('>本文#タグでない</span>', page)
+
+    def test_empty_and_preview(self):
+        self.assertIn("説明はありません", yt_core.description_html(""))
+        preview, truncated = yt_core.description_preview("短い説明")
+        self.assertEqual((preview, truncated), ("短い説明", False))
+        preview, truncated = yt_core.description_preview(
+            "1\n2\n3\n4\n5")
+        self.assertTrue(truncated)
+        self.assertTrue(preview.endswith("…"))
+        preview, truncated = yt_core.description_preview("あ" * 200)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(preview), 161)

@@ -63,14 +63,20 @@ sys.path.insert(0, BASE_DIR)
 import yt_core  # noqa: E402
 
 try:
-    from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QSize
-    from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+    from PySide6.QtCore import (
+        Qt, QTimer, Signal, QObject, QEvent, QSize, QUrl,
+    )
+    from PySide6.QtGui import (
+        QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap,
+        QTextDocument,
+    )
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-        QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-        QMainWindow, QMenu,
+        QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+        QListWidgetItem, QMainWindow, QMenu,
         QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
-        QStackedWidget, QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
+        QStackedWidget, QStyledItemDelegate, QStyle, QTabWidget, QTextEdit,
+        QTextBrowser, QVBoxLayout,
         QWidget,
     )
 except ImportError:
@@ -236,6 +242,181 @@ class ThumbnailLoader(QObject):
                 item.setIcon(icon)
             except RuntimeError:
                 pass  # リスト再描画で消えたitem
+
+
+EMOJI_DIR = os.path.join(DATA_DIR, "emoji")
+
+
+class EmojiLoader(QObject):
+    """チャット絵文字・ステッカー画像を非同期で読み込む。
+
+    メモリキャッシュ（URL→QPixmap、上限300）＋ディスクキャッシュ
+    （data/emoji、サムネイルと同じ整理）。取得失敗したURLは failed に
+    覚えて、表示側がショートカット表記へ落とす。UIは止めない。
+    """
+    _ready = Signal(str, bytes)
+    changed = Signal(str)
+
+    def __init__(self, cache_dir=EMOJI_DIR):
+        super().__init__()
+        self._cache_dir = cache_dir
+        self._pixmaps = OrderedDict()   # url -> QPixmap
+        self._inflight = set()
+        self.failed = set()
+        self._pool = ThreadPoolExecutor(max_workers=4)
+        self._writes_since_prune = 0
+        self._ready.connect(self._on_ready)
+
+    def pixmap(self, url):
+        """読み込み済みならQPixmap、無ければ取得を始めてNone。"""
+        pix = self._pixmaps.get(url)
+        if pix is not None:
+            self._pixmaps.move_to_end(url)
+            return pix
+        if url not in self.failed and url not in self._inflight:
+            self._inflight.add(url)
+            self._pool.submit(self._fetch, url)
+        return None
+
+    def _fetch(self, url):
+        data = self._read_disk(url)
+        if data is None:
+            data = ThumbnailLoader._download(url)
+            if data is not None:
+                self._write_disk(url, data)
+        self._ready.emit(url, data or b"")
+
+    def _read_disk(self, url):
+        name = yt_core.thumbnail_cache_filename(url)
+        if not name:
+            return None
+        try:
+            with open(os.path.join(self._cache_dir, name), "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _write_disk(self, url, data):
+        name = yt_core.thumbnail_cache_filename(url)
+        if not name:
+            return
+        try:
+            os.makedirs(self._cache_dir, exist_ok=True)
+            tmp = os.path.join(self._cache_dir, name + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, os.path.join(self._cache_dir, name))
+        except OSError:
+            return
+        self._writes_since_prune += 1
+        if self._writes_since_prune >= 50:
+            self._writes_since_prune = 0
+            yt_core.prune_thumbnail_cache(self._cache_dir)
+
+    def _on_ready(self, url, data):
+        self._inflight.discard(url)
+        pix = QPixmap()
+        if data and pix.loadFromData(data):
+            self._pixmaps[url] = pix
+            while len(self._pixmaps) > 300:
+                self._pixmaps.popitem(last=False)
+        else:
+            self.failed.add(url)
+        self.changed.emit(url)
+
+
+class _ChatDocument(QTextDocument):
+    """絵文字画像をEmojiLoaderのキャッシュから供給する文書。
+
+    未取得の間は透明のプレースホルダ（18x18の枠はHTML側で固定
+    されているので行の高さは変わらない）。取得が終わると
+    EmojiLoader.changed で再描画される。
+    """
+    _placeholder = None
+
+    def __init__(self, loader):
+        super().__init__()
+        self._loader = loader
+
+    def loadResource(self, type_, name):  # noqa: N802 - Qtの命名
+        url = name.toString()
+        pix = self._loader.pixmap(url)
+        if pix is not None:
+            return pix
+        if _ChatDocument._placeholder is None:
+            placeholder = QPixmap(18, 18)
+            placeholder.fill(Qt.transparent)
+            _ChatDocument._placeholder = placeholder
+        return _ChatDocument._placeholder
+
+
+class ChatItemDelegate(QStyledItemDelegate):
+    """ライブチャット1件をリッチテキストで描く。
+
+    QListWidgetItemの素のテキストでは名前と本文と絵文字の区別が
+    付かないため、yt_core.chat_message_style のHTMLを
+    QTextDocumentで描く。描画は表示中の行だけ、高さは
+    （メッセージ, 幅, テーマ, 失敗絵文字）でキャッシュするので
+    500件保持でも重くならない。
+    """
+    _PAD_X = 6
+    _PAD_Y = 3
+
+    def __init__(self, loader, dark_fn, parent=None):
+        super().__init__(parent)
+        self._loader = loader
+        self._dark_fn = dark_fn
+        self._height_cache = {}
+
+    def _message(self, index):
+        return index.data(Qt.UserRole + 2) or {}
+
+    def _style(self, message):
+        return yt_core.chat_message_style(
+            message, dark=self._dark_fn(),
+            failed_emoji_urls=self._loader.failed)
+
+    def _document(self, message, width, font):
+        page, _background = self._style(message)
+        doc = _ChatDocument(self._loader)
+        doc.setDefaultFont(font)
+        doc.setDocumentMargin(0)
+        doc.setHtml(page)
+        doc.setTextWidth(max(40, width - self._PAD_X * 2))
+        return doc
+
+    def sizeHint(self, option, index):  # noqa: N802 - Qtの命名
+        message = self._message(index)
+        width = option.rect.width() or 360
+        failed = tuple(sorted(
+            segment["url"] for segment in message.get("segments") or []
+            if segment.get("url") in self._loader.failed))
+        key = (message.get("id") or "", message.get("author") or "",
+               message.get("text") or "", width, self._dark_fn(), failed)
+        height = self._height_cache.get(key)
+        if height is None:
+            doc = self._document(message, width, option.font)
+            height = int(doc.size().height()) + self._PAD_Y * 2
+            if len(self._height_cache) > 2000:
+                self._height_cache.clear()
+            self._height_cache[key] = height
+        return QSize(width, height)
+
+    def paint(self, painter, option, index):
+        message = self._message(index)
+        _page, background = self._style(message)
+        painter.save()
+        if background:
+            painter.fillRect(option.rect, QColor(background))
+        elif option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+        doc = self._document(message, option.rect.width(), option.font)
+        painter.translate(option.rect.topLeft())
+        painter.translate(self._PAD_X, self._PAD_Y)
+        painter.setClipRect(0, 0, option.rect.width() - self._PAD_X * 2,
+                            option.rect.height() - self._PAD_Y * 2)
+        doc.drawContents(painter)
+        painter.restore()
 
 
 class YtdlTimingLogger:
@@ -1144,6 +1325,17 @@ class RightPanel(QWidget):
         self.chat_list = QListWidget()
         self.chat_list.setWordWrap(True)
         self.chat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 名前・本文・絵文字を色分けして描く（ChatItemDelegate）。
+        # 幅が変わったら行の高さを取り直す
+        self.emoji_loader = EmojiLoader()
+        self.chat_delegate = ChatItemDelegate(
+            self.emoji_loader,
+            lambda: self.host.settings.get("theme", "dark") != "light",
+            self.chat_list)
+        self.chat_list.setItemDelegate(self.chat_delegate)
+        self.chat_list.setResizeMode(QListView.Adjust)
+        self.chat_list.setSpacing(1)
+        self.emoji_loader.changed.connect(self._on_emoji_changed)
         self.chat_list.verticalScrollBar().valueChanged.connect(
             self._on_chat_scrolled)
         lay.addWidget(self.chat_list, 1)
@@ -1221,14 +1413,32 @@ class RightPanel(QWidget):
         self.chat_status.setText("")
         self.chat_notice.setText("")
 
+    def _on_emoji_changed(self, url):
+        """絵文字画像の取得完了で、その絵文字を含む行を描き直す。"""
+        for row in range(self.chat_list.count()):
+            item = self.chat_list.item(row)
+            message = item.data(Qt.UserRole + 2) or {}
+            urls = [segment.get("url")
+                    for segment in message.get("segments") or []]
+            if url in urls or url == message.get("sticker_url"):
+                # 失敗時はショートカット表記へ落ちて高さが変わりうる
+                self.chat_list.viewport().update()
+                if url in self.emoji_loader.failed:
+                    self.chat_list.doItemsLayout()
+                return
+
     def append_chat_items(self, items):
-        """(表示テキスト, message_id, author_id) のリストを末尾へ足す。"""
+        """メッセージ辞書のリストを末尾へ足す（描画はデリゲート）。"""
         if not items:
             return
-        for text, message_id, author_id in items:
-            item = QListWidgetItem(text)
-            item.setData(Qt.UserRole, message_id)
-            item.setData(Qt.UserRole + 1, author_id)
+        for message in items:
+            # 素のテキストはコピー・検索用の控え。表示はデリゲートが描く
+            head = message.get("author") or "（名前なし）"
+            text = message.get("text") or ""
+            item = QListWidgetItem(f"{head}: {text}")
+            item.setData(Qt.UserRole, message.get("id") or "")
+            item.setData(Qt.UserRole + 1, message.get("author_id") or "")
+            item.setData(Qt.UserRole + 2, message)
             self.chat_list.addItem(item)
         # 長時間配信で際限なく増えないよう上限を付ける
         while self.chat_list.count() > 500:
@@ -1258,16 +1468,23 @@ class RightPanel(QWidget):
         scroll.setWidgetResizable(True)
         page = QWidget()
         lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
         self.detail_title = QLabel("（動画を選ぶとここに詳細が出ます）")
         self.detail_title.setWordWrap(True)
         f = QFont()
         f.setBold(True)
-        f.setPointSize(12)
+        f.setPointSize(13)
         self.detail_title.setFont(f)
         lay.addWidget(self.detail_title)
 
         row = QHBoxLayout()
         self.detail_channel = QLabel("")
+        self.detail_channel.setWordWrap(True)
+        cf = QFont()
+        cf.setBold(True)
+        cf.setPointSize(11)
+        self.detail_channel.setFont(cf)
         self.subscribe_btn = QPushButton("チャンネル登録")
         self.like_btn = QPushButton("高評価")
         self.subscribe_btn.clicked.connect(self.host.on_subscribe_clicked)
@@ -1288,17 +1505,31 @@ class RightPanel(QWidget):
         row2.addStretch(1)
         lay.addLayout(row2)
 
-        self.desc_toggle = QPushButton("説明を表示")
+        # 説明は冒頭プレビュー＋「もっと見る」で全文（公式の形）。
+        # 短い説明はそのまま全文を出す。
+        self._detail_description = ""
+        self.desc_preview = QLabel("")
+        self.desc_preview.setWordWrap(True)
+        lay.addWidget(self.desc_preview)
+        self.desc_toggle = QPushButton("もっと見る")
         self.desc_toggle.setCheckable(True)
+        self.desc_toggle.setVisible(False)
         self.desc_toggle.toggled.connect(self._toggle_desc)
         lay.addWidget(self.desc_toggle)
         self.detail_desc = QTextBrowser()
-        self.detail_desc.setOpenExternalLinks(True)
+        # URLはブラウザ、seek:秒 は再生位置へ（_on_desc_anchor）
+        self.detail_desc.setOpenExternalLinks(False)
+        self.detail_desc.anchorClicked.connect(self._on_desc_anchor)
+        self.detail_desc.document().setDocumentMargin(8)
         self.detail_desc.setVisible(False)
-        self.detail_desc.setMaximumHeight(220)
+        self.detail_desc.setMaximumHeight(320)
         lay.addWidget(self.detail_desc)
 
-        lay.addWidget(QLabel("チャプター"))
+        chapter_heading = QLabel("チャプター")
+        hf = QFont()
+        hf.setBold(True)
+        chapter_heading.setFont(hf)
+        lay.addWidget(chapter_heading)
         self.chapter_list = QListWidget()
         self.chapter_list.setWordWrap(True)
         self.chapter_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1306,6 +1537,7 @@ class RightPanel(QWidget):
         lay.addWidget(self.chapter_list)
 
         self.comment_heading = QLabel("コメント")
+        self.comment_heading.setFont(hf)
         lay.addWidget(self.comment_heading)
         self.comment_status = QLabel("（動画を選ぶとコメントが出ます）")
         self.comment_status.setWordWrap(True)
@@ -1326,13 +1558,47 @@ class RightPanel(QWidget):
 
     def _toggle_desc(self, shown):
         self.detail_desc.setVisible(shown)
-        self.desc_toggle.setText("説明を隠す" if shown else "説明を表示")
+        self.desc_preview.setVisible(not shown)
+        self.desc_toggle.setText("閉じる" if shown else "もっと見る")
+
+    def _on_desc_anchor(self, url):
+        text = url.toString()
+        if text.startswith("seek:"):
+            try:
+                self.host._seek_to(float(text[5:]))
+            except ValueError:
+                pass
+        elif text.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(text))
+
+    def refresh_description(self):
+        """説明プレビュー/全文を現在のテーマで描き直す。"""
+        dark = self.host.settings.get("theme", "dark") != "light"
+        preview, truncated = yt_core.description_preview(
+            self._detail_description)
+        # 省略プレビューは控えめな色、全文そのままなら本文色
+        color = ("#aaaaaa" if dark else "#606060") if truncated else \
+            ("#e8e8e8" if dark else "#222222")
+        self.desc_preview.setStyleSheet(f"color:{color};")
+        self.desc_preview.setText(preview)
+        self.desc_toggle.setVisible(truncated)
+        if not truncated:
+            self.desc_toggle.setChecked(False)
+        self.detail_desc.setHtml(
+            yt_core.description_html(self._detail_description, dark=dark))
+        self.detail_desc.verticalScrollBar().setValue(0)
+        shown = truncated and self.desc_toggle.isChecked()
+        self.detail_desc.setVisible(shown)
+        self.desc_preview.setVisible(not shown)
+        self.desc_toggle.setText("閉じる" if shown else "もっと見る")
 
     def show_detail(self, info):
         self.detail_title.setText(info.get("title") or "")
         self.detail_channel.setText(
             info.get("channel") or info.get("uploader") or "")
-        self.detail_desc.setPlainText(info.get("description") or "")
+        self._detail_description = info.get("description") or ""
+        self.desc_toggle.setChecked(False)
+        self.refresh_description()
         self.chapter_list.clear()
         for ch in yt_core.chapters_from_info(info):
             item = QListWidgetItem(
@@ -1768,6 +2034,7 @@ class MainWindow(QMainWindow):
         self._first_frame_logged = False
         self._last_pos = 0.0
         self._last_pos_time = 0.0
+        self._live_behind_state = None  # ライブ遅れ表示のヒステリシス状態
         self._fullscreen = False
         self._workers = {}  # worker -> (on_done, on_failed)
         self.thumb_loader = ThumbnailLoader()
@@ -2299,6 +2566,15 @@ class MainWindow(QMainWindow):
         self.video_container.setStyleSheet("background: black;")
         if save:
             self.update_setting("theme", theme)
+        else:
+            self.settings["theme"] = theme
+        # チャットの色分けはテーマで変わるため描き直す
+        panel = getattr(self, "panel", None)
+        if panel is not None and hasattr(panel, "chat_list"):
+            panel.chat_list.doItemsLayout()
+            panel.chat_list.viewport().update()
+        if panel is not None and hasattr(panel, "refresh_description"):
+            panel.refresh_description()
 
     def set_subtitle_font_size(self, size):
         self.update_setting("subtitle_font_size", int(size))
@@ -2449,6 +2725,7 @@ class MainWindow(QMainWindow):
         self._audio_403_last_switch = 0.0
         self._last_pos = 0.0
         self._last_pos_time = time.monotonic()
+        self._live_behind_state = None
         # 最初の映像までの計測の読み込み開始時刻
         try:
             self._play_load_start = time.monotonic()
@@ -3495,17 +3772,9 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _chat_item(message):
-        head = message.get("author") or "（名前なし）"
-        role = yt_core.chat_role_label(message.get("roles"))
-        if role:
-            head += f"（{role}）"
-        if message.get("amount"):
-            head += f" [{message['amount']}]"
-        text = message.get("text") or ""
-        if message.get("kind") == "membership" and not text:
-            text = "メンバーになりました"
-        return (f"{head}: {text}", message.get("id") or "",
-                message.get("author_id") or "")
+        # 表示（名前・役割・金額・絵文字の色分け）はパネル側の
+        # ChatItemDelegate がメッセージ辞書から描く
+        return message
 
     def _chat_tick(self, position):
         """on_tickから呼ばれるチャットの追従処理（軽い処理だけ）。"""
@@ -3800,11 +4069,16 @@ class MainWindow(QMainWindow):
         if duration and not self._seeking:
             self.seek_slider.setValue(int(pos / duration * 1000))
         if is_live:
+            # 遅れ秒数はセグメント到着で数秒揺れるため、単一閾値だと
+            # 表示/非表示がちらつく。ヒステリシス＋平滑化で判定する。
             behind = max(duration - pos, 0)
+            shown_behind, self._live_behind_state = (
+                yt_core.update_live_behind(self._live_behind_state, behind))
             self.time_label.setText(
-                f"ライブ（{yt_core.format_time(behind)}遅れ）"
-                if behind > 5 else "ライブ")
+                f"ライブ（{yt_core.format_time(round(shown_behind))}遅れ）"
+                if shown_behind is not None else "ライブ")
         else:
+            self._live_behind_state = None
             self.time_label.setText(
                 f"{yt_core.format_time(pos)} / {yt_core.format_time(duration)}")
         try:
