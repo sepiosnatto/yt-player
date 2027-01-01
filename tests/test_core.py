@@ -108,7 +108,7 @@ class PotProviderTest(unittest.TestCase):
             {"youtube": {"player_client": ["tv_downgraded"]}})
 
     def test_default_setting_enabled(self):
-        self.assertTrue(yt_core.DEFAULT_SETTINGS["pot_enabled"])
+        self.assertFalse(yt_core.DEFAULT_SETTINGS["pot_enabled"])
 
     @staticmethod
     def _fmt(height, vcodec="vp9", acodec="none"):

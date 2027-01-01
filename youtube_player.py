@@ -1202,7 +1202,7 @@ class SettingsDialog(QDialog):
         self.pot_chk = QCheckBox(
             "PO Token providerを使う（帯域制限対策・要取得）")
         self.pot_chk.setChecked(
-            bool(self.host.settings.get("pot_enabled", True)))
+            bool(self.host.settings.get("pot_enabled", False)))
         self.pot_chk.toggled.connect(
             lambda v: self.host.update_setting("pot_enabled", v))
         lay.addWidget(self.pot_chk)
@@ -1946,7 +1946,7 @@ class MainWindow(QMainWindow):
                 cookiefile=COOKIES_PATH if self.logged_in else None,
                 use_ad_context=use_ad,
                 pot_enabled=bool(
-                    self.settings.get("pot_enabled", True)),
+                    self.settings.get("pot_enabled", False)),
                 quality_cap=int(self.settings.get("quality_cap", 1080))),
             lambda info: self.on_resolved(info, token),
             lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))

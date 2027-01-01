@@ -36,7 +36,7 @@ DEFAULT_SETTINGS = {
     "sponsorblock_categories": ["sponsor", "selfpromo"],
     # PO Token provider（bgutil script）。生成スクリプトが
     # tools/ 配下に取得済みのときだけ実際に有効になる。
-    "pot_enabled": True,
+    "pot_enabled": False,
 }
 
 
