@@ -1641,6 +1641,36 @@ def delete_playlist(cookies, playlist_id, brand_account_id=None):
                           brand_account_id=brand_account_id)
 
 
+def fetch_playlist_metadata(cookies, playlist_id,
+                            brand_account_id=None):
+    """再生リストの現在の名前・説明・公開範囲（取れた分だけ）。"""
+    data = innertube_browse(cookies, f"VL{playlist_id}",
+                            brand_account_id=brand_account_id)
+    return yt_core.parse_playlist_metadata(data)
+
+
+def edit_playlist_metadata(cookies, playlist_id, title=None,
+                           description=None, privacy=None,
+                           brand_account_id=None):
+    """名前・説明・公開範囲を変更する（browse/edit_playlist）。
+
+    Noneの項目は送らない。HTTP 200でも STATUS_FAILED なら失敗。
+    """
+    body = yt_core.playlist_metadata_edit_body(
+        playlist_id, title=title, description=description,
+        privacy=privacy)
+    if not body["actions"]:
+        raise InnerTubeError(0, "変更する項目がありません。")
+    data = innertube_post("browse/edit_playlist", body, cookies,
+                          brand_account_id=brand_account_id)
+    ok, reason = yt_core.playlist_edit_status(data)
+    if not ok:
+        raise InnerTubeError(
+            400, "InnerTube browse/edit_playlist が"
+            f"失敗を返しました: {reason}")
+    return data
+
+
 def fetch_video_state(cookies, video_id, brand_account_id=None):
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
@@ -3078,6 +3108,10 @@ class RightPanel(QWidget):
         self.new_playlist_btn.clicked.connect(
             lambda: self.host.show_create_playlist_dialog())
         pl_btn_row.addWidget(self.new_playlist_btn, 1)
+        self.edit_playlist_btn = QPushButton("選択中を編集")
+        self.edit_playlist_btn.clicked.connect(
+            self.host.edit_selected_playlist)
+        pl_btn_row.addWidget(self.edit_playlist_btn)
         self.delete_playlist_btn = QPushButton("選択中を削除")
         self.delete_playlist_btn.clicked.connect(
             self.host.delete_selected_playlist)
@@ -8543,7 +8577,7 @@ class MainWindow(QMainWindow):
                 self.panel.playlists_list.addItem(item)
             self.panel.lists_status.setText(
                 f"再生リスト: {len(playlists)}件"
-                "（クリックで中身を表示、右クリックで削除）")
+                "（クリックで中身を表示、右クリックで編集・削除）")
 
         self.run_worker(lambda: fetch_my_playlists(
                 cookies, brand_account_id=brand_id), done,
@@ -8890,13 +8924,201 @@ class MainWindow(QMainWindow):
         if not isinstance(playlist, dict) or not playlist.get("id"):
             return
         menu = QMenu(list_widget)
+        edit_action = menu.addAction("この再生リストを編集…")
+        # あとで見る／高評価などは編集・削除対象外（選べない形で見せる）
+        edit_action.setEnabled(
+            yt_core.is_editable_playlist(playlist["id"]))
+        edit_action.triggered.connect(
+            lambda: self.show_edit_playlist_dialog(playlist))
         delete_action = menu.addAction("この再生リストを削除…")
-        # あとで見る／高評価などは削除対象外（選べない形で見せる）
         delete_action.setEnabled(
             yt_core.is_deletable_playlist(playlist["id"]))
         delete_action.triggered.connect(
             lambda: self.confirm_delete_playlist(playlist))
         menu.exec(list_widget.mapToGlobal(pos))
+
+    def edit_selected_playlist(self):
+        item = self.panel.playlists_list.currentItem()
+        playlist = item.data(Qt.UserRole) if item else None
+        if not playlist:
+            self.notice("編集する再生リストを一覧から選んでください。")
+            return
+        self.show_edit_playlist_dialog(playlist)
+
+    def show_edit_playlist_dialog(self, playlist):
+        """再生リスト編集ダイアログ（名前・説明・公開範囲）。
+
+        現在値は開いた後に取得して初期表示する。取得できなかった
+        項目は「現在のまま」として送らない（説明を空で消したり、
+        公開範囲を勝手に変えたりしない）。変更した項目だけ送る。
+        """
+        if not playlist or not playlist.get("id"):
+            return
+        if not yt_core.is_editable_playlist(playlist["id"]):
+            self.notice(
+                f"「{playlist.get('title') or playlist['id']}」は"
+                "編集できません。\nあとで見る／高評価などのシステム系や、"
+                "保存しただけの再生リストは対象外です。")
+            return
+        if not self.require_login("再生リストの編集"):
+            return
+        pid = playlist["id"]
+        # 現在値（不明はNone。取得できたら埋める）
+        initial = {"title": playlist.get("title") or "",
+                   "description": playlist.get("description"),
+                   "privacy": yt_core.normalize_playlist_privacy(
+                       playlist.get("privacy"))}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("再生リストを編集")
+        lay = QVBoxLayout(dialog)
+        lay.addWidget(QLabel("名前"))
+        name_input = QLineEdit(initial["title"])
+        name_input.setMaxLength(yt_core.PLAYLIST_TITLE_MAX)
+        lay.addWidget(name_input)
+        lay.addWidget(QLabel("説明"))
+        desc_input = QPlainTextEdit(initial["description"] or "")
+        desc_input.setPlaceholderText(
+            "説明（現在の説明を取得中…"
+            if initial["description"] is None else "説明")
+        desc_input.setMaximumHeight(100)
+        lay.addWidget(desc_input)
+        privacy_row = QHBoxLayout()
+        privacy_row.addWidget(QLabel("公開範囲"))
+        privacy_combo = QComboBox()
+        # 現在値不明の間は先頭が「現在のまま」（data=None＝送らない）
+        privacy_combo.addItem("現在のまま（取得中…）", None)
+        for value, label in yt_core.PLAYLIST_PRIVACY_OPTIONS:
+            privacy_combo.addItem(label, value)
+        if initial["privacy"]:
+            privacy_combo.setCurrentIndex(
+                privacy_combo.findData(initial["privacy"]))
+        privacy_row.addWidget(privacy_combo, 1)
+        lay.addLayout(privacy_row)
+        error_label = QLabel("")
+        error_label.setWordWrap(True)
+        lay.addWidget(error_label)
+        btn_row = QHBoxLayout()
+        save_btn = QPushButton("保存")
+        cancel_btn = QPushButton("キャンセル")
+        btn_row.addWidget(save_btn, 1)
+        btn_row.addWidget(cancel_btn)
+        lay.addLayout(btn_row)
+        cancel_btn.clicked.connect(dialog.reject)
+        name_input.setFocus()
+        touched = {"name": False, "desc": False, "privacy": False}
+        name_input.textEdited.connect(
+            lambda _t: touched.__setitem__("name", True))
+        desc_input.textChanged.connect(
+            lambda: touched.__setitem__("desc", True))
+        privacy_combo.activated.connect(
+            lambda _i: touched.__setitem__("privacy", True))
+
+        cookies = dict(self.cookies)
+        brand_id = self._brand_account_id()
+
+        def metadata_done(meta):
+            if not isinstance(meta, dict):
+                return
+            if meta.get("title"):
+                initial["title"] = meta["title"]
+                if not touched["name"]:
+                    name_input.setText(meta["title"])
+                    touched["name"] = False
+            if "description" in meta:
+                initial["description"] = meta["description"]
+                if not touched["desc"]:
+                    desc_input.setPlainText(meta["description"])
+                    touched["desc"] = False
+            if initial["description"] is None:
+                desc_input.setPlaceholderText(
+                    "説明（現在の説明は取得できませんでした。"
+                    "空のまま保存しても消えません）")
+            else:
+                desc_input.setPlaceholderText("説明")
+            privacy = yt_core.normalize_playlist_privacy(
+                meta.get("privacy"))
+            if privacy:
+                initial["privacy"] = privacy
+                if not touched["privacy"]:
+                    privacy_combo.setCurrentIndex(
+                        privacy_combo.findData(privacy))
+            if initial["privacy"]:
+                privacy_combo.setItemText(0, "現在のまま")
+            else:
+                privacy_combo.setItemText(
+                    0, "現在のまま（取得できませんでした）")
+
+        def metadata_failed(_msg):
+            # 現在値が取れなくても編集自体は続行できる
+            # （不明項目は送らないので安全側）
+            if initial["description"] is None:
+                desc_input.setPlaceholderText(
+                    "説明（現在の説明は取得できませんでした。"
+                    "空のまま保存しても消えません）")
+            if not initial["privacy"]:
+                privacy_combo.setItemText(
+                    0, "現在のまま（取得できませんでした）")
+
+        self.run_worker(
+            lambda: fetch_playlist_metadata(
+                cookies, pid, brand_account_id=brand_id),
+            metadata_done, metadata_failed)
+
+        def submit():
+            title, error = yt_core.validate_playlist_title(
+                name_input.text())
+            if error:
+                error_label.setText(error)
+                name_input.setFocus()
+                return
+            description, error = \
+                yt_core.validate_playlist_description(
+                    desc_input.toPlainText())
+            if error:
+                error_label.setText(error)
+                desc_input.setFocus()
+                return
+            # 変更した項目だけ送る。不明だった説明は、入力された
+            # 場合だけ送る（空のままなら現在の説明を消さない）
+            send_title = title if title != initial["title"] else None
+            if initial["description"] is None:
+                send_desc = description if description else None
+            else:
+                send_desc = (description
+                             if description != initial["description"]
+                             else None)
+            chosen = privacy_combo.currentData()
+            send_privacy = (chosen if chosen
+                            and chosen != initial["privacy"] else None)
+            if (send_title is None and send_desc is None
+                    and send_privacy is None):
+                error_label.setText("変更がありません。")
+                return
+            save_btn.setEnabled(False)
+            cancel_btn.setEnabled(False)
+            error_label.setText("保存中…")
+
+            def done(_result):
+                dialog.accept()
+                self.status_label.setText(
+                    f"再生リスト「{title}」を更新しました。")
+                self.load_my_playlists()
+
+            def failed(msg):
+                save_btn.setEnabled(True)
+                cancel_btn.setEnabled(True)
+                error_label.setText("")
+                self._handle_innertube_error(msg, "再生リストの編集")
+
+            self.run_worker(
+                lambda: edit_playlist_metadata(
+                    cookies, pid, title=send_title,
+                    description=send_desc, privacy=send_privacy,
+                    brand_account_id=brand_id),
+                done, failed)
+
+        save_btn.clicked.connect(submit)
+        dialog.exec()
 
     def delete_selected_playlist(self):
         item = self.panel.playlists_list.currentItem()

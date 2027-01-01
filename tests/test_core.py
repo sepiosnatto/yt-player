@@ -1479,6 +1479,57 @@ class TestInnerTubeParsers(unittest.TestCase):
         for pid in ("WL", "LL", "LM", "RDabc", "OLAK5uy_abc",
                     "", None, 123):
             self.assertFalse(yt_core.is_deletable_playlist(pid), pid)
+            self.assertFalse(yt_core.is_editable_playlist(pid), pid)
+        self.assertTrue(yt_core.is_editable_playlist("PLabc123"))
+
+    def test_playlist_metadata_edit_body(self):
+        body = yt_core.playlist_metadata_edit_body(
+            "PLabc123", title="新しい名前", description="説明",
+            privacy="UNLISTED")
+        self.assertEqual(body["playlistId"], "PLabc123")
+        self.assertEqual(body["actions"], [
+            {"action": "ACTION_SET_PLAYLIST_NAME",
+             "playlistName": "新しい名前"},
+            {"action": "ACTION_SET_PLAYLIST_DESCRIPTION",
+             "playlistDescription": "説明"},
+            {"action": "ACTION_SET_PLAYLIST_PRIVACY",
+             "playlistPrivacy": "UNLISTED"}])
+        # 変更項目だけ送る（説明の空文字は消去として送る）
+        body = yt_core.playlist_metadata_edit_body(
+            "PLabc123", description="")
+        self.assertEqual(body["actions"], [
+            {"action": "ACTION_SET_PLAYLIST_DESCRIPTION",
+             "playlistDescription": ""}])
+        # 変更なし・不正な公開範囲はアクション無し
+        self.assertEqual(
+            yt_core.playlist_metadata_edit_body("PLabc123")["actions"],
+            [])
+        self.assertEqual(yt_core.playlist_metadata_edit_body(
+            "PLabc123", privacy="EVERYONE")["actions"], [])
+        # 公開範囲の表記ゆれ
+        self.assertEqual(yt_core.normalize_playlist_privacy("限定公開"),
+                         "UNLISTED")
+        self.assertIsNone(yt_core.normalize_playlist_privacy("?"))
+        self.assertIsNone(yt_core.normalize_playlist_privacy(None))
+        desc, error = yt_core.validate_playlist_description(
+            "あ" * (yt_core.PLAYLIST_DESCRIPTION_MAX + 1))
+        self.assertEqual(desc, "")
+        self.assertIn("文字以内", error)
+
+    def test_parse_playlist_metadata(self):
+        data = {"header": {"playlistHeaderRenderer": {
+            "title": {"simpleText": "マイリスト"},
+            "descriptionText": {"runs": [{"text": "猫の"}]},
+            "privacy": "UNLISTED"}}}
+        self.assertEqual(yt_core.parse_playlist_metadata(data), {
+            "title": "マイリスト", "description": "猫の",
+            "privacy": "UNLISTED"})
+        # 取れない項目はキー無し（不明＝現在のまま）
+        self.assertEqual(yt_core.parse_playlist_metadata({}), {})
+        self.assertEqual(yt_core.parse_playlist_metadata(None), {})
+        data = {"x": {"privacyStatus": "公開"}}
+        self.assertEqual(yt_core.parse_playlist_metadata(data),
+                         {"privacy": "PUBLIC"})
 
     def test_playback_tracking(self):
         data = {"playbackTracking": {"videostatsPlaybackUrl": {

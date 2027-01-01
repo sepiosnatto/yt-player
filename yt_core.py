@@ -2961,12 +2961,18 @@ def parse_innertube_playlists(data, limit=100):
     playlists = []
     seen = set()
 
-    def add(pid, title, count_text=""):
+    def add(pid, title, count_text="", privacy=None):
         if not pid or pid in seen or len(playlists) >= limit:
             return
         seen.add(pid)
-        playlists.append({"id": pid, "title": title or pid,
-                          "count_text": count_text})
+        entry = {"id": pid, "title": title or pid,
+                 "count_text": count_text}
+        # 公開範囲が読み取れた場合だけ保持（編集画面の初期表示用。
+        # 不明なものはキー無し＝「現在のまま」と区別する）
+        privacy = normalize_playlist_privacy(privacy)
+        if privacy:
+            entry["privacy"] = privacy
+        playlists.append(entry)
 
     def walk(node):
         if len(playlists) >= limit:
@@ -2977,13 +2983,18 @@ def parse_innertube_playlists(data, limit=100):
                 if isinstance(pr, dict) and pr.get("playlistId"):
                     add(pr["playlistId"], _runs_text(pr.get("title")),
                         _runs_text(pr.get("videoCountText")
-                                   or pr.get("videoCountShortText")))
+                                   or pr.get("videoCountShortText")),
+                        pr.get("privacy") or pr.get("privacyStatus"))
                     return
             lk = node.get("lockupViewModel")
             if isinstance(lk, dict) and lk.get("contentId"):
                 if "PLAYLIST" in (lk.get("contentType") or ""):
                     title, meta, _ = _lockup_texts(lk)
-                    add(lk["contentId"], title, meta[0] if meta else "")
+                    privacy = next(
+                        (m for m in meta
+                         if normalize_playlist_privacy(m)), None)
+                    add(lk["contentId"], title, meta[0] if meta else "",
+                        privacy)
                     return
             for v in node.values():
                 walk(v)
@@ -3449,6 +3460,151 @@ def is_deletable_playlist(playlist_id):
     if playlist_id in SYSTEM_PLAYLIST_IDS:
         return False
     return playlist_id.startswith("PL")
+
+
+# 編集も削除と同じ対象だけ（自分のPL…のみ。WL/LLは対象外）。
+is_editable_playlist = is_deletable_playlist
+
+# 公式の上限（説明5000文字）。超えたら送る前に止める。
+PLAYLIST_DESCRIPTION_MAX = 5000
+
+_PLAYLIST_PRIVACY_ALIASES = {
+    "PRIVATE": "PRIVATE", "UNLISTED": "UNLISTED", "PUBLIC": "PUBLIC",
+    "非公開": "PRIVATE", "限定公開": "UNLISTED", "公開": "PUBLIC",
+    "Private": "PRIVATE", "Unlisted": "UNLISTED", "Public": "PUBLIC",
+}
+
+
+def normalize_playlist_privacy(value):
+    """公開範囲の表記ゆれを PRIVATE/UNLISTED/PUBLIC へ寄せる。
+
+    判定できなければ None（勝手に非公開扱いにしない。編集画面で
+    「現在のまま」と区別するため）。
+    """
+    if not isinstance(value, str):
+        return None
+    return _PLAYLIST_PRIVACY_ALIASES.get(value.strip())
+
+
+def validate_playlist_description(description):
+    """再生リスト説明を検証する。(説明, エラー文) を返す。"""
+    text = str(description or "")
+    if len(text) > PLAYLIST_DESCRIPTION_MAX:
+        return "", (f"説明は{PLAYLIST_DESCRIPTION_MAX}文字以内に"
+                    f"してください（現在{len(text)}文字）。")
+    return text, ""
+
+
+def playlist_metadata_edit_body(playlist_id, title=None,
+                                description=None, privacy=None,
+                                on_behalf_of_user=None):
+    """名前・説明・公開範囲の変更ペイロード（browse/edit_playlist）。
+
+    公式Web／ytmusicapiと同じアクション形:
+    ACTION_SET_PLAYLIST_NAME（playlistName）／
+    ACTION_SET_PLAYLIST_DESCRIPTION（playlistDescription、""で消去）／
+    ACTION_SET_PLAYLIST_PRIVACY（playlistPrivacy）。
+    Noneの項目は送らない（変わっていない項目で上書きしないため。
+    特に説明が読み取れなかったときに空で消さない）。
+    変更が1つも無ければ actions は空（呼び出し側で送信を止める）。
+    不正な公開範囲は送らない（意図せず公開・非公開化しない）。
+    """
+    actions = []
+    if title is not None:
+        actions.append({"action": "ACTION_SET_PLAYLIST_NAME",
+                        "playlistName": title})
+    if description is not None:
+        actions.append({"action": "ACTION_SET_PLAYLIST_DESCRIPTION",
+                        "playlistDescription": description})
+    privacy = normalize_playlist_privacy(privacy)
+    if privacy is not None:
+        actions.append({"action": "ACTION_SET_PLAYLIST_PRIVACY",
+                        "playlistPrivacy": privacy})
+    return {"context": innertube_context(on_behalf_of_user),
+            "playlistId": playlist_id, "actions": actions}
+
+
+def parse_playlist_metadata(data):
+    """再生リストページ（VL…）応答から現在の名前・説明・公開範囲。
+
+    取れた項目だけ入れた dict を返す（取れない項目はキー無し。
+    編集画面で「不明＝現在のまま」と区別するため）。
+    ヘッダ系レンダラを優先し、公開範囲は privacy/privacyStatus
+    フィールドと表示ラベル（非公開等）の両方を見る。
+    """
+    result = {}
+    if not isinstance(data, dict):
+        return result
+    headers = []
+
+    def collect(node):
+        if isinstance(node, dict):
+            for key in ("playlistHeaderRenderer",
+                        "playlistSidebarPrimaryInfoRenderer",
+                        "playlistMetadataRenderer",
+                        "editablePlaylistHeaderRenderer"):
+                header = node.get(key)
+                if isinstance(header, dict):
+                    headers.append(header)
+            for v in node.values():
+                collect(v)
+        elif isinstance(node, list):
+            for v in node:
+                collect(v)
+
+    collect(data)
+
+    def text_of(node, keys):
+        for key in keys:
+            value = node.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            text = _runs_text(value).strip()
+            if text:
+                return text
+        return ""
+
+    for header in headers:
+        if "title" not in result:
+            title = text_of(header, ("title",))
+            if title:
+                result["title"] = title
+        if "description" not in result:
+            desc = text_of(header, ("description", "descriptionText"))
+            if desc:
+                result["description"] = desc
+        if "privacy" not in result:
+            for key in ("privacy", "privacyStatus"):
+                privacy = normalize_playlist_privacy(header.get(key))
+                if privacy:
+                    result["privacy"] = privacy
+                    break
+
+    # ヘッダで取れなければ全体から公開範囲らしい値を探す
+    # （バッジ等の表示ラベル含む。動画側の値を拾わないよう
+    # キー名が privacy 系のものと、単独の表示ラベルだけ見る）
+    if "privacy" not in result:
+        found = []
+
+        def walk(node):
+            if found:
+                return
+            if isinstance(node, dict):
+                for key in ("privacy", "privacyStatus"):
+                    privacy = normalize_playlist_privacy(node.get(key))
+                    if privacy:
+                        found.append(privacy)
+                        return
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(data)
+        if found:
+            result["privacy"] = found[0]
+    return result
 
 
 def parse_playback_tracking_url(data):
