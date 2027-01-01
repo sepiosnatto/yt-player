@@ -131,7 +131,7 @@ DEFAULT_SETTINGS = {
     "continuous_mode": "auto",
     "search_include_shorts": False,  # 検索でShortsを含める既定値
     "subtitle_lang": "ja",          # 字幕の優先言語
-    "cc_on": True,                  # 字幕表示ON/OFF（次回起動へ引き継ぐ）
+    "cc_on": False,                  # 字幕表示ON/OFF（次回起動へ引き継ぐ）
     "subtitle_font_size": 16,       # 字幕バーのフォントサイズ(pt)
     "theme": "dark",                # "dark" | "light"
     "always_on_top": False,

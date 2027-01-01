@@ -420,9 +420,9 @@ class TestHistorySettings(unittest.TestCase):
 
     def test_cc_on_setting_persisted(self):
         # 字幕ON/OFFは既定ONで、OFFが次回起動（再読み込み）へ残る
-        self.assertTrue(yt_core.DEFAULT_SETTINGS["cc_on"])
+        self.assertFalse(yt_core.DEFAULT_SETTINGS["cc_on"])
         path = os.path.join(self.dir, "settings.json")
-        self.assertTrue(yt_core.load_settings(path)["cc_on"])
+        self.assertFalse(yt_core.load_settings(path)["cc_on"])
         settings = yt_core.load_settings(path)
         settings["cc_on"] = False
         yt_core.save_settings(path, settings)
@@ -430,7 +430,7 @@ class TestHistorySettings(unittest.TestCase):
         # 真偽値でない壊れた値は既定のONへ戻す
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"cc_on": "off"}, f)
-        self.assertTrue(yt_core.load_settings(path)["cc_on"])
+        self.assertFalse(yt_core.load_settings(path)["cc_on"])
 
     def test_cc_on_wiring_in_player(self):
         # 起動時復元・字幕バー/全画面CC/設定画面の連動が結線されている
@@ -438,7 +438,7 @@ class TestHistorySettings(unittest.TestCase):
         with open(os.path.join(root, "youtube_player.py"),
                   encoding="utf-8") as f:
             src = f.read()
-        self.assertIn('self.cc_on = bool(self.settings.get("cc_on", True))',
+        self.assertIn('self.cc_on = bool(self.settings.get("cc_on", False))',
                       src)
         self.assertIn("self.cc_btn.setChecked(self.cc_on)", src)
         self.assertIn('self.update_setting("cc_on", self.cc_on)', src)

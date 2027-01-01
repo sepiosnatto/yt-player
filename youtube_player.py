@@ -3718,7 +3718,7 @@ class SettingsDialog(QDialog):
     def _subtitles(self, lay):
         sub_lay = self._group(lay, "字幕")
         self.cc_chk = QCheckBox("字幕を表示する（CC）")
-        self.cc_chk.setChecked(bool(self.host.settings.get("cc_on", True)))
+        self.cc_chk.setChecked(bool(self.host.settings.get("cc_on", False)))
         # 字幕バーのCCを経由して保存・全画面CC同期まで一本化する
         self.cc_chk.toggled.connect(
             lambda v: self.host.cc_btn.setChecked(bool(v)))
@@ -3860,8 +3860,8 @@ class MainWindow(QMainWindow):
         self.pending_seek = 0.0
         self.cues = []
         self.subtitle_tracks = []
-        # 字幕ON/OFFは前回の状態を復元する（既定ON）
-        self.cc_on = bool(self.settings.get("cc_on", True))
+        # 字幕ON/OFFは前回の状態を復元する（既定OFF）
+        self.cc_on = bool(self.settings.get("cc_on", False))
         # 字幕バーの状態（取得中/字幕なし/ありでボタン有効・無効を切替）
         self._subtitle_has_video = False
         self._subtitle_loading = False
