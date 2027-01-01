@@ -6,7 +6,7 @@
 Cookieを data/cookies.txt に保存してyt-dlpとInnerTubeの両方に使う。
 字幕一覧モード・SponsorBlock・通常コメント表示・ライブチャット
 （表示・投稿・チャットリプレイ）を実装済み。
-Musicモードは段階3後半で実装予定。
+Musicモード（ホーム／再生中キュー・歌詞／検索／ライブラリ）も実装済み。
 
 起動（Windows）:
     py -m pip install -r requirements.txt
@@ -20,6 +20,7 @@ import math
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -61,6 +62,7 @@ if hasattr(os, "add_dll_directory"):
 
 sys.path.insert(0, BASE_DIR)
 import yt_core  # noqa: E402
+import yt_icons  # noqa: E402
 
 try:
     from PySide6.QtCore import (
@@ -71,12 +73,14 @@ try:
         QTextDocument,
     )
     from PySide6.QtWidgets import (
-        QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+        QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication,
+        QCheckBox, QComboBox, QDialog,
         QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
         QListWidgetItem, QMainWindow, QMenu,
-        QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
+        QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
+        QSpinBox, QSplitter,
         QSizePolicy, QStackedWidget, QStyledItemDelegate, QStyle,
-        QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
+        QStyleOptionSlider, QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
         QWidget,
     )
 except ImportError:
@@ -107,6 +111,113 @@ class Worker(QObject):
             except Exception as e:  # noqa: BLE001
                 self.failed.emit(self, str(e))
         threading.Thread(target=run, daemon=True).start()
+
+
+class ClickSeekSlider(QSlider):
+    """クリックした位置へ直接ジャンプするシークバー（nico-player移植）。
+
+    標準のQSliderは溝をクリックしてもページステップ分しか動かない。
+    押した位置から値を計算してその場でセットし、確定は既存の
+    sliderPressed / sliderReleased（_seeking / on_seek_released）に委ねる。
+    そのため確定シークは従来通り _seek_to に乗り、SABR遠距離シークの
+    中継張り替えやライブチャット追従もそのまま効く。
+    ドラッグ中はマウス移動に追随して値を更新する（シークは離した時点）。
+    """
+
+    def _set_value_from_pos(self, x):
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        style = self.style()
+        groove = style.subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = style.subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        ratio = yt_core.slider_ratio_from_pos(
+            x, groove.x(), groove.width(), handle.width(),
+            inverted=self.invertedAppearance())
+        if ratio is None:
+            return
+        span = self.maximum() - self.minimum()
+        self.setValue(self.minimum() + round(ratio * span))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            self._set_value_from_pos(event.position().x())
+            self.setSliderDown(True)
+            self.sliderPressed.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown() and (event.buttons() & Qt.LeftButton):
+            self._set_value_from_pos(event.position().x())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isSliderDown():
+            self.setSliderDown(False)
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+# Qtキー → yt_core.playback_key_action 用のキー名
+_PLAYBACK_KEY_NAMES = {
+    Qt.Key_Left: "left",
+    Qt.Key_Right: "right",
+    Qt.Key_Up: "up",
+    Qt.Key_Down: "down",
+    Qt.Key_F: "f",
+    Qt.Key_F11: "f11",
+    Qt.Key_Space: "space",
+    Qt.Key_Escape: "escape",
+}
+
+
+def _focus_kind(widget):
+    """フォーカス中ウィジェットの種別（nico-playerの判定を移植）。
+
+    文字入力欄・コンボ・スピンボックスは文字入力として扱い、
+    スペースやFを奪わない。スライダー・一覧は矢印キーを自分で使う。
+    コンボの編集用入力欄など内部の子ウィジェットも親をたどって拾う。
+    """
+    if widget is None or not isinstance(widget, QWidget):
+        return None
+    if isinstance(widget, QComboBox):
+        return "combo"
+    if isinstance(widget, QAbstractSpinBox):
+        return "spin"
+    if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
+        return "text"
+    if isinstance(widget, QAbstractSlider):
+        return "slider"
+    if isinstance(widget, QAbstractItemView):
+        return "list"
+    parent = widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QComboBox):
+            return "combo"
+        if isinstance(parent, QAbstractSpinBox):
+            return "spin"
+        if isinstance(parent, (QTextEdit, QPlainTextEdit)):
+            return "text"
+        parent = parent.parentWidget()
+    return None
+
+
+def _icon_button(tooltip, width, icon_size=20):
+    """操作バーのアイコンボタン（ツールチップ＋指カーソル、nico式）。"""
+    btn = QPushButton()
+    btn.setToolTip(tooltip)
+    btn.setFixedWidth(width)
+    btn.setFixedHeight(28)
+    btn.setIconSize(QSize(icon_size, icon_size))
+    btn.setCursor(Qt.PointingHandCursor)
+    return btn
 
 
 # サムネイル表示サイズ（nico-playerと同じ112x63。右パネル400px幅で
@@ -935,6 +1046,101 @@ def send_live_chat(cookies, params, text):
     return yt_core.parse_live_chat_send_result(data)
 
 
+def music_post(endpoint, body, cookies, mobile=False, timeout=20):
+    """YouTube Music InnerTubeへPOSTする。失敗時はInnerTubeError。"""
+    url = (f"{yt_core.MUSIC_ORIGIN}/youtubei/v1/{endpoint}"
+           f"?key={yt_core.MUSIC_API_KEY}&prettyPrint=false")
+    payload = dict(body)
+    payload["context"] = yt_core.music_context(mobile=mobile)
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers=yt_core.music_headers(cookies))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+            detail = (data.get("error") or {}).get("message") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        raise InnerTubeError(
+            e.code, f"Music {endpoint} がHTTP {e.code}を返しました"
+            + (f": {detail}" if detail else "")) from e
+    except OSError as e:
+        raise InnerTubeError(0, f"通信に失敗しました: {e}") from e
+
+
+def fetch_music_home(cookies):
+    data = music_post("browse", {"browseId": "FEmusic_home"}, cookies)
+    return yt_core.parse_music_items(data, limit=120)
+
+
+def fetch_music_search(cookies, query, filter_key="all"):
+    body = {"query": query}
+    params = yt_core.MUSIC_SEARCH_PARAMS.get(filter_key)
+    if params:
+        body["params"] = params
+    data = music_post("search", body, cookies)
+    entries = yt_core.parse_music_items(data, limit=60)
+    if entries:
+        return entries, None
+    # Music検索が空なら通常YouTube検索へ落とす（理由は表示側へ返す）
+    fallback = search_videos(query, False, cookies)
+    for entry in fallback:
+        entry.setdefault("kind", "video")
+    return fallback, "Music検索が空だったため通常検索の結果を表示しています。"
+
+
+def fetch_music_library(cookies, section):
+    browse_id = yt_core.MUSIC_LIBRARY_BROWSE[section]
+    data = music_post("browse", {"browseId": browse_id}, cookies)
+    return yt_core.parse_music_items(data, limit=200)
+
+
+def fetch_music_collection(cookies, browse_id):
+    data = music_post("browse", {"browseId": browse_id}, cookies)
+    return yt_core.parse_music_collection(data, limit=300)
+
+
+def fetch_music_lyrics(cookies, video_id):
+    """歌詞を取る。同期歌詞（Android名義）→通常歌詞の順に試す。
+
+    歌詞タブ自体が無い曲はNone。取得失敗もNoneに落とし、
+    表示側で「歌詞がありません」と出す（再生は止めない）。
+    """
+    if not video_id:
+        return None
+    try:
+        data = music_post("next", {"videoId": video_id}, cookies)
+    except InnerTubeError:
+        return None
+    browse_id = yt_core.parse_music_lyrics_browse_id(data)
+    if not browse_id:
+        return None
+    for mobile in (True, False):
+        try:
+            data = music_post("browse", {"browseId": browse_id},
+                              cookies, mobile=mobile)
+        except InnerTubeError:
+            continue
+        lyrics = yt_core.parse_music_lyrics(data)
+        if lyrics and (lyrics["timed"] or not mobile):
+            return lyrics
+        if lyrics:
+            plain = lyrics
+    return locals().get("plain")
+
+
+def fetch_artwork(url):
+    """ジャケット画像のバイト列を取る（表示側でQPixmap化）。"""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read()
+
+
 def report_playback(cookies, video_id):
     """再生開始をYouTube側へ報告する（履歴・おすすめ学習用）。
 
@@ -1095,14 +1301,34 @@ class RightPanel(QWidget):
         layout.setSpacing(4)
 
         top = QHBoxLayout()
+        top.setSpacing(4)
         self.detach_btn = QPushButton("分離")
+        self.detach_btn.setToolTip("パネルを別ウィンドウに分離 / 合体")
         self.detach_btn.clicked.connect(lambda: self.detach_requested.emit())
         self.music_btn = QPushButton("Music")
+        self.music_btn.setCheckable(True)
+        self.music_btn.setToolTip("Musicモードと動画モードを切り替える")
         self.music_btn.clicked.connect(
-            lambda: host.notice("Musicモードは段階3で実装予定です。"))
+            lambda checked: host.set_music_mode(checked))
+        for btn in (self.detach_btn, self.music_btn):
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.PointingHandCursor)
+        # 音量はnico-playerと同じく右パネル最上段の右端に置く。
+        # 分離中もパネルごと別窓に付いてくるので同じ位置で操作できる。
+        # ↑/↓キーもこのスライダー経由で連動する（host.nudge_volume）。
+        self.vol_icon = QLabel()
+        self.vol_icon.setToolTip("音量（↑ / ↓キー）")
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(int(host.settings.get("volume", 80)))
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.setToolTip("音量（0〜100、↑ / ↓キー）")
+        self.vol_slider.valueChanged.connect(host.on_volume_changed)
         top.addWidget(self.detach_btn)
         top.addWidget(self.music_btn)
         top.addStretch(1)
+        top.addWidget(self.vol_icon)
+        top.addWidget(self.vol_slider)
         layout.addLayout(top)
 
         self.tabs = QTabWidget()
@@ -1112,12 +1338,15 @@ class RightPanel(QWidget):
         self.tabs.addTab(self._build_mypage(), "マイページ")
         # 未ログインなので初期タブはマイページ
         self.tabs.setCurrentIndex(3)
-        # 字幕一覧モードは右パネル全体を差し替える（タブの状態は保持）
+        # 字幕一覧モードとMusicモードは右パネル全体を差し替える
+        # （各モードのタブ状態は保持。字幕一覧とMusicは排他）
         self.stack = QStackedWidget()
         self.stack.addWidget(self.tabs)
         self.stack.addWidget(self._build_subtitle_list())
+        self.stack.addWidget(self._build_music())
         layout.addWidget(self.stack, 1)
         self.subtitle_list_mode = False
+        self.music_mode = False
         self._subtitle_follow_until = 0.0
         self._subtitle_programmatic_scroll = False
         self._subtitle_programmatic_at = 0.0
@@ -1184,7 +1413,21 @@ class RightPanel(QWidget):
 
     def hide_subtitle_list(self):
         self.subtitle_list_mode = False
-        self.stack.setCurrentIndex(0)
+        self.stack.setCurrentIndex(2 if self.music_mode else 0)
+
+    def set_music_mode(self, on):
+        self.music_mode = bool(on)
+        if self.music_btn.isChecked() != on:
+            self.music_btn.blockSignals(True)
+            self.music_btn.setChecked(on)
+            self.music_btn.blockSignals(False)
+        if on:
+            # 字幕一覧とMusicは排他。字幕一覧は閉じてMusicへ
+            self.subtitle_list_mode = False
+            self.stack.setCurrentIndex(2)
+        else:
+            # 動画モードへ戻ると元のタブに戻る（字幕一覧には戻らない）
+            self.stack.setCurrentIndex(0)
 
     def refresh_subtitle_list(self, cues):
         self._subtitle_programmatic_scroll = True
@@ -1272,7 +1515,7 @@ class RightPanel(QWidget):
         self.home_list.setWordWrap(True)
         self.home_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.home_list.itemClicked.connect(
-            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+            lambda item: self.host.play_list_item(self.home_list, item))
         self.host.attach_video_menu(self.home_list)
         lay.addWidget(self.home_list, 1)
         self.home_shorts_mode = False
@@ -1669,7 +1912,7 @@ class RightPanel(QWidget):
         self.search_list.setWordWrap(True)
         self.search_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.search_list.itemClicked.connect(
-            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+            lambda item: self.host.play_list_item(self.search_list, item))
         self.host.attach_video_menu(self.search_list)
         lay.addWidget(self.search_list, 1)
         return page
@@ -1712,8 +1955,8 @@ class RightPanel(QWidget):
         self.history_list.setWordWrap(True)
         self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.history_list.itemClicked.connect(
-            lambda item: self.host.play_entry(item.data(Qt.UserRole),
-                                              resume=True))
+            lambda item: self.host.play_list_item(
+                self.history_list, item, resume=True))
         self.host.attach_video_menu(self.history_list)
         h_lay.addWidget(self.history_list)
         lay.addWidget(self.history_page, 1)
@@ -1741,7 +1984,7 @@ class RightPanel(QWidget):
         self.playlist_videos_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff)
         self.playlist_videos_list.itemClicked.connect(
-            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+            lambda item: self.host.play_list_item(self.playlist_videos_list, item))
         self.host.attach_video_menu(self.playlist_videos_list)
         l_lay.addWidget(self.playlist_videos_list, 1)
         lay.addWidget(self.lists_page, 1)
@@ -1780,7 +2023,7 @@ class RightPanel(QWidget):
         self.feed_list.setWordWrap(True)
         self.feed_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.feed_list.itemClicked.connect(
-            lambda item: self.host.play_entry(item.data(Qt.UserRole)))
+            lambda item: self.host.play_list_item(self.feed_list, item))
         self.host.attach_video_menu(self.feed_list)
         c_lay.addWidget(self.feed_list, 1)
         lay.addWidget(self.channels_page, 1)
@@ -1798,6 +2041,282 @@ class RightPanel(QWidget):
             self.host.load_my_playlists()
         elif key == "channels" and self.host.logged_in:
             self.host.load_subscriptions_feed()
+
+
+    # ---- Musicモード
+    def _music_list(self):
+        lst = QListWidget()
+        lst.setWordWrap(True)
+        lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        lst.itemClicked.connect(
+            lambda item, lw=lst: self.host.on_music_item_clicked(lw, item))
+        return lst
+
+    def _build_music(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.music_tabs = QTabWidget()
+        self.music_tabs.addTab(self._build_music_home(), "ホーム")
+        self.music_tabs.addTab(self._build_music_now(), "再生中")
+        self.music_tabs.addTab(self._build_music_search(), "検索")
+        self.music_tabs.addTab(self._build_music_library(), "ライブラリ")
+        self.music_stack = QStackedWidget()
+        self.music_stack.addWidget(self.music_tabs)
+        self.music_stack.addWidget(self._build_music_collection())
+        lay.addWidget(self.music_stack, 1)
+        self._lyrics_follow_until = 0.0
+        self._lyrics_programmatic = False
+        self._lyrics_current_row = -1
+        self._lyrics_timed = False
+        return page
+
+    def _build_music_home(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self.music_home_status = QLabel("Musicホームは未取得です。")
+        self.music_home_status.setWordWrap(True)
+        reload_btn = QPushButton("再読み込み")
+        reload_btn.clicked.connect(lambda: self.host.load_music_home())
+        row.addWidget(self.music_home_status, 1)
+        row.addWidget(reload_btn)
+        lay.addLayout(row)
+        self.music_home_list = self._music_list()
+        lay.addWidget(self.music_home_list, 1)
+        return page
+
+    def _build_music_now(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        self.music_now_title = QLabel("再生中の曲はありません。")
+        self.music_now_title.setWordWrap(True)
+        f = QFont()
+        f.setBold(True)
+        self.music_now_title.setFont(f)
+        lay.addWidget(self.music_now_title)
+        switch = QHBoxLayout()
+        self.music_queue_btn = QPushButton("キュー")
+        self.music_lyrics_btn = QPushButton("歌詞")
+        for btn in (self.music_queue_btn, self.music_lyrics_btn):
+            btn.setCheckable(True)
+            switch.addWidget(btn)
+        self.music_queue_btn.setChecked(True)
+        self.music_queue_btn.clicked.connect(
+            lambda: self._music_now_switch(False))
+        self.music_lyrics_btn.clicked.connect(
+            lambda: self._music_now_switch(True))
+        lay.addLayout(switch)
+
+        # キュー（シャッフル／リピートはリストの一番上）
+        queue_page = QWidget()
+        q_lay = QVBoxLayout(queue_page)
+        q_lay.setContentsMargins(0, 0, 0, 0)
+        controls = QHBoxLayout()
+        self.shuffle_btn = QPushButton("シャッフル")
+        self.shuffle_btn.setCheckable(True)
+        self.shuffle_btn.setToolTip("シャッフル再生（オン / オフ）")
+        self.shuffle_btn.toggled.connect(self.host.set_shuffle)
+        self.repeat_btn = QPushButton("リピート: オフ")
+        self.repeat_btn.setToolTip(
+            "リピート（オフ → 全体 → 1曲）。操作バーのリピートと同じ状態です")
+        self.repeat_btn.clicked.connect(self.host.cycle_repeat)
+        prev_btn = QPushButton("⏮ 前へ")
+        prev_btn.setToolTip("キューの前へ")
+        prev_btn.clicked.connect(lambda: self.host.play_queue_step(-1))
+        next_btn = QPushButton("次へ ⏭")
+        next_btn.setToolTip("キューの次へ")
+        next_btn.clicked.connect(lambda: self.host.play_queue_step(1))
+        for btn in (self.shuffle_btn, self.repeat_btn, prev_btn, next_btn):
+            btn.setCursor(Qt.PointingHandCursor)
+            controls.addWidget(btn)
+        q_lay.addLayout(controls)
+        self.queue_status = QLabel("キューは空です。")
+        self.queue_status.setWordWrap(True)
+        q_lay.addWidget(self.queue_status)
+        self.queue_list = QListWidget()
+        self.queue_list.setWordWrap(True)
+        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.queue_list.itemClicked.connect(self.host.on_queue_clicked)
+        q_lay.addWidget(self.queue_list, 1)
+
+        # 歌詞
+        lyrics_page = QWidget()
+        l_lay = QVBoxLayout(lyrics_page)
+        l_lay.setContentsMargins(0, 0, 0, 0)
+        self.lyrics_status = QLabel("曲を再生すると歌詞を表示します。")
+        self.lyrics_status.setWordWrap(True)
+        l_lay.addWidget(self.lyrics_status)
+        self.lyrics_list = QListWidget()
+        self.lyrics_list.setWordWrap(True)
+        self.lyrics_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lyrics_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollPerPixel)
+        self.lyrics_list.setAutoScroll(False)
+        self.lyrics_list.itemClicked.connect(self.host.on_lyric_clicked)
+        self.lyrics_list.verticalScrollBar().valueChanged.connect(
+            self._on_lyrics_scrolled)
+        l_lay.addWidget(self.lyrics_list, 1)
+
+        self.music_now_stack = QStackedWidget()
+        self.music_now_stack.addWidget(queue_page)
+        self.music_now_stack.addWidget(lyrics_page)
+        lay.addWidget(self.music_now_stack, 1)
+        return page
+
+    def _music_now_switch(self, lyrics):
+        self.music_queue_btn.setChecked(not lyrics)
+        self.music_lyrics_btn.setChecked(lyrics)
+        self.music_now_stack.setCurrentIndex(1 if lyrics else 0)
+
+    def _on_lyrics_scrolled(self, _value):
+        # 手動スクロール中は自動追従を止め、5秒後に再開する
+        if not self._lyrics_programmatic:
+            self._lyrics_follow_until = time.monotonic() + 5.0
+
+    def set_lyrics(self, lyrics):
+        """歌詞表示を差し替える。lyrics=Noneは「ありません」。"""
+        self._lyrics_programmatic = True
+        try:
+            self.lyrics_list.clear()
+            self._lyrics_current_row = -1
+            self._lyrics_follow_until = 0.0
+            self._lyrics_timed = bool(lyrics and lyrics.get("timed"))
+            if not lyrics:
+                self.lyrics_status.setText(
+                    "この曲の歌詞は取得できませんでした。")
+                return
+            source = lyrics.get("source") or ""
+            kind = "同期歌詞" if lyrics["timed"] else "歌詞"
+            self.lyrics_status.setText(
+                kind + (f"（{source}）" if source else ""))
+            for line in lyrics["lines"]:
+                text = line["text"] or "♪"
+                if lyrics["timed"]:
+                    text = f"{yt_core.format_time(line['start'])}  {text}"
+                item = QListWidgetItem(text)
+                item.setData(Qt.UserRole, line.get("start"))
+                self.lyrics_list.addItem(item)
+        finally:
+            self._lyrics_programmatic = False
+
+    def set_lyric_current_row(self, index):
+        if not self._lyrics_timed or index is None or index < 0:
+            return
+        if index >= self.lyrics_list.count():
+            return
+        changed = index != self._lyrics_current_row
+        follow = time.monotonic() >= self._lyrics_follow_until
+        if not changed and not follow:
+            return
+        self._lyrics_programmatic = True
+        try:
+            if changed:
+                self.lyrics_list.setCurrentRow(index)
+                self._lyrics_current_row = index
+            if follow:
+                item = self.lyrics_list.item(index)
+                if item is not None:
+                    self.lyrics_list.scrollToItem(
+                        item, QAbstractItemView.PositionAtCenter)
+        finally:
+            self._lyrics_programmatic = False
+
+    def _build_music_search(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self.music_search_input = QLineEdit()
+        self.music_search_input.setPlaceholderText("曲・アーティストを検索")
+        self.music_search_input.returnPressed.connect(
+            self.host.on_music_search)
+        self.music_search_filter = QComboBox()
+        for key, label in (("all", "すべて"), ("songs", "曲"),
+                           ("albums", "アルバム"),
+                           ("artists", "アーティスト"),
+                           ("playlists", "プレイリスト"),
+                           ("videos", "動画")):
+            self.music_search_filter.addItem(label, key)
+        search_btn = QPushButton("検索")
+        search_btn.clicked.connect(self.host.on_music_search)
+        row.addWidget(self.music_search_input, 1)
+        row.addWidget(self.music_search_filter)
+        row.addWidget(search_btn)
+        lay.addLayout(row)
+        self.music_search_status = QLabel("")
+        self.music_search_status.setWordWrap(True)
+        lay.addWidget(self.music_search_status)
+        self.music_search_list = self._music_list()
+        lay.addWidget(self.music_search_list, 1)
+        return page
+
+    def _build_music_library(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        switch = QHBoxLayout()
+        self.music_library_buttons = {}
+        for key, label in (("liked", "高評価"), ("albums", "アルバム"),
+                           ("artists", "アーティスト"),
+                           ("playlists", "プレイリスト"),
+                           ("history", "履歴")):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.clicked.connect(
+                lambda _=False, k=key: self.host.load_music_library(k))
+            self.music_library_buttons[key] = btn
+            switch.addWidget(btn)
+        lay.addLayout(switch)
+        self.music_library_status = QLabel(
+            "ライブラリはログイン連携時に表示します。")
+        self.music_library_status.setWordWrap(True)
+        lay.addWidget(self.music_library_status)
+        self.music_library_list = self._music_list()
+        lay.addWidget(self.music_library_list, 1)
+        return page
+
+    def _build_music_collection(self):
+        """アルバム／アーティスト／プレイリストの中身ページ。"""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        row = QHBoxLayout()
+        back_btn = QPushButton("戻る")
+        back_btn.clicked.connect(self.host.close_music_collection)
+        self.collection_title = QLabel("")
+        self.collection_title.setWordWrap(True)
+        f = QFont()
+        f.setBold(True)
+        self.collection_title.setFont(f)
+        row.addWidget(back_btn)
+        row.addWidget(self.collection_title, 1)
+        lay.addLayout(row)
+        self.collection_subtitle = QLabel("")
+        self.collection_subtitle.setWordWrap(True)
+        lay.addWidget(self.collection_subtitle)
+        controls = QHBoxLayout()
+        play_all_btn = QPushButton("▶ すべて再生")
+        play_all_btn.clicked.connect(
+            lambda: self.host.play_collection(shuffle=False))
+        shuffle_btn = QPushButton("シャッフル再生")
+        shuffle_btn.clicked.connect(
+            lambda: self.host.play_collection(shuffle=True))
+        controls.addWidget(play_all_btn)
+        controls.addWidget(shuffle_btn)
+        controls.addStretch(1)
+        lay.addLayout(controls)
+        self.collection_status = QLabel("")
+        self.collection_status.setWordWrap(True)
+        lay.addWidget(self.collection_status)
+        self.collection_list = self._music_list()
+        lay.addWidget(self.collection_list, 1)
+        return page
+
+    def show_music_collection(self, title, subtitle=""):
+        self.collection_title.setText(title or "")
+        self.collection_subtitle.setText(subtitle or "")
+        self.music_stack.setCurrentIndex(1)
+
+    def hide_music_collection(self):
+        self.music_stack.setCurrentIndex(0)
 
 
 # ------------------------------------------------------------------ 設定画面
@@ -2000,7 +2519,7 @@ class SettingsDialog(QDialog):
         self.font_spin.valueChanged.connect(self.host.set_subtitle_font_size)
         row.addWidget(self.font_spin, 1)
         lay.addLayout(row)
-        lay.addWidget(QLabel("歌詞まわりはMusicモード（段階3）で実装予定です。"))
+        lay.addWidget(QLabel("歌詞はMusicモードの「再生中」タブで表示します（同期歌詞が取れる曲は自動スクロール）。"))
         lay.addStretch(1)
         return page
 
@@ -2011,7 +2530,7 @@ class SettingsDialog(QDialog):
         lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
         lay.addWidget(QLabel(
             "段階3試作です。字幕一覧・SponsorBlock・コメント表示・\n"
-            "ライブチャットは実装済み。Musicモードは後半で実装予定です。"))
+            "ライブチャットとMusicモードは実装済みです。"))
         lay.addStretch(1)
         return page
 
@@ -2112,6 +2631,25 @@ class MainWindow(QMainWindow):
         self._chat_poll_timer = QTimer(self)
         self._chat_poll_timer.setSingleShot(True)
         self._chat_poll_timer.timeout.connect(self._poll_live_chat)
+        # Musicモード / キュー（連続再生はリスト内だけ）
+        self.music_mode = False
+        self._music_home_loaded = False
+        self._music_library_section = None
+        self._collection_entries = []
+        self._collection_title = ""
+        self._collection_stack = []  # (title, browse_id) 戻る用
+        self._collection_browse_id = None
+        self.queue_entries = []
+        self.queue_index = -1
+        self.queue_shuffle = False
+        self.queue_repeat = "off"  # off | all | one
+        self._eof_handled = False
+        self._current_is_music = False
+        self._show_artwork = False
+        self._artwork_pixmap = None
+        self._artwork_url = None
+        self._lyrics = None
+        self._lyrics_video_id = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -2120,19 +2658,39 @@ class MainWindow(QMainWindow):
         root.setSpacing(4)
 
         # 上部: URL貼り付け＋設定
+        # URL入力欄と再生ボタンは1つの角丸枠に収める（nico-playerの
+        # アドレスバー形）。下の再生/一時停止と同じ三角だと押し間違える
+        # ので、URL側は枠付き専用アイコン（url_play）にする。
+        # 設定ボタンは枠の外に置く。
         self.top_bar = QWidget()
         top = QHBoxLayout(self.top_bar)
         top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        self.url_bar = QFrame()
+        self.url_bar.setObjectName("urlBar")
+        self.url_bar.setFixedHeight(30)
+        url_lay = QHBoxLayout(self.url_bar)
+        url_lay.setContentsMargins(2, 2, 2, 2)
+        url_lay.setSpacing(2)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("YouTubeのURLを貼り付け")
+        # 左ペインが狭いときはボタンを潰さず、URL欄が先に縮む
+        self.url_input.setMinimumWidth(120)
         self.url_input.returnPressed.connect(self.on_url_play)
-        play_url_btn = QPushButton("再生")
-        play_url_btn.clicked.connect(self.on_url_play)
-        settings_btn = QPushButton("設定")
-        settings_btn.clicked.connect(lambda: SettingsDialog(self).exec())
-        top.addWidget(self.url_input, 1)
-        top.addWidget(play_url_btn)
-        top.addWidget(settings_btn)
+        self.url_play_btn = QPushButton()
+        self.url_play_btn.setToolTip("URLから読み込んで再生（Enterでも再生）")
+        self.url_play_btn.setFixedSize(26, 26)
+        self.url_play_btn.setIconSize(QSize(18, 18))
+        self.url_play_btn.setCursor(Qt.PointingHandCursor)
+        self.url_play_btn.clicked.connect(self.on_url_play)
+        url_lay.addWidget(self.url_input, 1)
+        url_lay.addWidget(self.url_play_btn, 0)
+        self.settings_btn = _icon_button("設定を開く", 34, 20)
+        self.settings_btn.setFixedHeight(30)
+        self.settings_btn.clicked.connect(
+            lambda: SettingsDialog(self).exec())
+        top.addWidget(self.url_bar, 1)
+        top.addWidget(self.settings_btn)
 
         self.splitter = QSplitter(Qt.Horizontal)
         root.addWidget(self.splitter, 1)
@@ -2148,7 +2706,38 @@ class MainWindow(QMainWindow):
         self.video_container.setAttribute(Qt.WA_NativeWindow, True)
         self.video_container.setStyleSheet("background: black;")
         self.video_container.setMinimumSize(480, 270)
-        left_lay.addWidget(self.video_container, 1)
+        # 動画クリックで再生/一時停止（nico-playerと同じイベントフィルタ方式。
+        # mpvのinput_default_bindingsは有効化しない）
+        self.video_container.installEventFilter(self)
+        self._last_click_toggle = 0.0
+        # ジャケット表示と動画表示の切り替え（左プレイヤー内）
+        self.artwork_label = QLabel("♪")
+        self.artwork_label.setAlignment(Qt.AlignCenter)
+        self.artwork_label.setStyleSheet(
+            "background: black; color: #888888; font-size: 64px;")
+        # ジャケット表示中もクリックで再生/一時停止できるようにする
+        self.artwork_label.installEventFilter(self)
+        self.video_stack = QStackedWidget()
+        self.video_stack.addWidget(self.video_container)
+        self.video_stack.addWidget(self.artwork_label)
+        self.video_wrap = QWidget()
+        wrap_lay = QVBoxLayout(self.video_wrap)
+        wrap_lay.setContentsMargins(0, 0, 0, 0)
+        wrap_lay.addWidget(self.video_stack, 1)
+        # 動画右下の半透明切り替えボタン（レイアウト占有なし。
+        # 普段は薄く、マウスを近づけると濃くなる）
+        self.artwork_btn = QPushButton("♪ 曲", self.video_wrap)
+        self.artwork_btn.setStyleSheet(
+            "QPushButton { background: rgba(0,0,0,70); color: white;"
+            " border: 1px solid rgba(255,255,255,90);"
+            " border-radius: 6px; padding: 4px 10px; }"
+            "QPushButton:hover { background: rgba(0,0,0,190); }")
+        self.artwork_btn.setToolTip("ジャケット表示と動画表示を切り替える")
+        self.artwork_btn.setCursor(Qt.PointingHandCursor)
+        self.artwork_btn.clicked.connect(self.toggle_artwork)
+        self.artwork_btn.setVisible(False)
+        self.video_wrap.installEventFilter(self)
+        left_lay.addWidget(self.video_wrap, 1)
 
         # 字幕バー [言語選択▼][CC][現在の字幕][一覧]
         sub_bar = QHBoxLayout()
@@ -2156,6 +2745,8 @@ class MainWindow(QMainWindow):
         self.lang_combo.setMinimumWidth(130)
         self.lang_combo.currentIndexChanged.connect(self.on_subtitle_lang_changed)
         self.cc_btn = QPushButton("CC")
+        self.cc_btn.setToolTip("字幕の表示 / 非表示")
+        self.cc_btn.setCursor(Qt.PointingHandCursor)
         self.cc_btn.setCheckable(True)
         self.cc_btn.setChecked(True)
         self.cc_btn.toggled.connect(self.on_cc_toggled)
@@ -2165,6 +2756,8 @@ class MainWindow(QMainWindow):
         self.subtitle_label.setMinimumHeight(34)
         self._apply_subtitle_font()
         self.subtitle_list_btn = QPushButton("一覧")
+        self.subtitle_list_btn.setToolTip("右パネル全体を字幕一覧にする / 戻す")
+        self.subtitle_list_btn.setCursor(Qt.PointingHandCursor)
         self.subtitle_list_btn.setCheckable(True)
         self.subtitle_list_btn.toggled.connect(self.set_subtitle_list_mode)
         list_btn = self.subtitle_list_btn
@@ -2174,38 +2767,60 @@ class MainWindow(QMainWindow):
         sub_bar.addWidget(list_btn)
         left_lay.addLayout(sub_bar)
 
-        # 操作バー
+        # 操作バー（nico-player寄せ: 線画アイコン＋ツールチップ＋指カーソル）
         ctrl = QHBoxLayout()
-        self.play_btn = QPushButton("▶")
-        self.play_btn.setFixedWidth(44)
+        ctrl.setSpacing(4)
+        self.prev_btn = _icon_button("キューの前へ", 36)
+        self.prev_btn.clicked.connect(lambda: self.play_queue_step(-1))
+        self.back10_btn = _icon_button("10秒戻る（←キー）", 38, 22)
+        self.back10_btn.clicked.connect(
+            lambda: self.seek_relative(-yt_core.PLAYBACK_SEEK_STEP))
+        self.play_btn = _icon_button("再生 / 一時停止（スペースキー）", 44, 18)
         self.play_btn.clicked.connect(self.toggle_pause)
-        self.seek_slider = QSlider(Qt.Horizontal)
+        self.fwd10_btn = _icon_button("10秒進む（→キー）", 38, 22)
+        self.fwd10_btn.clicked.connect(
+            lambda: self.seek_relative(yt_core.PLAYBACK_SEEK_STEP))
+        self.next_btn = _icon_button("キューの次へ", 36)
+        self.next_btn.clicked.connect(lambda: self.play_queue_step(1))
+        # リピート: 動画モードでも操作バーから使えるトグル。
+        # 状態はMusicキューのリピート（オフ/全体/1曲）と共通で、
+        # 押すたびに循環する。キューが無い単体再生でも1曲/全体で繰り返す。
+        self.repeat_ctrl_btn = _icon_button(
+            "リピート: オフ（押すと全体 → 1曲 → オフ）", 35)
+        self.repeat_ctrl_btn.clicked.connect(self.cycle_repeat)
+        self.seek_slider = ClickSeekSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
+        # ウィンドウを狭くしてもシークバーが潰れない下限（nicoと同じ）
+        self.seek_slider.setMinimumWidth(80)
+        self.seek_slider.setToolTip("クリックした位置へジャンプ")
+        self.seek_slider.setCursor(Qt.PointingHandCursor)
         self.seek_slider.sliderPressed.connect(
             lambda: setattr(self, "_seeking", True))
         self.seek_slider.sliderReleased.connect(self.on_seek_released)
         self.time_label = QLabel("--:-- / --:--")
-        self.volume_slider = QSlider(Qt.Horizontal)
-        self.volume_slider.setRange(0, 100)
-        self.volume_slider.setValue(int(self.settings.get("volume", 80)))
-        self.volume_slider.setFixedWidth(90)
-        self.volume_slider.valueChanged.connect(self.on_volume_changed)
+        # 音量は右パネル上段へ移した（nico-playerと同じ配置）
         self.speed_combo = QComboBox()
         for speed in (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0):
             self.speed_combo.addItem(f"{speed}x", speed)
         idx = self.speed_combo.findData(float(self.settings.get("speed", 1.0)))
         self.speed_combo.setCurrentIndex(idx if idx >= 0 else 2)
+        self.speed_combo.setToolTip("再生速度")
         self.speed_combo.currentIndexChanged.connect(self.on_speed_changed)
-        fs_btn = QPushButton("全画面")
-        fs_btn.clicked.connect(self.toggle_fullscreen)
+        self.fs_btn = _icon_button("全画面（F / F11、Escで戻る）", 36)
+        self.fs_btn.clicked.connect(self.toggle_fullscreen)
+        ctrl.addWidget(self.prev_btn)
+        ctrl.addWidget(self.back10_btn)
         ctrl.addWidget(self.play_btn)
+        ctrl.addWidget(self.fwd10_btn)
+        ctrl.addWidget(self.next_btn)
+        ctrl.addWidget(self.repeat_ctrl_btn)
         ctrl.addWidget(self.seek_slider, 1)
         ctrl.addWidget(self.time_label)
-        ctrl.addWidget(QLabel("音量"))
-        ctrl.addWidget(self.volume_slider)
         ctrl.addWidget(self.speed_combo)
-        ctrl.addWidget(fs_btn)
+        ctrl.addWidget(self.fs_btn)
         left_lay.addLayout(ctrl)
+        self._play_icon_state = None
+        self._apply_button_icons()
 
         self.status_label = QLabel("URLを貼るか、検索・マイページから選んでください。")
         left_lay.addWidget(self.status_label)
@@ -2317,7 +2932,7 @@ class MainWindow(QMainWindow):
                 "libmpv-2.dll が youtube_player.py と同じフォルダに"
                 "あるか確認してください。")
             return
-        self.player.volume = self.volume_slider.value()
+        self.player.volume = self.panel.vol_slider.value()
         self.player.speed = float(self.speed_combo.currentData())
 
     def _mpv_diag(self):
@@ -2418,6 +3033,8 @@ class MainWindow(QMainWindow):
         return text
 
     def _update_login_ui(self):
+        # ログイン状態でMusicホーム／ライブラリの中身が変わるため取り直す
+        self._music_home_loaded = False
         self._refresh_chat_input()
         self.panel.login_state.setText(self.login_summary_text())
         self.panel.login_btn.setText(
@@ -2581,14 +3198,89 @@ class MainWindow(QMainWindow):
         if save:
             self.update_setting("always_on_top", bool(on))
 
+    def _apply_button_icons(self):
+        """操作バー・URLバーのアイコンをテーマ色で描き直す（nico式線画）。"""
+        theme = getattr(self, "_icon_theme", None) \
+            or self.settings.get("theme", "dark")
+        color = yt_icons.icon_color(theme)
+        specs = (
+            ("prev_btn", "prev", 20), ("back10_btn", "back10", 22),
+            ("fwd10_btn", "forward10", 22), ("next_btn", "next", 20),
+            ("fs_btn", "fullscreen", 20), ("url_play_btn", "url_play", 18),
+            ("settings_btn", "settings", 20),
+        )
+        for attr, name, size in specs:
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setIcon(yt_icons.make_icon(name, color, size))
+        panel = getattr(self, "panel", None)
+        vol_icon = getattr(panel, "vol_icon", None)
+        if vol_icon is not None:
+            vol_icon.setPixmap(
+                yt_icons.render_pixmap("volume", color, 18))
+        self._play_icon_state = None
+        self._sync_play_button()
+        self._sync_repeat_button()
+
+    def _sync_play_button(self):
+        """再生中は一時停止アイコン、一時停止中は再生アイコンを出す。"""
+        btn = getattr(self, "play_btn", None)
+        if btn is None:
+            return
+        try:
+            paused = bool(self.player.pause) if self.player else True
+        except Exception:  # noqa: BLE001
+            paused = True
+        theme = getattr(self, "_icon_theme", None) \
+            or self.settings.get("theme", "dark")
+        state = (paused, theme)
+        if state == getattr(self, "_play_icon_state", None):
+            return
+        self._play_icon_state = state
+        btn.setIcon(yt_icons.make_icon(
+            "play" if paused else "pause",
+            yt_icons.icon_color(theme), 18))
+
+    def _sync_repeat_button(self):
+        """操作バーのリピート表示をqueue_repeatに合わせる。
+
+        オフは通常色、全体／1曲はアクセント色（1曲は中央に「1」）。
+        状態はMusicキューのリピートボタンと共通。
+        """
+        btn = getattr(self, "repeat_ctrl_btn", None)
+        if btn is None:
+            return
+        repeat = getattr(self, "queue_repeat", "off")
+        theme = getattr(self, "_icon_theme", None) \
+            or self.settings.get("theme", "dark")
+        name = "repeat_one" if repeat == "one" else "repeat"
+        btn.setIcon(yt_icons.make_icon(
+            name, yt_icons.icon_color(theme, accent=repeat != "off"), 20))
+        labels = {"off": "オフ", "all": "全体", "one": "1曲"}
+        btn.setToolTip(
+            f"リピート: {labels.get(repeat, 'オフ')}"
+            "（押すとオフ → 全体 → 1曲）")
+
     def set_theme(self, theme, save=True):
+        # URLアドレスバー（nico式）: 入力欄と再生ボタンを1つの角丸枠に
+        url_bar_qss = (
+            "#urlBar{background-color:%s;border:1px solid %s;"
+            "border-radius:6px;}"
+            "#urlBar QLineEdit{background:transparent;border:none;"
+            "padding:0 4px;}"
+            "#urlBar QPushButton{border:none;background:transparent;"
+            "padding:0;}"
+            "#urlBar QPushButton:hover{background-color:%s;"
+            "border-radius:5px;}"
+            "#urlBar QPushButton:disabled{background:transparent;}")
         if theme == "light":
             qss = ("QWidget{background:#f5f5f5;color:#222;}"
                    "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
                    "{background:#fff;color:#222;}"
                    "QTabBar::tab{background:#e0e0e0;color:#222;"
                    "padding:4px 12px;}"
-                   "QTabBar::tab:selected{background:#fff;color:#000;}")
+                   "QTabBar::tab:selected{background:#fff;color:#000;}"
+                   + url_bar_qss % ("#ffffff", "#c8ccd2", "#eceff3"))
         else:
             qss = ("QWidget{background:#1e1e1e;color:#e8e8e8;}"
                    "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
@@ -2599,9 +3291,12 @@ class MainWindow(QMainWindow):
                    "QTabBar::tab{background:#2b2b2b;color:#cccccc;"
                    "padding:4px 12px;}"
                    "QTabBar::tab:selected{background:#3a3a3a;"
-                   "color:#ffffff;}")
+                   "color:#ffffff;}"
+                   + url_bar_qss % ("#2b2b2b", "#4e5058", "#404249"))
         QApplication.instance().setStyleSheet(qss)
         self.video_container.setStyleSheet("background: black;")
+        self._icon_theme = theme
+        self._apply_button_icons()
         if save:
             self.update_setting("theme", theme)
         else:
@@ -2625,17 +3320,121 @@ class MainWindow(QMainWindow):
         self.subtitle_label.setFont(f)
 
     def eventFilter(self, obj, event):
-        # スペースキーで再生/停止。文字入力中だけは通常入力に譲る。
-        # （フォーカスが入力欄にあると、最初の一回が効かなかった）
-        if (event.type() == QEvent.KeyPress
-                and event.key() == Qt.Key_Space
-                and not event.isAutoRepeat()):
-            focus = QApplication.focusWidget()
-            if not isinstance(focus, (QLineEdit, QTextEdit, QTextBrowser)):
-                if self.player is not None and self.current_info is not None:
-                    self.toggle_pause()
-                    return True
+        if obj is getattr(self, "video_wrap", None) \
+                and event.type() == QEvent.Resize:
+            btn = self.artwork_btn
+            btn.adjustSize()
+            btn.move(max(0, self.video_wrap.width() - btn.width() - 10),
+                     max(0, self.video_wrap.height() - btn.height() - 10))
+            btn.raise_()
+            self._refresh_artwork_pixmap()
+        # 動画（ジャケット表示中はジャケット）クリックで再生/一時停止。
+        # mpvのinput_default_bindingsは有効化せず、Qt側だけで受ける。
+        if obj in (getattr(self, "video_container", None),
+                   getattr(self, "artwork_label", None)) \
+                and event.type() == QEvent.MouseButtonPress \
+                and event.button() == Qt.LeftButton:
+            self._toggle_pause_debounced()
+        # キーボード操作（スペース／←→10秒／↑↓音量／F・F11全画面／Esc）。
+        # 文字入力中・ダイアログ表示中などは奪わない（nicoの判定を移植）。
+        if self._handle_playback_key(event, obj):
+            return True
         return super().eventFilter(obj, event)
+
+    def _toggle_pause_debounced(self):
+        """クリックがmpvとQtの両方から届いても二重に切り替えない。"""
+        now = time.monotonic()
+        if not yt_core.click_toggle_due(
+                getattr(self, "_last_click_toggle", 0.0), now):
+            return
+        self._last_click_toggle = now
+        if self.player is not None and self.current_info is not None:
+            self.toggle_pause()
+
+    def _handle_playback_key(self, event, obj=None):
+        """再生操作キーとして扱ったらTrue（イベントを消費する）。"""
+        if event.type() != QEvent.KeyPress:
+            return False
+        key_name = _PLAYBACK_KEY_NAMES.get(event.key())
+        if key_name is None:
+            return False
+        app = QApplication.instance()
+        focus = app.focusWidget() if app is not None else None
+        # 対象ウィンドウはメインと分離パネルだけ（設定ダイアログ等は除く）
+        allowed = [self]
+        panel = getattr(self, "panel", None)
+        if panel is not None and getattr(panel, "detached", False):
+            allowed.append(panel)
+        window_allowed = True
+        for widget in (focus, obj):
+            if isinstance(widget, QWidget):
+                window = widget.window()
+                if window is not None and window not in allowed:
+                    window_allowed = False
+        modifiers = event.modifiers()
+        action = yt_core.playback_key_action(
+            key_name,
+            modifiers=("mod",) if modifiers & (
+                Qt.ShiftModifier | Qt.ControlModifier
+                | Qt.AltModifier | Qt.MetaModifier) else (),
+            focus_kind=_focus_kind(focus) or _focus_kind(obj),
+            modal=bool(app is not None and app.activeModalWidget()),
+            popup=bool(app is not None and app.activePopupWidget()),
+            window_allowed=window_allowed)
+        if action is None:
+            return False
+        if action == "exit_fullscreen" and not self._fullscreen:
+            return False
+        # 押しっぱなし: シーク・音量は連続で効かせ、切替系は一度だけ
+        if event.isAutoRepeat() and action not in (
+                "seek_back", "seek_forward", "volume_up", "volume_down"):
+            event.accept()
+            return True
+        self._run_playback_key(action)
+        event.accept()
+        return True
+
+    def _run_playback_key(self, action):
+        if action == "toggle_pause":
+            self._toggle_pause_debounced()
+        elif action == "seek_back":
+            self.seek_relative(-yt_core.PLAYBACK_SEEK_STEP)
+        elif action == "seek_forward":
+            self.seek_relative(yt_core.PLAYBACK_SEEK_STEP)
+        elif action == "volume_up":
+            self.nudge_volume(yt_core.PLAYBACK_VOLUME_STEP)
+        elif action == "volume_down":
+            self.nudge_volume(-yt_core.PLAYBACK_VOLUME_STEP)
+        elif action == "fullscreen":
+            self.toggle_fullscreen()
+        elif action == "exit_fullscreen" and self._fullscreen:
+            self.toggle_fullscreen()
+
+    def seek_relative(self, delta):
+        """10秒送り/戻し。_seek_to経由でSABR張り替え・チャット追従を保つ。"""
+        if self.player is None or self.current_info is None:
+            return
+        try:
+            if not bool(self.player.seekable):
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        target = yt_core.seek_relative_target(
+            self._position(), delta, self._duration())
+        if target is not None:
+            self._seek_to(target)
+
+    def nudge_volume(self, delta):
+        """↑ / ↓キーで音量を変える（スライダー経由で表示と同期）。"""
+        slider = self.panel.vol_slider
+        current = slider.value()
+        target = yt_core.volume_nudge_target(current, delta)
+        if target is None:
+            return
+        slider.setValue(target)
+        if target == current:
+            # 端（0/100）ではvalueChangedが来ないため直接合わせる
+            self.on_volume_changed(target)
 
     def toggle_detach(self):
         if not self.panel.detached:
@@ -2664,6 +3463,9 @@ class MainWindow(QMainWindow):
     def on_url_play(self):
         url = self.url_input.text().strip()
         if url:
+            self.queue_entries = []
+            self.queue_index = -1
+            self._refresh_queue_ui()
             self.play_entry({"url": url, "id": yt_core.video_id_from_url(url),
                              "is_shorts": yt_core.is_shorts_url(url)})
 
@@ -2689,6 +3491,14 @@ class MainWindow(QMainWindow):
         token = self._play_token
         self._waiting_playback = False
         self.current_entry = entry
+        self._current_is_music = entry.get("kind") in ("song", "video") \
+            or bool(entry.get("browse_id")) and bool(entry.get("video_id"))
+        if self._current_is_music:
+            self._show_artwork = entry.get("kind") == "song"
+        else:
+            self._show_artwork = False
+        self._apply_artwork_visibility()
+        self._refresh_queue_ui()
         # 一覧・履歴が知っている尺を先に押さえる（総時間表示用）
         self._known_duration = float(entry.get("duration") or 0)
         if entry.get("id"):
@@ -2747,6 +3557,7 @@ class MainWindow(QMainWindow):
         if token is not None and token != self._play_token:
             return
         self._waiting_playback = False
+        self._eof_handled = False
         # 低速リトライの取り直しが再生開始まで到達したので解除する
         self._throttle_retrying = False
         audio_url = audio["url"] if audio else None
@@ -2772,7 +3583,7 @@ class MainWindow(QMainWindow):
             pass
         self._play_target(target, audio_url)
         self.player.pause = False
-        self.play_btn.setText("⏸")
+        self._sync_play_button()
         self.status_label.setText(info.get("title") or "")
 
 
@@ -3283,7 +4094,15 @@ class MainWindow(QMainWindow):
                       flush=True)
             self._begin_playback(token, target, audio, info)
         self.panel.show_detail(info)
-        self.panel.tabs.setCurrentIndex(1)  # 詳細タブへ
+        if not self.music_mode:
+            self.panel.tabs.setCurrentIndex(1)  # 詳細タブへ
+        if self._current_is_music or self.music_mode:
+            self._current_is_music = True
+            self._apply_artwork_visibility()
+            self._load_artwork(self.current_entry, info)
+            if not info.get("is_live"):
+                self._load_lyrics(info.get("id"))
+            self._refresh_queue_ui()
 
         self.history.record(
             info.get("id"), info.get("title"),
@@ -3402,6 +4221,8 @@ class MainWindow(QMainWindow):
 
     # ---- 字幕一覧モード
     def set_subtitle_list_mode(self, on):
+        if on and self.music_mode:
+            on = False  # 字幕一覧とMusicは排他（歌詞がその役割）
         if self.subtitle_list_btn.isChecked() != on:
             self.subtitle_list_btn.blockSignals(True)
             self.subtitle_list_btn.setChecked(on)
@@ -3926,8 +4747,11 @@ class MainWindow(QMainWindow):
     def toggle_pause(self):
         if self.player is None or self._waiting_playback:
             return
-        self.player.pause = not self.player.pause
-        self.play_btn.setText("▶" if self.player.pause else "⏸")
+        try:
+            self.player.pause = not self.player.pause
+        except Exception:  # noqa: BLE001  # core shutdown後等
+            return
+        self._sync_play_button()
 
     def on_seek_released(self):
         self._seeking = False
@@ -3962,12 +4786,9 @@ class MainWindow(QMainWindow):
             self.showNormal()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape and self._fullscreen:
-            self.toggle_fullscreen()
-        elif event.key() == Qt.Key_Space and not isinstance(
-                QApplication.focusWidget(), (QLineEdit, QComboBox)):
-            self.toggle_pause()
-        else:
+        # 通常はアプリ全体のeventFilterで処理済み。ここへ来た分だけ
+        # 同じ判定で拾う（消費済みキーはここへ来ないので二重にならない）
+        if not self._handle_playback_key(event, self):
             super().keyPressEvent(event)
 
     def on_chapter_clicked(self, item):
@@ -4064,6 +4885,9 @@ class MainWindow(QMainWindow):
             paused = bool(self.player.pause)
         except Exception:  # noqa: BLE001
             paused = False
+        # SABR張り替え等でこちら側が止めた場合もアイコンを合わせる
+        # （状態が変わったときだけ描き直すのでtickで呼んでも軽い）
+        self._sync_play_button()
         try:
             paused_for_cache = bool(self.player.paused_for_cache)
         except Exception:  # noqa: BLE001
@@ -4133,9 +4957,21 @@ class MainWindow(QMainWindow):
                   flush=True)
             self._restart_sabr_at(0.0)
             return
+        if duration and pos < duration - 2.0:
+            # 終端から離れたら次のEOFをまた処理できるようにする
+            # （リピートで先頭へ戻った直後の再発火防止の解除）
+            self._eof_handled = False
+        if (eof and not self._eof_handled and not is_live
+                and duration and pos > duration - 2.0):
+            self._eof_handled = True
+            self._on_queue_eof()
+            return
         if not paused:
             self._check_sponsor_skip(pos)
         self._chat_tick(pos)
+        if self._lyrics and self._lyrics.get("timed"):
+            self.panel.set_lyric_current_row(
+                yt_core.lyric_index_at(self._lyrics["lines"], pos))
         if self.cc_on and self.cues:
             self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
         if self.panel.subtitle_list_mode and self.cues:
@@ -4350,6 +5186,424 @@ class MainWindow(QMainWindow):
             if pos > 0:
                 self.history.update_position(
                     self.current_info.get("id"), pos, self._duration() or None)
+
+    # ---- Musicモード
+    def set_music_mode(self, on):
+        """右パネル全体をMusic／動画で切り替える。再生は止めない。"""
+        self.music_mode = bool(on)
+        if on and self.panel.subtitle_list_mode:
+            # 字幕一覧とMusicは排他。字幕一覧を閉じてから切り替える
+            self.set_subtitle_list_mode(False)
+        self.panel.set_music_mode(on)
+        if on and not self._music_home_loaded:
+            self.load_music_home()
+
+    def _music_cookies(self):
+        return dict(self.cookies) if self.logged_in else None
+
+    def _fill_music_list(self, list_widget, entries, shelf_headers=False):
+        list_widget.setIconSize(QSize(THUMB_W, THUMB_H))
+        list_widget.clear()
+        last_shelf = None
+        for entry in entries:
+            if shelf_headers and entry.get("shelf") \
+                    and entry["shelf"] != last_shelf:
+                last_shelf = entry["shelf"]
+                header = QListWidgetItem(last_shelf)
+                header.setFlags(Qt.ItemIsEnabled)
+                f = QFont()
+                f.setBold(True)
+                header.setFont(f)
+                header.setSizeHint(QSize(0, 26))
+                list_widget.addItem(header)
+            item = QListWidgetItem(yt_core.music_entry_label(entry))
+            item.setData(Qt.UserRole, entry)
+            item.setIcon(self.thumb_loader.placeholder())
+            item.setSizeHint(QSize(0, THUMB_H + 4))
+            list_widget.addItem(item)
+            self.thumb_loader.queue(item, entry)
+
+    @staticmethod
+    def _list_entries(list_widget):
+        entries = []
+        for i in range(list_widget.count()):
+            entry = list_widget.item(i).data(Qt.UserRole)
+            if isinstance(entry, dict):
+                entries.append(entry)
+        return entries
+
+    def load_music_home(self):
+        self._music_home_loaded = True
+        self.panel.music_home_status.setText("Musicホームを取得中…")
+        cookies = self._music_cookies()
+
+        def done(entries):
+            self._fill_music_list(
+                self.panel.music_home_list, entries, shelf_headers=True)
+            self.panel.music_home_status.setText(
+                f"おすすめ: {len(entries)}件" if entries else
+                "Musicホームを取得できませんでした（空の応答）。")
+
+        def failed(msg):
+            self._music_home_loaded = False
+            self.panel.music_home_status.setText(
+                f"Musicホームの取得に失敗しました。\n{msg}")
+
+        self.run_worker(lambda: fetch_music_home(cookies), done, failed)
+
+    def on_music_search(self):
+        query = self.panel.music_search_input.text().strip()
+        if not query:
+            return
+        filter_key = self.panel.music_search_filter.currentData() or "all"
+        self.panel.music_search_status.setText("検索中…")
+        cookies = self._music_cookies()
+
+        def done(result):
+            entries, note = result
+            self._fill_music_list(self.panel.music_search_list, entries)
+            self.panel.music_search_status.setText(
+                (note + "\n" if note else "") + f"{len(entries)}件")
+
+        self.run_worker(
+            lambda: fetch_music_search(cookies, query, filter_key),
+            done,
+            lambda msg: self.panel.music_search_status.setText(
+                f"検索失敗: {msg}"))
+
+    def load_music_library(self, section):
+        self._music_library_section = section
+        for key, btn in self.panel.music_library_buttons.items():
+            btn.setChecked(key == section)
+        labels = {"liked": "高評価した音楽", "albums": "アルバム",
+                  "artists": "アーティスト", "playlists": "プレイリスト",
+                  "history": "履歴"}
+        label = labels.get(section, section)
+        if not self.logged_in:
+            if section == "history":
+                # 未ログイン時は手元履歴で代替する
+                entries = []
+                for item_data in self.history.items:
+                    entry = dict(item_data)
+                    entry.setdefault("kind", "video")
+                    entries.append(entry)
+                self._fill_music_list(
+                    self.panel.music_library_list, entries)
+                self.panel.music_library_status.setText(
+                    f"履歴（手元保存）: {len(entries)}件")
+            else:
+                self.panel.music_library_list.clear()
+                self.panel.music_library_status.setText(
+                    f"{label}はログイン連携後に表示されます。\n"
+                    "マイページの「ログイン」から連携してください。")
+            return
+        self.panel.music_library_status.setText(f"{label}を取得中…")
+        cookies = self._music_cookies()
+
+        def done(entries):
+            if self._music_library_section != section:
+                return
+            self._fill_music_list(self.panel.music_library_list, entries)
+            self.panel.music_library_status.setText(
+                f"{label}: {len(entries)}件" if entries else
+                f"{label}は空でした。")
+
+        def failed(msg):
+            if self._music_library_section != section:
+                return
+            self.panel.music_library_status.setText(
+                f"{label}の取得に失敗しました。\n{msg}")
+            if "HTTP 401" in msg or "HTTP 403" in msg:
+                self._mark_expired()
+
+        self.run_worker(
+            lambda: fetch_music_library(cookies, section), done, failed)
+
+    def on_music_item_clicked(self, list_widget, item):
+        entry = item.data(Qt.UserRole)
+        if not isinstance(entry, dict):
+            return
+        kind = entry.get("kind")
+        if kind in ("song", "video") or entry.get("video_id"):
+            entries = [e for e in self._list_entries(list_widget)
+                       if e.get("video_id") or e.get("id")]
+            playable = [e for e in entries
+                        if e.get("kind") in ("song", "video", None)
+                        and (e.get("video_id") or e.get("id"))]
+            self.play_from_list(playable, entry)
+        elif entry.get("browse_id") or entry.get("playlist_id"):
+            browse_id = entry.get("browse_id") or \
+                f"VL{entry['playlist_id']}"
+            self.open_music_collection(entry.get("title") or "", browse_id)
+
+    def open_music_collection(self, title, browse_id):
+        if self.panel.music_stack.currentIndex() == 1:
+            self._collection_stack.append(
+                (self._collection_title, self._collection_browse_id))
+        self._collection_title = title
+        self._collection_browse_id = browse_id
+        self._collection_entries = []
+        self.panel.show_music_collection(title)
+        self.panel.collection_list.clear()
+        self.panel.collection_status.setText("取得中…")
+        cookies = self._music_cookies()
+
+        def done(page):
+            if getattr(self, "_collection_browse_id", None) != browse_id:
+                return
+            self._collection_entries = page["items"]
+            if page["title"]:
+                self._collection_title = page["title"]
+            self.panel.show_music_collection(
+                self._collection_title, page["subtitle"])
+            self._fill_music_list(
+                self.panel.collection_list, page["items"],
+                shelf_headers=True)
+            self.panel.collection_status.setText(
+                f"{len(page['items'])}件" if page["items"] else
+                "中身を取得できませんでした（空の応答）。")
+
+        def failed(msg):
+            if getattr(self, "_collection_browse_id", None) != browse_id:
+                return
+            self.panel.collection_status.setText(
+                f"取得に失敗しました。\n{msg}")
+
+        self.run_worker(
+            lambda: fetch_music_collection(cookies, browse_id),
+            done, failed)
+
+    def close_music_collection(self):
+        if self._collection_stack:
+            title, browse_id = self._collection_stack.pop()
+            # 戻り先を開き直す（スタックへ積み直さないよう一旦隠す）
+            self.panel.hide_music_collection()
+            self.open_music_collection(title, browse_id)
+        else:
+            self.panel.hide_music_collection()
+
+    def play_collection(self, shuffle=False):
+        playable = [e for e in self._collection_entries
+                    if e.get("kind") in ("song", "video")
+                    and e.get("video_id")]
+        if not playable:
+            self.notice("再生できる曲がありません。")
+            return
+        self.set_shuffle(shuffle)
+        self.panel.shuffle_btn.setChecked(shuffle)
+        first = playable[random.randrange(len(playable))] if shuffle \
+            else playable[0]
+        self.play_from_list(playable, first)
+
+    # ---- キュー（連続再生はリスト内だけ。関連自動再生はしない）
+    def play_from_list(self, entries, entry, resume=False):
+        entries = [e for e in entries if e and (e.get("id")
+                                                 or e.get("video_id"))]
+        if entry not in entries:
+            entries = [entry] + entries
+        self.queue_entries = entries
+        self.queue_index = entries.index(entry)
+        self._refresh_queue_ui()
+        self.play_entry(entry, resume=resume)
+
+    def play_list_item(self, list_widget, item, resume=False):
+        """動画リストのクリック。リスト全体をキューにする。"""
+        entry = item.data(Qt.UserRole)
+        if not isinstance(entry, dict) or not entry.get("id"):
+            return
+        entries = [e for e in self._list_entries(list_widget)
+                   if e.get("id")]
+        self.play_from_list(entries, entry, resume=resume)
+
+    def _refresh_queue_ui(self):
+        panel = self.panel
+        panel.queue_list.clear()
+        for i, entry in enumerate(self.queue_entries):
+            label = yt_core.music_entry_label(entry) \
+                if entry.get("kind") else yt_core.entry_label(entry)
+            if i == self.queue_index:
+                label = "▶ " + label
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, entry)
+            item.setData(Qt.UserRole + 1, i)
+            panel.queue_list.addItem(item)
+        if self.queue_entries:
+            panel.queue_list.setCurrentRow(max(0, self.queue_index))
+            panel.queue_status.setText(
+                f"キュー: {len(self.queue_entries)}件"
+                f"（{self.queue_index + 1}件目）")
+        else:
+            panel.queue_status.setText("キューは空です。")
+        entry = self.current_entry or {}
+        if self.queue_entries and 0 <= self.queue_index < len(
+                self.queue_entries):
+            entry = self.queue_entries[self.queue_index]
+        if entry.get("title"):
+            artist = entry.get("artist") or entry.get("channel") or ""
+            panel.music_now_title.setText(
+                entry["title"] + (f"\n{artist}" if artist else ""))
+        repeat_labels = {"off": "リピート: オフ", "all": "リピート: 全体",
+                         "one": "リピート: 1曲"}
+        panel.repeat_btn.setText(repeat_labels.get(
+            self.queue_repeat, "リピート: オフ"))
+        if panel.shuffle_btn.isChecked() != self.queue_shuffle:
+            panel.shuffle_btn.blockSignals(True)
+            panel.shuffle_btn.setChecked(self.queue_shuffle)
+            panel.shuffle_btn.blockSignals(False)
+        # 操作バーのリピートアイコンも同じ状態に合わせる
+        self._sync_repeat_button()
+
+    def set_shuffle(self, on):
+        self.queue_shuffle = bool(on)
+        self._refresh_queue_ui()
+
+    def cycle_repeat(self):
+        order = ("off", "all", "one")
+        idx = order.index(self.queue_repeat) \
+            if self.queue_repeat in order else 0
+        self.queue_repeat = order[(idx + 1) % len(order)]
+        self._refresh_queue_ui()
+
+    def play_queue_step(self, direction):
+        nxt = yt_core.queue_next_index(
+            len(self.queue_entries), self.queue_index,
+            repeat=self.queue_repeat if direction > 0 else
+            ("all" if self.queue_repeat == "all" else "off"),
+            shuffle=self.queue_shuffle, rand=random.random(),
+            direction=direction)
+        if nxt is None:
+            self.status_label.setText(
+                "キューの最後です。" if direction > 0 else "キューの先頭です。")
+            return
+        self.queue_index = nxt
+        self._refresh_queue_ui()
+        self.play_entry(self.queue_entries[nxt])
+
+    def on_queue_clicked(self, item):
+        index = item.data(Qt.UserRole + 1)
+        if index is None or not (0 <= index < len(self.queue_entries)):
+            return
+        self.queue_index = index
+        self._refresh_queue_ui()
+        self.play_entry(self.queue_entries[index])
+
+    def _on_queue_eof(self):
+        """曲／動画の終了時。キュー内だけ次へ進む。
+
+        キューが無い単体再生でも、操作バーのリピート（全体／1曲）が
+        オンなら今の1本を繰り返す。mpvのloop-fileは使わない
+        （SABR中継は1回限りのストリームで干渉するため）。
+        Shortsループが優先で、その場合はここでは何もしない。
+        """
+        action = yt_core.eof_repeat_action(
+            queue_length=len(self.queue_entries),
+            repeat=self.queue_repeat,
+            is_shorts=getattr(self, "_current_is_shorts", False),
+            shorts_loop=bool(self.settings.get("shorts_loop")),
+            sabr_active=self._sabr_active)
+        if action == "restart_relay":
+            if self._sabr_restarting:
+                return
+            print("[yt-player] repeat: restarting sabr relay",
+                  flush=True)
+            self._restart_sabr_at(0.0)
+            return
+        if action == "seek_zero":
+            # _eof_handledは立てたままにする（位置が先頭へ戻るまで
+            # tickごとにシークを繰り返さない。解除はon_tick側）
+            self._seek_to(0.0)
+            try:
+                self.player.pause = False
+            except Exception:  # noqa: BLE001
+                pass
+            self._sync_play_button()
+            return
+        if action != "queue":
+            return
+        nxt = yt_core.queue_next_index(
+            len(self.queue_entries), self.queue_index,
+            repeat=self.queue_repeat, shuffle=self.queue_shuffle,
+            rand=random.random(), direction=1)
+        if nxt is None:
+            self.status_label.setText("キューの再生が終わりました。")
+            return
+        self.queue_index = nxt
+        self._refresh_queue_ui()
+        self.play_entry(self.queue_entries[nxt])
+
+    # ---- ジャケット／動画切り替えと歌詞
+    def toggle_artwork(self):
+        self._show_artwork = not self._show_artwork
+        self._apply_artwork_visibility()
+
+    def _apply_artwork_visibility(self):
+        show = self._show_artwork and self._current_is_music
+        self.video_stack.setCurrentIndex(1 if show else 0)
+        self.artwork_btn.setText("▶ 動画" if show else "♪ 曲")
+        self.artwork_btn.setVisible(self._current_is_music)
+        self.artwork_btn.raise_()
+        if show:
+            self._refresh_artwork_pixmap()
+
+    def _refresh_artwork_pixmap(self):
+        if self._artwork_pixmap is None:
+            return
+        size = self.artwork_label.size()
+        if size.width() < 10 or size.height() < 10:
+            return
+        self.artwork_label.setPixmap(self._artwork_pixmap.scaled(
+            size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _load_artwork(self, entry, info):
+        url = (entry or {}).get("thumbnail") or (info or {}).get(
+            "thumbnail")
+        if not url and (info or {}).get("thumbnails"):
+            thumbs = [t for t in info["thumbnails"] if t.get("url")]
+            if thumbs:
+                url = max(thumbs, key=lambda t: t.get("width") or 0)["url"]
+        if not url:
+            video_id = (info or {}).get("id") or (entry or {}).get("id")
+            if video_id:
+                url = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        if not url or url == self._artwork_url:
+            return
+        self._artwork_url = url
+        # 小さいサムネイルURLは大きめ表示用に差し替える
+        big_url = re.sub(r"=w\d+-h\d+", "=w1080-h1080", url)
+
+        def done(data):
+            if self._artwork_url != url:
+                return
+            pixmap = QPixmap()
+            if pixmap.loadFromData(data):
+                self._artwork_pixmap = pixmap
+                self._refresh_artwork_pixmap()
+
+        self.run_worker(lambda: fetch_artwork(big_url), done,
+                        lambda _msg: None)
+
+    def _load_lyrics(self, video_id):
+        if not video_id or video_id == self._lyrics_video_id:
+            return
+        self._lyrics_video_id = video_id
+        self._lyrics = None
+        self.panel.lyrics_status.setText("歌詞を取得中…")
+        cookies = self._music_cookies()
+
+        def done(lyrics):
+            if self._lyrics_video_id != video_id:
+                return
+            self._lyrics = lyrics
+            self.panel.set_lyrics(lyrics)
+
+        self.run_worker(
+            lambda: fetch_music_lyrics(cookies, video_id), done,
+            lambda _msg: done(None))
+
+    def on_lyric_clicked(self, item):
+        start = item.data(Qt.UserRole)
+        if start is not None and self.player is not None:
+            self._seek_to(float(start))
 
     # ---- ホーム / リスト / 登録（公式）
     def _make_video_item(self, list_widget, entry, label=None):

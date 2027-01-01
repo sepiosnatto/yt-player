@@ -2087,3 +2087,338 @@ class DescriptionHtmlTest(unittest.TestCase):
         self.assertEqual(yt_core.capped_list_height(90), 90)
         self.assertEqual(yt_core.capped_list_height(500), 210)
         self.assertEqual(yt_core.capped_list_height(500, cap=120), 120)
+
+
+
+def _music_song_item(video_id="dQw4w9WgXcQ", title="テスト曲"):
+    return {"musicResponsiveListItemRenderer": {
+        "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {
+                "runs": [{"text": title, "navigationEndpoint": {
+                    "watchEndpoint": {
+                        "videoId": video_id,
+                        "watchEndpointMusicSupportedConfigs": {
+                            "watchEndpointMusicConfig": {
+                                "musicVideoType":
+                                    "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {
+                "runs": [
+                    {"text": "テスト歌手", "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "UCxxxxxxxxxxxxxxxxxxxxxx",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": {
+                                    "pageType":
+                                        "MUSIC_PAGE_TYPE_ARTIST"}}}}},
+                    {"text": " • "},
+                    {"text": "テストアルバム", "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "MPREb_testalbum",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": {
+                                    "pageType":
+                                        "MUSIC_PAGE_TYPE_ALBUM"}}}}},
+                ]}}},
+        ],
+        "fixedColumns": [
+            {"musicResponsiveListItemFixedColumnRenderer": {
+                "text": {"runs": [{"text": "3:45"}]}}},
+        ],
+        "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {
+            "thumbnails": [
+                {"url": "https://example.com/small.jpg", "width": 60},
+                {"url": "https://example.com/big.jpg", "width": 544},
+            ]}}},
+    }}
+
+
+class MusicParseTest(unittest.TestCase):
+    def test_context_and_headers_origin(self):
+        ctx = yt_core.music_context()
+        self.assertEqual(ctx["client"]["clientName"], "WEB_REMIX")
+        mobile = yt_core.music_context(mobile=True)
+        self.assertEqual(mobile["client"]["clientName"], "ANDROID_MUSIC")
+        headers = yt_core.music_headers({"SAPISID": "secret-value"},
+                                        timestamp=123)
+        self.assertEqual(headers["Origin"], "https://music.youtube.com")
+        self.assertIn("SAPISIDHASH 123_", headers["Authorization"])
+        # 認証情報そのものはAuthorizationに平文で出ない
+        self.assertNotIn("secret-value", headers["Authorization"])
+
+    def test_parse_song_item(self):
+        data = {"contents": [_music_song_item()]}
+        entries = yt_core.parse_music_items(data)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["kind"], "song")
+        self.assertEqual(entry["video_id"], "dQw4w9WgXcQ")
+        self.assertEqual(entry["artist"], "テスト歌手")
+        self.assertEqual(entry["album"], "テストアルバム")
+        self.assertEqual(entry["duration"], 225)
+        self.assertEqual(entry["thumbnail"], "https://example.com/big.jpg")
+        self.assertIn("テスト曲", yt_core.music_entry_label(entry))
+        self.assertIn("3:45", yt_core.music_entry_label(entry))
+
+    def test_parse_home_shelves_and_dedupe(self):
+        album = {"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": "名盤"}]},
+            "subtitle": {"runs": [
+                {"text": "アルバム"}, {"text": " • "},
+                {"text": "テスト歌手"}, {"text": " • "},
+                {"text": "2020"}]},
+            "navigationEndpoint": {"browseEndpoint": {
+                "browseId": "MPREb_album1"}},
+            "thumbnailRenderer": {"musicThumbnailRenderer": {
+                "thumbnail": {"thumbnails": [
+                    {"url": "https://example.com/a.jpg", "width": 226}]}}},
+        }}
+        shelf = {"musicCarouselShelfRenderer": {
+            "header": {"musicCarouselShelfBasicHeaderRenderer": {
+                "title": {"runs": [{"text": "おすすめの曲"}]}}},
+            "contents": [_music_song_item(), album, _music_song_item()],
+        }}
+        entries = yt_core.parse_music_items({"contents": [shelf]})
+        self.assertEqual(len(entries), 2)  # 同じ曲は重複排除
+        self.assertEqual(entries[0]["shelf"], "おすすめの曲")
+        self.assertEqual(entries[1]["kind"], "album")
+        self.assertEqual(entries[1]["browse_id"], "MPREb_album1")
+        self.assertIn("[アルバム]", yt_core.music_entry_label(entries[1]))
+        # dedupe=Falseでは重複も残る（アルバム曲順用）
+        entries = yt_core.parse_music_items(
+            {"contents": [shelf]}, dedupe=False)
+        self.assertEqual(len(entries), 3)
+
+    def test_parse_artist_and_playlist(self):
+        artist = {"musicResponsiveListItemRenderer": {
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {
+                    "runs": [{"text": "テスト歌手"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {
+                    "runs": [{"text": "アーティスト"}]}}},
+            ],
+            "navigationEndpoint": {"browseEndpoint": {
+                "browseId": "UCxxxxxxxxxxxxxxxxxxxxxx"}},
+        }}
+        playlist = {"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": "お気に入り"}]},
+            "subtitle": {"runs": [{"text": "プレイリスト"}]},
+            "navigationEndpoint": {"browseEndpoint": {
+                "browseId": "VLPLtestplaylist"}},
+        }}
+        entries = yt_core.parse_music_items(
+            {"contents": [artist, playlist]})
+        self.assertEqual([e["kind"] for e in entries],
+                         ["artist", "playlist"])
+
+    def test_parse_collection_header(self):
+        data = {
+            "header": {"musicDetailHeaderRenderer": {
+                "title": {"runs": [{"text": "名盤"}]},
+                "subtitle": {"runs": [{"text": "アルバム • 2020"}]},
+                "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {
+                    "thumbnails": [
+                        {"url": "https://example.com/c.jpg",
+                         "width": 544}]}}},
+            }},
+            "contents": [_music_song_item(),
+                         _music_song_item(title="2曲目")],
+        }
+        page = yt_core.parse_music_collection(data)
+        self.assertEqual(page["title"], "名盤")
+        self.assertEqual(len(page["items"]), 2)
+        self.assertEqual(page["thumbnail"], "https://example.com/c.jpg")
+
+
+class MusicLyricsTest(unittest.TestCase):
+    def test_lyrics_browse_id(self):
+        data = {"tabs": [{"tabRenderer": {"endpoint": {
+            "browseEndpoint": {"browseId": "MPLYt_test123"}}}}]}
+        self.assertEqual(yt_core.parse_music_lyrics_browse_id(data),
+                         "MPLYt_test123")
+        self.assertIsNone(yt_core.parse_music_lyrics_browse_id({"a": 1}))
+
+    def test_timed_lyrics(self):
+        data = {"contents": [{"elementRenderer": {"newElement": {
+            "type": {"componentType": {"model": {
+                "timedLyricsModel": {"lyricsData": {
+                    "timedLyricsData": [
+                        {"lyricLine": "一行目", "cueRange": {
+                            "startTimeMilliseconds": "1000",
+                            "endTimeMilliseconds": "3000",
+                            "metadata": {"id": "1"}}},
+                        {"lyricLine": "二行目", "cueRange": {
+                            "startTimeMilliseconds": "3000",
+                            "endTimeMilliseconds": "5000",
+                            "metadata": {"id": "2"}}},
+                    ]}}}}}}}}]}
+        lyrics = yt_core.parse_music_lyrics(data)
+        self.assertTrue(lyrics["timed"])
+        self.assertEqual(lyrics["lines"][0]["start"], 1.0)
+        self.assertEqual(yt_core.lyric_index_at(lyrics["lines"], 0.5), -1)
+        self.assertEqual(yt_core.lyric_index_at(lyrics["lines"], 1.0), 0)
+        self.assertEqual(yt_core.lyric_index_at(lyrics["lines"], 4.9), 1)
+        self.assertEqual(yt_core.lyric_index_at(lyrics["lines"], 99), 1)
+
+    def test_plain_lyrics_and_none(self):
+        data = {"contents": [{"musicDescriptionShelfRenderer": {
+            "description": {"runs": [{"text": "一行目\n二行目"}]},
+            "footer": {"runs": [{"text": "提供: テスト"}]},
+        }}]}
+        lyrics = yt_core.parse_music_lyrics(data)
+        self.assertFalse(lyrics["timed"])
+        self.assertEqual(lyrics["text"], "一行目\n二行目")
+        self.assertEqual(lyrics["source"], "提供: テスト")
+        self.assertEqual(
+            yt_core.lyric_index_at(lyrics["lines"], 10), -1)
+        self.assertIsNone(yt_core.parse_music_lyrics({"contents": []}))
+
+
+class QueueTest(unittest.TestCase):
+    def test_next_off_all_one(self):
+        self.assertEqual(yt_core.queue_next_index(3, 0), 1)
+        self.assertIsNone(yt_core.queue_next_index(3, 2))
+        self.assertEqual(yt_core.queue_next_index(3, 2, repeat="all"), 0)
+        self.assertEqual(yt_core.queue_next_index(3, 1, repeat="one"), 1)
+        self.assertIsNone(yt_core.queue_next_index(0, 0))
+
+    def test_prev(self):
+        self.assertEqual(
+            yt_core.queue_next_index(3, 1, direction=-1), 0)
+        self.assertIsNone(yt_core.queue_next_index(3, 0, direction=-1))
+        self.assertEqual(yt_core.queue_next_index(
+            3, 0, repeat="all", direction=-1), 2)
+
+    def test_shuffle_avoids_current(self):
+        for rand in (0.0, 0.25, 0.5, 0.99):
+            nxt = yt_core.queue_next_index(
+                4, 2, shuffle=True, rand=rand)
+            self.assertNotEqual(nxt, 2)
+            self.assertTrue(0 <= nxt < 4)
+        self.assertEqual(
+            yt_core.queue_next_index(1, 0, shuffle=True, rand=0.5), None)
+        self.assertEqual(yt_core.queue_next_index(
+            1, 0, repeat="all", shuffle=True, rand=0.5), 0)
+
+
+class PlaybackKeyActionTest(unittest.TestCase):
+    """nico-player寄せキーボード操作のフォーカス判定。"""
+
+    def test_basic_actions(self):
+        cases = {
+            "left": "seek_back", "right": "seek_forward",
+            "up": "volume_up", "down": "volume_down",
+            "f": "fullscreen", "f11": "fullscreen",
+            "space": "toggle_pause", "escape": "exit_fullscreen",
+        }
+        for key, action in cases.items():
+            self.assertEqual(yt_core.playback_key_action(key), action, key)
+        self.assertIsNone(yt_core.playback_key_action("a"))
+        self.assertIsNone(yt_core.playback_key_action(None))
+
+    def test_modifiers_modal_popup_window_block(self):
+        self.assertIsNone(yt_core.playback_key_action(
+            "space", modifiers=("ctrl",)))
+        self.assertIsNone(yt_core.playback_key_action(
+            "left", modifiers=("shift",)))
+        self.assertIsNone(yt_core.playback_key_action("space", modal=True))
+        self.assertIsNone(yt_core.playback_key_action("f", popup=True))
+        self.assertIsNone(yt_core.playback_key_action(
+            "space", window_allowed=False))
+
+    def test_text_focus_blocks_all(self):
+        for kind in ("text", "combo", "spin"):
+            for key in ("space", "f", "left", "up"):
+                self.assertIsNone(yt_core.playback_key_action(
+                    key, focus_kind=kind), (kind, key))
+            # Escだけは全画面を抜けるために通す
+            self.assertEqual(yt_core.playback_key_action(
+                "escape", focus_kind=kind), "exit_fullscreen")
+
+    def test_slider_and_list_keep_arrows_only(self):
+        for kind in ("slider", "list"):
+            for key in ("left", "right", "up", "down"):
+                self.assertIsNone(yt_core.playback_key_action(
+                    key, focus_kind=kind), (kind, key))
+            # スペース・Fは奪ってよい（nicoと同じ判定）
+            self.assertEqual(yt_core.playback_key_action(
+                "space", focus_kind=kind), "toggle_pause")
+            self.assertEqual(yt_core.playback_key_action(
+                "f", focus_kind=kind), "fullscreen")
+
+
+class SeekRelativeTest(unittest.TestCase):
+    def test_clamp_to_range(self):
+        self.assertEqual(yt_core.seek_relative_target(100, 10, 600), 110)
+        self.assertEqual(yt_core.seek_relative_target(100, -10, 600), 90)
+        self.assertEqual(yt_core.seek_relative_target(5, -10, 600), 0.0)
+        self.assertEqual(yt_core.seek_relative_target(595, 10, 600), 600)
+
+    def test_unknown_duration_and_bad_input(self):
+        self.assertEqual(yt_core.seek_relative_target(100, 10), 110)
+        self.assertEqual(yt_core.seek_relative_target(100, 10, 0), 110)
+        self.assertIsNone(yt_core.seek_relative_target(None, 10, 600))
+        self.assertIsNone(yt_core.seek_relative_target("x", 10, 600))
+
+    def test_volume_nudge(self):
+        self.assertEqual(yt_core.volume_nudge_target(80, 5), 85)
+        self.assertEqual(yt_core.volume_nudge_target(98, 5), 100)
+        self.assertEqual(yt_core.volume_nudge_target(3, -5), 0)
+        self.assertIsNone(yt_core.volume_nudge_target(None, 5))
+
+
+class ClickToggleDebounceTest(unittest.TestCase):
+    def test_debounce_window(self):
+        self.assertFalse(yt_core.click_toggle_due(10.0, 10.1))
+        self.assertFalse(yt_core.click_toggle_due(10.0, 10.24))
+        self.assertTrue(yt_core.click_toggle_due(10.0, 10.25))
+        self.assertTrue(yt_core.click_toggle_due(0.0, 100.0))
+        self.assertTrue(yt_core.click_toggle_due(None, 100.0))
+
+
+class SliderRatioTest(unittest.TestCase):
+    def test_click_position_ratio(self):
+        # 溝 x=0 幅=212、つまみ幅=12 → 可動域200、中心は106
+        self.assertEqual(yt_core.slider_ratio_from_pos(6, 0, 212, 12), 0.0)
+        self.assertEqual(yt_core.slider_ratio_from_pos(106, 0, 212, 12), 0.5)
+        self.assertEqual(yt_core.slider_ratio_from_pos(206, 0, 212, 12), 1.0)
+        # 両端の外は丸める
+        self.assertEqual(yt_core.slider_ratio_from_pos(-50, 0, 212, 12), 0.0)
+        self.assertEqual(yt_core.slider_ratio_from_pos(999, 0, 212, 12), 1.0)
+
+    def test_offset_and_inverted_and_bad(self):
+        self.assertEqual(
+            yt_core.slider_ratio_from_pos(116, 10, 212, 12), 0.5)
+        self.assertEqual(
+            yt_core.slider_ratio_from_pos(6, 0, 212, 12, inverted=True), 1.0)
+        self.assertIsNone(yt_core.slider_ratio_from_pos(10, 0, 12, 12))
+        self.assertIsNone(yt_core.slider_ratio_from_pos("x", 0, 212, 12))
+
+
+class EofRepeatActionTest(unittest.TestCase):
+    def test_shorts_loop_has_priority(self):
+        for repeat in ("off", "all", "one"):
+            self.assertEqual(yt_core.eof_repeat_action(
+                queue_length=3, repeat=repeat, is_shorts=True,
+                shorts_loop=True, sabr_active=True), "shorts_priority")
+        # ShortsループOFFなら通常判定に戻る
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=0, repeat="one", is_shorts=True,
+            shorts_loop=False), "seek_zero")
+
+    def test_queue_uses_queue_path(self):
+        for repeat in ("off", "all", "one"):
+            self.assertEqual(yt_core.eof_repeat_action(
+                queue_length=2, repeat=repeat), "queue")
+
+    def test_single_repeat_without_queue(self):
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=0, repeat="one"), "seek_zero")
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=0, repeat="all"), "seek_zero")
+        self.assertEqual(yt_core.eof_repeat_action(
+            queue_length=0, repeat="one", sabr_active=True),
+            "restart_relay")
+        self.assertIsNone(yt_core.eof_repeat_action(
+            queue_length=0, repeat="off"))
+        self.assertIsNone(yt_core.eof_repeat_action(
+            queue_length=0, repeat="off", sabr_active=True))

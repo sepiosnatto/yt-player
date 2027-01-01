@@ -1969,13 +1969,13 @@ def innertube_context():
     }}
 
 
-def innertube_headers(cookies, timestamp=None):
+def innertube_headers(cookies, timestamp=None, origin=INNERTUBE_ORIGIN):
     """InnerTube POST用ヘッダ。Cookie値はヘッダにだけ入れ、ログには出さない。"""
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0",
-        "X-Origin": INNERTUBE_ORIGIN,
-        "Origin": INNERTUBE_ORIGIN,
+        "X-Origin": origin,
+        "Origin": origin,
         "X-Goog-AuthUser": "0",
     }
     if cookies:
@@ -1983,7 +1983,8 @@ def innertube_headers(cookies, timestamp=None):
             f"{k}={v}" for k, v in cookies.items() if v)
         sapisid = sapisid_from_cookies(cookies)
         if sapisid:
-            headers["Authorization"] = sapisidhash(sapisid, timestamp)
+            headers["Authorization"] = sapisidhash(
+                sapisid, timestamp, origin=origin)
     return headers
 
 
@@ -3374,3 +3375,657 @@ def description_preview(text, max_chars=160, max_lines=3):
     if truncated:
         preview += "…"
     return preview, truncated
+
+
+# ---------------------------------------------------------------- Music
+# YouTube Music InnerTube（music.youtube.com）。依存は増やさず、
+# 既存のCookie認証（SAPISIDHASH、originはmusic側）を流用する。
+# 同期歌詞はWEB_REMIXでは通常歌詞しか返らないため、歌詞取得だけ
+# Android Musicクライアント名義でも試す（取れなければ通常歌詞）。
+
+MUSIC_ORIGIN = "https://music.youtube.com"
+# WEB_REMIXクライアントの公開APIキー（利用者個人の認証情報ではない）
+MUSIC_API_KEY = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30"
+
+# 検索フィルタ（InnerTubeのparams。カテゴリ絞り込み）
+MUSIC_SEARCH_PARAMS = {
+    "all": None,
+    "songs": "EgWKAQIIAWoKEAkQBRAKEAMQBA==",
+    "videos": "EgWKAQIQAWoKEAkQBRAKEAMQBA==",
+    "albums": "EgWKAQIYAWoKEAkQBRAKEAMQBA==",
+    "artists": "EgWKAQIgAWoKEAkQBRAKEAMQBA==",
+    "playlists": "EgWKAQIoAWoKEAkQBRAKEAMQBA==",
+}
+
+# ライブラリ各セクションのbrowseId（要ログイン。履歴だけ手元履歴で代替可）
+MUSIC_LIBRARY_BROWSE = {
+    "liked": "FEmusic_liked_videos",
+    "albums": "FEmusic_liked_albums",
+    "artists": "FEmusic_library_corpus_track_artists",
+    "playlists": "FEmusic_liked_playlists",
+    "history": "FEmusic_history",
+}
+
+MUSIC_KIND_LABELS = {
+    "song": "曲", "video": "動画", "album": "アルバム",
+    "artist": "アーティスト", "playlist": "プレイリスト",
+    "profile": "プロフィール", "podcast": "ポッドキャスト",
+}
+
+
+def music_context(mobile=False):
+    """Music InnerTubeのcontext。mobile=Trueは同期歌詞取得用。"""
+    if mobile:
+        return {"client": {
+            "clientName": "ANDROID_MUSIC",
+            "clientVersion": "7.27.52",
+            "androidSdkVersion": 30,
+            "osName": "Android",
+            "osVersion": "11",
+            "hl": "ja", "gl": "JP",
+        }}
+    return {"client": {
+        "clientName": "WEB_REMIX",
+        "clientVersion": "1.20250101.01.00",
+        "hl": "ja", "gl": "JP",
+    }}
+
+
+def music_headers(cookies, timestamp=None):
+    return innertube_headers(cookies, timestamp, origin=MUSIC_ORIGIN)
+
+
+def _music_runs(node):
+    """{runs:[...]} / {simpleText} からrun辞書のリストを返す。"""
+    if not isinstance(node, dict):
+        return []
+    if node.get("simpleText"):
+        return [{"text": node["simpleText"]}]
+    return [r for r in node.get("runs") or [] if isinstance(r, dict)]
+
+
+def _music_endpoint_info(endpoint):
+    """navigationEndpointから (video_id, browse_id, playlist_id, page_type,
+    video_type) を取り出す。"""
+    if not isinstance(endpoint, dict):
+        return None, None, None, None, None
+    watch = endpoint.get("watchEndpoint") or {}
+    browse = endpoint.get("browseEndpoint") or {}
+    page_type = None
+    cfg = (browse.get("browseEndpointContextSupportedConfigs") or {})
+    music_cfg = cfg.get("browseEndpointContextMusicConfig") or {}
+    page_type = music_cfg.get("pageType")
+    video_type = None
+    wcfg = (watch.get("watchEndpointMusicSupportedConfigs") or {})
+    wmusic = wcfg.get("watchEndpointMusicConfig") or {}
+    video_type = wmusic.get("musicVideoType")
+    return (watch.get("videoId"), browse.get("browseId"),
+            watch.get("playlistId"), page_type, video_type)
+
+
+def _music_kind(video_id, browse_id, playlist_id, page_type, video_type):
+    if page_type:
+        if "ALBUM" in page_type:
+            return "album"
+        if "ARTIST" in page_type:
+            return "artist"
+        if "PLAYLIST" in page_type:
+            return "playlist"
+        if "PROFILE" in page_type or "USER" in page_type:
+            return "profile"
+        if "PODCAST" in page_type:
+            return "podcast"
+    if browse_id:
+        if browse_id.startswith("MPRE"):
+            return "album"
+        if browse_id.startswith(("UC", "MPLAUC")):
+            return "artist"
+        if browse_id.startswith("MPSP"):
+            return "podcast"
+        if browse_id.startswith(("VL", "PL", "RD", "OLAK")):
+            return "playlist"
+    if video_id:
+        if video_type and "ATV" not in video_type:
+            return "video"
+        return "song"
+    if playlist_id:
+        return "playlist"
+    return None
+
+
+def _music_thumbnail_url(renderer):
+    """レンダラー内のサムネイルから最大のURLを取る。"""
+    best = None
+    best_w = -1
+    stack = [renderer]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            thumbs = node.get("thumbnails")
+            if isinstance(thumbs, list):
+                for t in thumbs:
+                    if isinstance(t, dict) and t.get("url"):
+                        w = t.get("width") or 0
+                        if w >= best_w:
+                            best, best_w = t["url"], w
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return best
+
+
+def _music_entry(title, kind, video_id=None, browse_id=None,
+                 playlist_id=None, artist="", album="", duration=None,
+                 thumbnail=None, subtitle="", shelf="", explicit=False):
+    return {
+        "id": video_id or browse_id or playlist_id,
+        "video_id": video_id,
+        "browse_id": browse_id,
+        "playlist_id": playlist_id,
+        "kind": kind,
+        "title": title or "(無題)",
+        "channel": artist,
+        "artist": artist,
+        "album": album,
+        "duration": duration,
+        "thumbnail": thumbnail,
+        "subtitle": subtitle,
+        "shelf": shelf,
+        "explicit": bool(explicit),
+        "url": (f"https://www.youtube.com/watch?v={video_id}"
+                if video_id else ""),
+        "is_shorts": False,
+        "is_live": False,
+    }
+
+
+def _parse_music_responsive_item(renderer, shelf=""):
+    """musicResponsiveListItemRenderer（曲・アルバム等の行）を解釈する。"""
+    columns = []
+    for col in renderer.get("flexColumns") or []:
+        inner = col.get("musicResponsiveListItemFlexColumnRenderer") or {}
+        columns.append(_music_runs(inner.get("text")))
+    if not columns or not columns[0]:
+        return None
+    title = "".join(r.get("text", "") for r in columns[0]).strip()
+    if not title:
+        return None
+    video_id = browse_id = playlist_id = page_type = video_type = None
+
+    def absorb(endpoint):
+        nonlocal video_id, browse_id, playlist_id, page_type, video_type
+        v, b, p, pt, vt = _music_endpoint_info(endpoint)
+        video_id = video_id or v
+        browse_id = browse_id or b
+        playlist_id = playlist_id or p
+        page_type = page_type or pt
+        video_type = video_type or vt
+
+    absorb(renderer.get("navigationEndpoint"))
+    for run in columns[0]:
+        absorb(run.get("navigationEndpoint"))
+    # サムネイル上の再生ボタン（曲のvideoIdはここにだけある場合がある）
+    overlay = renderer.get("overlay") or {}
+    stack = [overlay]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if "playNavigationEndpoint" in node:
+                absorb(node.get("playNavigationEndpoint"))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+
+    artist = ""
+    album = ""
+    subtitle_parts = []
+    duration = None
+    for col in columns[1:]:
+        for run in col:
+            text = run.get("text", "")
+            if text.strip():
+                subtitle_parts.append(text.strip())
+            v, b, _p, pt, _vt = _music_endpoint_info(
+                run.get("navigationEndpoint"))
+            if b and (pt and "ARTIST" in pt or b.startswith("UC")):
+                artist = artist or text.strip()
+            elif b and (pt and "ALBUM" in pt or b.startswith("MPRE")):
+                album = album or text.strip()
+            if duration is None:
+                duration = _duration_text_seconds(text.strip())
+    for col in renderer.get("fixedColumns") or []:
+        inner = col.get("musicResponsiveListItemFixedColumnRenderer") or {}
+        text = _runs_text(inner.get("text")).strip()
+        if duration is None:
+            duration = _duration_text_seconds(text)
+    if not artist and len(columns) > 1:
+        # アーティストリンクが無い行（ライブラリ等）は副題の先頭を拾う。
+        # ただし「曲」「アルバム」等の種別語や年・再生回数は除く。
+        for part in subtitle_parts:
+            if part in ("曲", "動画", "アルバム", "シングル", "EP",
+                        "プレイリスト", "アーティスト", "Song", "Video",
+                        "Album", "Single", "Playlist", "Artist"):
+                continue
+            if re.fullmatch(r"\d{4}", part) or "回視聴" in part \
+                    or _duration_text_seconds(part) is not None:
+                continue
+            artist = part
+            break
+    explicit = "MUSIC_EXPLICIT_BADGE" in json.dumps(
+        renderer.get("badges") or [], ensure_ascii=False)
+    kind = _music_kind(video_id, browse_id, playlist_id,
+                       page_type, video_type)
+    if not kind:
+        return None
+    return _music_entry(
+        title, kind, video_id, browse_id, playlist_id, artist, album,
+        duration, _music_thumbnail_url(renderer.get("thumbnail")),
+        " • ".join(subtitle_parts), shelf, explicit)
+
+
+def _parse_music_two_row_item(renderer, shelf=""):
+    """musicTwoRowItemRenderer（ホームのカード等）を解釈する。"""
+    title = _runs_text(renderer.get("title")).strip()
+    if not title:
+        return None
+    video_id, browse_id, playlist_id, page_type, video_type = \
+        _music_endpoint_info(renderer.get("navigationEndpoint"))
+    subtitle_runs = _music_runs(renderer.get("subtitle"))
+    subtitle = "".join(r.get("text", "") for r in subtitle_runs).strip()
+    artist = ""
+    for run in subtitle_runs:
+        _v, b, _p, pt, _vt = _music_endpoint_info(
+            run.get("navigationEndpoint"))
+        if b and (pt and "ARTIST" in pt or b.startswith("UC")):
+            artist = run.get("text", "").strip()
+            break
+    if not artist and subtitle:
+        parts = [p.strip() for p in re.split(r"[•·]", subtitle)
+                 if p.strip()]
+        for part in parts:
+            if part in ("曲", "動画", "アルバム", "シングル", "EP",
+                        "プレイリスト", "Song", "Video", "Album",
+                        "Single", "Playlist") \
+                    or re.fullmatch(r"\d{4}", part):
+                continue
+            artist = part
+            break
+    kind = _music_kind(video_id, browse_id, playlist_id,
+                       page_type, video_type)
+    if not kind:
+        return None
+    return _music_entry(
+        title, kind, video_id, browse_id, playlist_id, artist, "",
+        None, _music_thumbnail_url(renderer.get("thumbnailRenderer")),
+        subtitle, shelf)
+
+
+def parse_music_items(data, limit=100, dedupe=True):
+    """Music応答から曲・アルバム・アーティスト・プレイリストを抜き出す。
+
+    棚（shelf）の見出しは entry["shelf"] に入れる。同じ項目が複数の棚に
+    出るホーム等では dedupe=True で先勝ちにし、アルバム曲順のような
+    重複がありうる一覧では dedupe=False を使う。
+    """
+    items = []
+    seen = set()
+
+    def add(entry):
+        if not entry or len(items) >= limit:
+            return
+        if dedupe:
+            key = (entry["kind"], entry.get("video_id")
+                   or entry.get("browse_id") or entry.get("playlist_id"),
+                   entry["title"])
+            if key in seen:
+                return
+            seen.add(key)
+        items.append(entry)
+
+    def shelf_title(renderer):
+        header = renderer.get("header") or {}
+        for key in ("musicCarouselShelfBasicHeaderRenderer",
+                    "musicShelfRenderer", "musicCardShelfHeaderBasicRenderer"):
+            inner = header.get(key) or {}
+            title = _runs_text(inner.get("title")).strip()
+            if title:
+                return title
+        return _runs_text(renderer.get("title")).strip()
+
+    def walk(node, shelf):
+        if len(items) >= limit:
+            return
+        if isinstance(node, dict):
+            for key in ("musicCarouselShelfRenderer", "musicShelfRenderer",
+                        "musicCardShelfRenderer",
+                        "musicPlaylistShelfRenderer"):
+                if key in node and isinstance(node[key], dict):
+                    renderer = node[key]
+                    title = shelf_title(renderer) or shelf
+                    walk(renderer.get("contents"), title)
+                    return
+            if "musicResponsiveListItemRenderer" in node:
+                add(_parse_music_responsive_item(
+                    node["musicResponsiveListItemRenderer"], shelf))
+                return
+            if "musicTwoRowItemRenderer" in node:
+                add(_parse_music_two_row_item(
+                    node["musicTwoRowItemRenderer"], shelf))
+                return
+            for value in node.values():
+                walk(value, shelf)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, shelf)
+
+    walk(data, "")
+    return items
+
+
+def parse_music_collection(data, limit=200):
+    """アルバム／アーティスト／プレイリストのページを解釈する。"""
+    title = ""
+    subtitle = ""
+    thumbnail = None
+    stack = [data]
+    header_keys = ("musicDetailHeaderRenderer",
+                   "musicImmersiveHeaderRenderer",
+                   "musicVisualHeaderRenderer",
+                   "musicEditablePlaylistDetailHeaderRenderer")
+    while stack and not title:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key in header_keys:
+                if key in node and isinstance(node[key], dict):
+                    header = node[key]
+                    inner = header.get("header") or {}
+                    for cand in (header, inner.get(
+                            "musicDetailHeaderRenderer") or {}):
+                        title = title or _runs_text(
+                            cand.get("title")).strip()
+                        subtitle = subtitle or _runs_text(
+                            cand.get("subtitle")).strip()
+                        thumbnail = thumbnail or _music_thumbnail_url(
+                            cand.get("thumbnail"))
+                    break
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return {
+        "title": title,
+        "subtitle": subtitle,
+        "thumbnail": thumbnail,
+        "items": parse_music_items(data, limit=limit, dedupe=False),
+    }
+
+
+def music_entry_label(entry):
+    """Music一覧の1行表示テキスト。"""
+    title = entry.get("title") or "(無題)"
+    kind = entry.get("kind")
+    prefix = ""
+    if kind and kind not in ("song", "video"):
+        prefix = f"[{MUSIC_KIND_LABELS.get(kind, kind)}] "
+    meta = []
+    if entry.get("artist") or entry.get("channel"):
+        meta.append(entry.get("artist") or entry.get("channel"))
+    if entry.get("album"):
+        meta.append(entry["album"])
+    if entry.get("duration"):
+        meta.append(format_time(entry["duration"]))
+    if entry.get("explicit"):
+        meta.append("E")
+    label = prefix + title
+    if meta:
+        label += " — " + " / ".join(str(m) for m in meta)
+    return label
+
+
+def parse_music_lyrics_browse_id(data):
+    """next応答から歌詞タブのbrowseId（MPLY…）を取り出す。無ければNone。"""
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            browse = node.get("browseEndpoint") or {}
+            browse_id = browse.get("browseId") or ""
+            if isinstance(browse_id, str) and browse_id.startswith("MPLY"):
+                return browse_id
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return None
+
+
+def parse_music_lyrics(data):
+    """歌詞browse応答を解釈する。
+
+    同期歌詞（timedLyricsData）があれば行ごとの開始・終了秒付きで、
+    無ければ通常歌詞テキストで返す。どちらも無ければNone。
+    """
+    timed = None
+    plain = ""
+    source = ""
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if timed is None and isinstance(
+                    node.get("timedLyricsData"), list):
+                timed = node["timedLyricsData"]
+            shelf = node.get("musicDescriptionShelfRenderer")
+            if isinstance(shelf, dict):
+                if not plain:
+                    plain = _runs_text(shelf.get("description")).strip()
+                if not source:
+                    source = _runs_text(shelf.get("footer")).strip()
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    lines = []
+    for raw in timed or []:
+        if not isinstance(raw, dict):
+            continue
+        cue = raw.get("cueRange") or {}
+        try:
+            start = int(cue.get("startTimeMilliseconds")) / 1000.0
+            end = int(cue.get("endTimeMilliseconds")) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        text = (raw.get("lyricLine") or "").strip()
+        lines.append({"start": start, "end": end, "text": text})
+    lines.sort(key=lambda line: line["start"])
+    if lines:
+        return {"timed": True, "lines": lines,
+                "text": "\n".join(line["text"] for line in lines),
+                "source": source}
+    if plain:
+        return {"timed": False,
+                "lines": [{"start": None, "end": None, "text": line}
+                          for line in plain.split("\n")],
+                "text": plain, "source": source}
+    return None
+
+
+def lyric_index_at(lines, position):
+    """再生位置に対応する歌詞行の番号。最初の行より前は-1。"""
+    if not lines or position is None:
+        return -1
+    index = -1
+    for i, line in enumerate(lines):
+        start = line.get("start")
+        if start is None:
+            return -1
+        if start <= position:
+            index = i
+        else:
+            break
+    return index
+
+
+def queue_next_index(length, current, repeat="off", shuffle=False,
+                     rand=None, direction=1):
+    """キューの次（direction=-1で前）の番号。無ければNone。
+
+    repeat: "off" | "all" | "one"。shuffle時は現在以外から
+    rand（0以上1未満の数値）で選ぶ。前へはシャッフルでも単純に前へ。
+    """
+    if length <= 0:
+        return None
+    if current is None or current < 0 or current >= length:
+        return 0 if direction > 0 else length - 1
+    if direction > 0 and repeat == "one":
+        return current
+    if direction > 0 and shuffle and length > 1:
+        r = rand if isinstance(rand, (int, float)) else 0.0
+        pick = int(r * (length - 1))
+        pick = max(0, min(length - 2, pick))
+        return pick if pick < current else pick + 1
+    nxt = current + (1 if direction > 0 else -1)
+    if 0 <= nxt < length:
+        return nxt
+    if repeat == "all":
+        return 0 if direction > 0 else length - 1
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 再生操作（nico-player寄せ）: キーボード・クリック・相対シーク・リピート
+# GUI（Qt）に依存しない判定だけをここに置き、単体テストできるようにする。
+# ---------------------------------------------------------------------------
+
+PLAYBACK_SEEK_STEP = 10.0     # ← / → と10秒送り/戻しボタンで動かす秒数
+PLAYBACK_VOLUME_STEP = 5      # ↑ / ↓ で変える音量の段（0〜100）
+CLICK_TOGGLE_DEBOUNCE = 0.25  # 動画クリック／スペースの二重切り替え防止（秒）
+
+# キー名（GUI側でQt.Key_*から変換）→ 動作の名前
+PLAYBACK_KEYS = {
+    "left": "seek_back",
+    "right": "seek_forward",
+    "up": "volume_up",
+    "down": "volume_down",
+    "f": "fullscreen",
+    "f11": "fullscreen",
+    "space": "toggle_pause",
+    "escape": "exit_fullscreen",
+}
+
+_ARROW_ACTIONS = ("seek_back", "seek_forward", "volume_up", "volume_down")
+# 文字入力として扱うフォーカス種別（スペースやFを奪わない）
+_TEXT_FOCUS_KINDS = ("text", "combo", "spin")
+
+
+def playback_key_action(key_name, *, modifiers=(), focus_kind=None,
+                        modal=False, popup=False, window_allowed=True):
+    """キーを再生操作として扱うなら動作名を、扱わないならNoneを返す。
+
+    nico-playerの playback_key_action のフォーカス判定を移植したもの。
+    focus_kind は GUI 側で判定した種別:
+      "text"（文字入力欄）/ "combo" / "spin" / "slider" / "list" / その他None
+
+    * Ctrl / Shift / Alt / Meta が付いているキーは横取りしない
+    * ダイアログ・ポップアップ表示中、対象外ウィンドウのキーは対象外
+    * 文字入力中は全て対象外（空白やFをそのまま打てるように）
+    * スライダー・一覧にフォーカスがある矢印キーは、その部品自身の
+      移動・微調整に任せる（10秒送りや音量変更と取り合わない）
+    """
+    action = PLAYBACK_KEYS.get(key_name)
+    if action is None:
+        return None
+    if modifiers:
+        return None
+    if modal or popup or not window_allowed:
+        return None
+    # Escは文字入力中でも全画面を抜けるために通す
+    # （ダイアログ表示中は上のmodal判定で弾かれる）
+    if focus_kind in _TEXT_FOCUS_KINDS and action != "exit_fullscreen":
+        return None
+    if action in _ARROW_ACTIONS and focus_kind in ("slider", "list"):
+        return None
+    return action
+
+
+def seek_relative_target(position, delta, duration=None):
+    """相対シークの到達位置。0〜尺の範囲に丸める（尺不明なら下限のみ）。
+
+    ライブDVRでは duration がライブ端になるため、前送りもそこで止まる。
+    位置が読めない場合はNone（シークしない）。
+    """
+    try:
+        pos = float(position)
+        step = float(delta)
+    except (TypeError, ValueError):
+        return None
+    target = max(0.0, pos + step)
+    try:
+        dur = float(duration) if duration else 0.0
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur > 0:
+        target = min(target, dur)
+    return target
+
+
+def volume_nudge_target(current, delta):
+    """↑ / ↓ キーでの音量の到達値（0〜100に丸める）。読めなければNone。"""
+    try:
+        return max(0, min(100, int(current) + int(delta)))
+    except (TypeError, ValueError):
+        return None
+
+
+def click_toggle_due(last_at, now, debounce=CLICK_TOGGLE_DEBOUNCE):
+    """動画クリック／スペースで再生・停止を切り替えてよい時刻か。
+
+    クリックがmpvとQtの両方から届いても二重に切り替えないための
+    デバウンス判定（nico-playerと同じ0.25秒）。
+    """
+    try:
+        return float(now) - float(last_at or 0.0) >= float(debounce)
+    except (TypeError, ValueError):
+        return True
+
+
+def slider_ratio_from_pos(x, groove_x, groove_width, handle_width,
+                          inverted=False):
+    """シークバーのクリック位置から値の割合（0〜1）を出す。
+
+    ClickSeekSlider（nico-player移植）が使う純粋計算。溝の幅から
+    つまみ幅を引いた可動域で割り、両端で丸める。
+    """
+    try:
+        track = float(groove_width) - float(handle_width)
+        if track <= 0:
+            return None
+        pos = float(x) - float(groove_x) - float(handle_width) / 2.0
+    except (TypeError, ValueError):
+        return None
+    ratio = min(1.0, max(0.0, pos / track))
+    return 1.0 - ratio if inverted else ratio
+
+
+def eof_repeat_action(*, queue_length=0, repeat="off", is_shorts=False,
+                      shorts_loop=False, sabr_active=False):
+    """動画終了時（EOF）に何をするか。
+
+    戻り値:
+      "shorts_priority" … Shortsループが優先（ここでは何もしない。
+                          直接経路はloop-file、SABRは中継張り替え側で回る）
+      "queue"           … キューがあるので従来のキュー送りに任せる
+                          （リピート全体／1曲もqueue_next_indexで処理）
+      "restart_relay"   … キュー無しリピートでSABR中継を先頭から張り替え
+      "seek_zero"       … キュー無しリピートで先頭へシークして再生
+      None              … 何もしない
+
+    リピートのためにmpvのloop-fileは使わない。SABR中継は1回限りの
+    ストリームで、loop-file=infにすると中継のEOFをmpv側で回そうとして
+    干渉するため。Shortsループだけが従来どおりloop-file／張り替えを使う。
+    キュー無しの「全体」は繰り返す対象が今の1本だけなので1曲と同じ扱い。
+    """
+    if is_shorts and shorts_loop:
+        return "shorts_priority"
+    if queue_length and queue_length > 0:
+        return "queue"
+    if repeat in ("one", "all"):
+        return "restart_relay" if sabr_active else "seek_zero"
+    return None
