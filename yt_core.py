@@ -12,6 +12,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 APP_NAME = "YT-player（段階3試作）"
 APP_VERSION = "0.3.0-stage3"
@@ -85,9 +86,12 @@ class HistoryStore:
             self.items = []
 
     def record(self, video_id, title, channel, url, position=0.0,
-               duration=0.0, is_shorts=False, is_live=False):
+               duration=0.0, is_shorts=False, is_live=False, published=""):
         if not video_id:
             return
+        # 再記録時に投稿日が取れなければ、前に残したものを消さない。
+        # 既存履歴（published無し）もそのまま読める。
+        old = self.get(video_id) or {}
         self.items = [d for d in self.items if d.get("id") != video_id]
         self.items.insert(0, {
             "id": video_id,
@@ -98,6 +102,7 @@ class HistoryStore:
             "duration": float(duration or 0.0),
             "is_shorts": bool(is_shorts),
             "is_live": bool(is_live),
+            "published": published or old.get("published") or "",
         })
         self.items = self.items[: self.MAX_ITEMS]
         self.save()
@@ -648,6 +653,39 @@ def sabr_skip_reason(info, *, enabled, relay_ready, logged_in):
     if not info.get("id"):
         return "no_video_id"
     return None
+
+
+def sabr_prestart_skip_reason(entry, *, enabled, relay_ready, logged_in):
+    """yt-dlp取得と並行してサイドカーを先行起動しない理由。
+
+    先行起動は entry の動画IDが確定していて、ライブでないと
+    分かっている場合だけ行う。ID不明・プレイリストURL・
+    /live/ URL・ライブ表示のあるエントリでは、取得後の
+    sabr_skip_reason 判定に回す（無駄なplayer取得を増やさない）。
+    開始位置は呼び出し側が履歴から決めた pending_seek をそのまま
+    渡すため、続きから再生でも並行化で位置は変わらない。
+    """
+    if not enabled:
+        return "disabled"
+    if not relay_ready:
+        return "not_fetched"
+    if not logged_in:
+        return "not_logged_in"
+    if not entry or not isinstance(entry, dict) or not entry.get("id"):
+        return "no_video_id"
+    url = str(entry.get("url") or entry.get("webpage_url") or "")
+    if entry.get("is_live") or "/live/" in url:
+        return "live"
+    if "list=" in url:
+        return "playlist"
+    return None
+
+
+def sabr_shorts_loop_due(*, sabr_active, restarting, is_shorts,
+                         loop_enabled, eof_reached):
+    """SABR中継中のShortsがEOFで張り替えループすべきか。"""
+    return bool(sabr_active and not restarting and is_shorts
+                and loop_enabled and eof_reached)
 
 
 def sabr_attempts(quality_cap=1080):
@@ -1483,6 +1521,97 @@ def format_time(seconds):
     return f"{m}:{s:02d}"
 
 
+def _parse_published_datetime(value):
+    """投稿日時として解釈できる値だけ aware datetime にする。
+
+    ISO日時（RSS）/ YYYY-MM-DD / YYYYMMDD（yt-dlp）/ epoch秒に対応。
+    「3日前」のような相対表記は解釈せずNone（表示はそのまま使う）。
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if re.fullmatch(r"\d{8}", text):
+        try:
+            return datetime.strptime(text, "%Y%m%d").replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def format_published(value, now=None):
+    """投稿日の短い表示。相対表記はそのまま、日時は相対へ直す。
+
+    InnerTubeは「3日前」等の相対表記しかくれないのでそのまま出し、
+    RSS（ISO日時）や履歴（日付）は表示時点で相対に直す。
+    1年以上前・未来（プレミア公開等）は日付表示にする。
+    """
+    if value is None or value == "":
+        return ""
+    dt = _parse_published_datetime(value)
+    if dt is None:
+        # 相対表記など。長すぎるものは一覧を圧迫するので出さない
+        text = str(value).strip()
+        return text if len(text) <= 20 else ""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    delta = (now - dt).total_seconds()
+    if delta < 0:
+        return dt.astimezone().strftime("%Y/%m/%d")
+    if delta < 60:
+        return "たった今"
+    if delta < 3600:
+        return f"{int(delta // 60)}分前"
+    if delta < 86400:
+        return f"{int(delta // 3600)}時間前"
+    days = int(delta // 86400)
+    if days < 30:
+        return f"{days}日前"
+    if days < 365:
+        return f"{max(1, days // 30)}か月前"
+    return dt.astimezone().strftime("%Y/%m/%d")
+
+
+def published_from_info(info, entry=None):
+    """yt-dlp情報（と元エントリ）から保存用の投稿日を取り出す。
+
+    履歴に残すので「3日前」のような相対表記は保存しない
+    （表示時点でずれるため）。日時として解釈できるものだけ返す。
+    """
+    info = info or {}
+    for key in ("timestamp", "release_timestamp"):
+        dt = _parse_published_datetime(info.get(key))
+        if dt is not None:
+            return dt.isoformat()
+    for key in ("upload_date", "release_date"):
+        dt = _parse_published_datetime(info.get(key))
+        if dt is not None:
+            return dt.strftime("%Y-%m-%d")
+    if entry:
+        value = entry.get("published")
+        if _parse_published_datetime(value) is not None:
+            return str(value)
+    return ""
+
+
 def entry_label(entry):
     """動画一覧の1行表示テキスト。"""
     title = entry.get("title") or "(無題)"
@@ -1495,11 +1624,105 @@ def entry_label(entry):
         meta.append(entry["channel"])
     if entry.get("duration"):
         meta.append(format_time(entry["duration"]))
+    published = format_published(entry.get("published"))
+    if published:
+        meta.append(published)
     if entry.get("is_live"):
         meta.append("ライブ")
     if meta:
         parts.append(" — " + " / ".join(meta))
-    return "".join(parts) if parts and parts[0].startswith("[") else " ".join(parts)
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------- サムネイル
+# エントリ（ホーム/検索/履歴/RSS等）はサムネイルURLを持たず video_id だけ
+# 持つ形なので、i.ytimg.com の固定URLから補う。エントリがURLを直接
+# 持っている場合（yt-dlp由来等）はそちらを優先する。
+
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+# ディスクキャッシュの上限（data/thumbnails）。mqdefaultは1枚10〜30KB程度
+# なので、1000枚でも数十MBに収まる。
+THUMBNAIL_CACHE_MAX_FILES = 1000
+THUMBNAIL_CACHE_MAX_BYTES = 50 * 1024 * 1024
+
+
+def thumbnail_url(entry):
+    """エントリのサムネイルURL。取れなければNone。
+
+    通常動画は mqdefault（320x180、16:9で黒帯なし）。
+    Shortsは oardefault（縦長）があればそちら。無い動画では404に
+    なるので、呼び出し側は thumbnail_fallback_url へ落とすこと。
+    """
+    if not entry:
+        return None
+    for key in ("thumbnail", "thumbnail_url"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.startswith(("http://", "https://")):
+            return value
+    video_id = entry.get("id") or video_id_from_url(entry.get("url") or "")
+    if not video_id or not _VIDEO_ID_RE.match(str(video_id)):
+        return None
+    if entry.get("is_shorts") or is_shorts_entry(entry):
+        return f"https://i.ytimg.com/vi/{video_id}/oardefault.jpg"
+    return f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"
+
+
+def thumbnail_fallback_url(entry):
+    """主URLが404等のときに試す予備URL。hqdefaultはほぼ全動画にある。"""
+    if not entry:
+        return None
+    video_id = entry.get("id") or video_id_from_url(entry.get("url") or "")
+    if not video_id or not _VIDEO_ID_RE.match(str(video_id)):
+        return None
+    return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+
+
+def thumbnail_cache_filename(url):
+    """URLからディスクキャッシュのファイル名を作る（決定的・安全な文字のみ）。"""
+    if not url:
+        return None
+    m = re.search(r"/vi/([A-Za-z0-9_-]{11})/([A-Za-z0-9_]+)\.jpg", url)
+    if m:
+        return f"{m.group(1)}_{m.group(2)}.jpg"
+    import hashlib
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+    return f"ext_{digest}.jpg"
+
+
+def prune_thumbnail_cache(cache_dir,
+                          max_files=THUMBNAIL_CACHE_MAX_FILES,
+                          max_bytes=THUMBNAIL_CACHE_MAX_BYTES):
+    """上限を超えた分を古い順に消す。消した件数を返す。
+
+    cache_dir が無い場合は何もしない。個別の削除失敗は無視する
+    （キャッシュ整理で再生や表示を落とさない）。
+    """
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return 0
+    files = []
+    for name in names:
+        path = os.path.join(cache_dir, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if os.path.isfile(path):
+            files.append((st.st_mtime, st.st_size, path))
+    files.sort()  # 古い順
+    total = sum(size for _mtime, size, _path in files)
+    removed = 0
+    while files and (len(files) > max_files or total > max_bytes):
+        _mtime, size, path = files.pop(0)
+        try:
+            os.remove(path)
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+    return removed
 
 
 @dataclass
@@ -1538,6 +1761,47 @@ def _duration_text_seconds(text):
     return sec
 
 
+_PUBLISHED_TEXT_RE = re.compile(
+    r"(\d+\s*(?:秒|分|時間|日|週間|か月|ヶ月|年)前(?:に配信済み)?"
+    r"|たった今|昨日|今日|\d{4}[/-]\d{1,2}[/-]\d{1,2})")
+
+
+def _published_from_meta_texts(texts):
+    """lockup等のメタ文字列群から投稿日の相対表記を拾う。"""
+    for text in texts or []:
+        m = _PUBLISHED_TEXT_RE.search(text or "")
+        if m:
+            return m.group(1).replace(" ", "")
+    return ""
+
+
+def _renderer_duration(renderer):
+    """videoRenderer等の長さ。lengthTextが無ければサムネイル上の
+    時間バッジ（thumbnailOverlayTimeStatusRenderer）も見る。"""
+    sec = _duration_text_seconds(_runs_text(renderer.get("lengthText")))
+    if sec is not None:
+        return sec
+    overlays = renderer.get("thumbnailOverlays") or []
+    stack = list(overlays)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            status = node.get("thumbnailOverlayTimeStatusRenderer")
+            if isinstance(status, dict):
+                sec = _duration_text_seconds(_runs_text(status.get("text")))
+                if sec is not None:
+                    return sec
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return None
+
+
+def _renderer_published(renderer):
+    """videoRenderer等の投稿日（publishedTimeText、相対表記）。"""
+    return _runs_text(renderer.get("publishedTimeText")).strip()
+
+
 def parse_innertube_search(data, limit=30):
     """InnerTube検索応答から動画エントリを取り出す（先頭ページ分だけ）。
 
@@ -1565,8 +1829,8 @@ def parse_innertube_search(data, limit=30):
                     "title": _runs_text(vr.get("title")),
                     "channel": _runs_text(vr.get("ownerText")
                                            or vr.get("longBylineText")),
-                    "duration": _duration_text_seconds(
-                        _runs_text(vr.get("lengthText"))),
+                    "duration": _renderer_duration(vr),
+                    "published": _renderer_published(vr),
                     "width": None, "height": None,
                     "url": f"https://www.youtube.com/watch?v={vr['videoId']}",
                     "is_live": "LIVE" in badges,
@@ -1601,6 +1865,8 @@ def parse_innertube_search(data, limit=30):
                         "title": _runs_text(meta.get("primaryText")),
                         "channel": "",
                         "duration": None,
+                        "published": _published_from_meta_texts(
+                            [_runs_text(meta.get("secondaryText"))]),
                         "width": None, "height": None,
                         "url": f"https://www.youtube.com/shorts/{vid}",
                         "is_live": False,
@@ -1834,6 +2100,7 @@ def parse_innertube_videos(data, limit=60):
         entry.setdefault("is_shorts", False)
         entry.setdefault("channel", "")
         entry.setdefault("duration", None)
+        entry.setdefault("published", "")
         entries.append(entry)
 
     def walk(node):
@@ -1854,8 +2121,8 @@ def parse_innertube_videos(data, limit=60):
                         "channel_id": _channel_id_from_runs(
                             vr.get("ownerText") or vr.get("shortBylineText")
                             or vr.get("longBylineText")),
-                        "duration": _duration_text_seconds(
-                            _runs_text(vr.get("lengthText"))),
+                        "duration": _renderer_duration(vr),
+                        "published": _renderer_published(vr),
                         "is_live": "LIVE" in badges,
                         "set_video_id": vr.get("setVideoId"),
                     })
@@ -1882,6 +2149,8 @@ def parse_innertube_videos(data, limit=60):
                     add({
                         "id": vid,
                         "title": _runs_text(meta.get("primaryText")),
+                        "published": _published_from_meta_texts(
+                            [_runs_text(meta.get("secondaryText"))]),
                         "url": f"https://www.youtube.com/shorts/{vid}",
                         "is_shorts": True,
                     })
@@ -1891,11 +2160,16 @@ def parse_innertube_videos(data, limit=60):
                 ctype = lk.get("contentType") or ""
                 if "VIDEO" in ctype:
                     title, meta, duration = _lockup_texts(lk)
+                    channel = meta[0] if meta else ""
+                    if channel and (_PUBLISHED_TEXT_RE.search(channel)
+                                    or "視聴" in channel):
+                        channel = ""
                     add({
                         "id": lk["contentId"],
                         "title": title,
-                        "channel": meta[0] if meta else "",
+                        "channel": channel,
                         "duration": duration,
+                        "published": _published_from_meta_texts(meta),
                     })
                     return
             for v in node.values():

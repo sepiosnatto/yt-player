@@ -189,6 +189,46 @@ class SabrRelayTest(unittest.TestCase):
         self.assertEqual(yt_core.sabr_skip_reason(
             None, **base), "no_video_id")
 
+    def test_prestart_skip_reason(self):
+        base = dict(enabled=True, relay_ready=True, logged_in=True)
+        entry = {"id": "abcdefghijk",
+                 "url": "https://www.youtube.com/watch?v=abcdefghijk"}
+        self.assertIsNone(yt_core.sabr_prestart_skip_reason(entry, **base))
+        # Shortsも先行起動対象
+        self.assertIsNone(yt_core.sabr_prestart_skip_reason(
+            {"id": "abcdefghijk",
+             "url": "https://www.youtube.com/shorts/abcdefghijk"}, **base))
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            entry, **{**base, "enabled": False}), "disabled")
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            entry, **{**base, "relay_ready": False}), "not_fetched")
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            entry, **{**base, "logged_in": False}), "not_logged_in")
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            {"url": "https://www.youtube.com/watch?v=abcdefghijk"},
+            **base), "no_video_id")
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            {**entry, "is_live": True}, **base), "live")
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            {"id": "abcdefghijk",
+             "url": "https://www.youtube.com/live/abcdefghijk"},
+            **base), "live")
+        self.assertEqual(yt_core.sabr_prestart_skip_reason(
+            {"id": "abcdefghijk",
+             "url": "https://www.youtube.com/watch?v=abcdefghijk&list=PLx"},
+            **base), "playlist")
+
+    def test_shorts_loop_due(self):
+        base = dict(sabr_active=True, restarting=False, is_shorts=True,
+                    loop_enabled=True, eof_reached=True)
+        self.assertTrue(yt_core.sabr_shorts_loop_due(**base))
+        for key in ("sabr_active", "is_shorts", "loop_enabled",
+                    "eof_reached"):
+            self.assertFalse(yt_core.sabr_shorts_loop_due(
+                **{**base, key: False}), key)
+        self.assertFalse(yt_core.sabr_shorts_loop_due(
+            **{**base, "restarting": True}))
+
     def test_attempts_h264_first(self):
         self.assertEqual(
             yt_core.sabr_attempts(1080),
@@ -1513,3 +1553,167 @@ class MpvDiagTest(unittest.TestCase):
         self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": " debug "}), "debug")
         with mock.patch.dict(os.environ, {"YT_PLAYER_MPV_LOGLEVEL": "v"}):
             self.assertEqual(yt_core.mpv_loglevel(), "v")
+
+
+class TestThumbnails(unittest.TestCase):
+    def test_url_from_video_id(self):
+        self.assertEqual(
+            yt_core.thumbnail_url({"id": "HVScH48KGGA"}),
+            "https://i.ytimg.com/vi/HVScH48KGGA/mqdefault.jpg")
+
+    def test_url_shorts_is_portrait(self):
+        self.assertEqual(
+            yt_core.thumbnail_url({"id": "HVScH48KGGA", "is_shorts": True}),
+            "https://i.ytimg.com/vi/HVScH48KGGA/oardefault.jpg")
+        self.assertEqual(
+            yt_core.thumbnail_url(
+                {"url": "https://www.youtube.com/shorts/HVScH48KGGA"}),
+            "https://i.ytimg.com/vi/HVScH48KGGA/oardefault.jpg")
+
+    def test_url_prefers_entry_thumbnail(self):
+        entry = {"id": "HVScH48KGGA",
+                 "thumbnail": "https://example.test/t.jpg"}
+        self.assertEqual(yt_core.thumbnail_url(entry),
+                         "https://example.test/t.jpg")
+
+    def test_url_invalid(self):
+        self.assertIsNone(yt_core.thumbnail_url(None))
+        self.assertIsNone(yt_core.thumbnail_url({}))
+        self.assertIsNone(yt_core.thumbnail_url({"id": "short"}))
+        self.assertIsNone(yt_core.thumbnail_url({"id": "../etc/passwd"}))
+
+    def test_fallback_url(self):
+        self.assertEqual(
+            yt_core.thumbnail_fallback_url({"id": "HVScH48KGGA"}),
+            "https://i.ytimg.com/vi/HVScH48KGGA/hqdefault.jpg")
+        self.assertIsNone(yt_core.thumbnail_fallback_url({}))
+
+    def test_cache_filename(self):
+        self.assertEqual(
+            yt_core.thumbnail_cache_filename(
+                "https://i.ytimg.com/vi/HVScH48KGGA/mqdefault.jpg"),
+            "HVScH48KGGA_mqdefault.jpg")
+        name = yt_core.thumbnail_cache_filename("https://example.test/a.jpg")
+        self.assertTrue(name.startswith("ext_"))
+        self.assertEqual(
+            name,
+            yt_core.thumbnail_cache_filename("https://example.test/a.jpg"))
+        self.assertIsNone(yt_core.thumbnail_cache_filename(""))
+
+    def test_prune_cache_by_count_and_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(5):
+                path = os.path.join(d, f"{i}.jpg")
+                with open(path, "wb") as f:
+                    f.write(b"x" * 100)
+                os.utime(path, (1000 + i, 1000 + i))
+            removed = yt_core.prune_thumbnail_cache(
+                d, max_files=3, max_bytes=10 ** 9)
+            self.assertEqual(removed, 2)
+            self.assertEqual(sorted(os.listdir(d)),
+                             ["2.jpg", "3.jpg", "4.jpg"])
+            removed = yt_core.prune_thumbnail_cache(
+                d, max_files=100, max_bytes=150)
+            self.assertEqual(removed, 2)
+            self.assertEqual(os.listdir(d), ["4.jpg"])
+
+    def test_prune_missing_dir(self):
+        self.assertEqual(
+            yt_core.prune_thumbnail_cache("/nonexistent-dir-xyz"), 0)
+
+
+class TestPublishedLabel(unittest.TestCase):
+    def test_format_published_relative_text_passthrough(self):
+        self.assertEqual(yt_core.format_published("3日前"), "3日前")
+        self.assertEqual(yt_core.format_published(""), "")
+        self.assertEqual(yt_core.format_published(None), "")
+
+    def test_format_published_iso_to_relative(self):
+        from datetime import datetime, timezone
+        now = datetime(2027, 1, 4, tzinfo=timezone.utc)
+        self.assertEqual(
+            yt_core.format_published("2027-01-01T00:00:00+00:00", now),
+            "3日前")
+        self.assertEqual(
+            yt_core.format_published("2027-01-03T23:00:00+00:00", now),
+            "1時間前")
+        self.assertEqual(yt_core.format_published("20261205", now),
+                         "1か月前")
+        old = yt_core.format_published("2020-05-06T00:00:00+00:00", now)
+        self.assertRegex(old, r"^2020/05/0[56]$")
+
+    def test_entry_label_includes_duration_and_published(self):
+        label = yt_core.entry_label(
+            {"title": "動画", "channel": "ch", "duration": 754,
+             "published": "3日前"})
+        self.assertEqual(label, "動画 — ch / 12:34 / 3日前")
+        # 投稿日だけ・再生時間だけでも崩れない
+        self.assertIn("3日前", yt_core.entry_label(
+            {"title": "動画", "published": "3日前"}))
+        self.assertNotIn("/", yt_core.entry_label({"title": "動画"}))
+
+    def test_published_from_info(self):
+        self.assertEqual(
+            yt_core.published_from_info({"upload_date": "20261226"}),
+            "2026-12-26")
+        self.assertTrue(yt_core.published_from_info(
+            {"timestamp": 1798810763}).startswith("202"))
+        # 相対表記は履歴保存用には使わない
+        self.assertEqual(yt_core.published_from_info(
+            {}, {"published": "3日前"}), "")
+        self.assertEqual(yt_core.published_from_info(
+            {}, {"published": "2026-12-26T00:00:00+00:00"}),
+            "2026-12-26T00:00:00+00:00")
+
+    def test_history_keeps_published_and_old_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "history.json")
+            # 既存形式（published無し）が読める
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump([{"id": "abcdefghijk", "title": "旧",
+                            "position": 10, "duration": 600}], f)
+            store = yt_core.HistoryStore(path)
+            self.assertEqual(store.items[0]["title"], "旧")
+            store.record("abcdefghijk", "新", "ch", "",
+                         duration=600, published="2026-12-26")
+            # 再記録で投稿日が取れなくても消えない
+            store.record("abcdefghijk", "新", "ch", "", duration=600)
+            again = yt_core.HistoryStore(path)
+            self.assertEqual(again.get("abcdefghijk")["published"],
+                             "2026-12-26")
+
+    def test_browse_and_search_published_and_duration(self):
+        data = {"contents": [
+            {"videoRenderer": {
+                "videoId": "abcdefghijk",
+                "title": {"runs": [{"text": "通常"}]},
+                "ownerText": {"runs": [{"text": "ch"}]},
+                "publishedTimeText": {"simpleText": "3日前"},
+                # lengthText無し→サムネイル時間バッジから拾う
+                "thumbnailOverlays": [
+                    {"thumbnailOverlayTimeStatusRenderer": {
+                        "text": {"simpleText": "12:34"}}}]}},
+            {"lockupViewModel": {
+                "contentId": "lockup12345",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": {"lockupMetadataViewModel": {
+                    "title": {"content": "新しい形式"},
+                    "metadata": {"contentMetadataViewModel": {
+                        "metadataRows": [{"metadataParts": [
+                            {"text": {"content": "チャンネルC"}},
+                            {"text": {"content": "1.2万 回視聴"}},
+                            {"text": {"content": "2週間前"}},
+                        ]}]}}}},
+                "contentImage": {"thumbnailViewModel": {"overlays": [
+                    {"thumbnailBottomOverlayViewModel": {"badges": [
+                        {"thumbnailBadgeViewModel": {"text": "5:30"}}]}}]}}}},
+        ]}
+        entries = yt_core.parse_innertube_videos(data)
+        self.assertEqual(entries[0]["published"], "3日前")
+        self.assertEqual(entries[0]["duration"], 754)
+        self.assertEqual(entries[1]["channel"], "チャンネルC")
+        self.assertEqual(entries[1]["published"], "2週間前")
+        self.assertEqual(entries[1]["duration"], 330)
+        search = yt_core.parse_innertube_search(data)
+        self.assertEqual(search[0]["published"], "3日前")
+        self.assertEqual(search[0]["duration"], 754)

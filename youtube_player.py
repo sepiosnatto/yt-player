@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import math
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import shutil
@@ -60,8 +62,8 @@ sys.path.insert(0, BASE_DIR)
 import yt_core  # noqa: E402
 
 try:
-    from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent
-    from PySide6.QtGui import QFont
+    from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QSize
+    from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
         QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -98,6 +100,141 @@ class Worker(QObject):
             except Exception as e:  # noqa: BLE001
                 self.failed.emit(self, str(e))
         threading.Thread(target=run, daemon=True).start()
+
+
+# サムネイル表示サイズ（nico-playerと同じ112x63。右パネル400px幅で
+# 文字側に約260px残り、行の高さも膨らみすぎない）
+THUMB_W, THUMB_H = 112, 63
+THUMBNAIL_DIR = os.path.join(DATA_DIR, "thumbnails")
+
+
+def _placeholder_thumb_icon():
+    """読み込み前・失敗時のプレースホルダ（nico-playerの灰色🎞相当）。"""
+    pix = QPixmap(THUMB_W, THUMB_H)
+    pix.fill(QColor("#444444"))
+    painter = QPainter(pix)
+    painter.setPen(QColor("#999999"))
+    painter.drawText(pix.rect(), Qt.AlignCenter, "▶")
+    painter.end()
+    return QIcon(pix)
+
+
+class ThumbnailLoader(QObject):
+    """動画リストのサムネイルを非同期で読み込む。
+
+    メモリキャッシュ（URL→QIcon、上限400）＋ディスクキャッシュ
+    （data/thumbnails、上限は yt_core.prune_thumbnail_cache）。
+    取得はスレッドプール4並行で、結果はシグナルでメインスレッドへ。
+    失敗時は予備URL（hqdefault）を1回だけ試し、それでもだめなら
+    プレースホルダのままにする。UIは止めない。
+    """
+    _ready = Signal(str, bytes)
+
+    def __init__(self, cache_dir=THUMBNAIL_DIR):
+        super().__init__()
+        self._cache_dir = cache_dir
+        self._icons = OrderedDict()      # url -> QIcon
+        self._inflight = {}              # url -> [QListWidgetItem]
+        self._pool = ThreadPoolExecutor(max_workers=4)
+        self._placeholder = None
+        self._writes_since_prune = 0
+        self._ready.connect(self._on_ready)
+
+    def placeholder(self):
+        if self._placeholder is None:
+            self._placeholder = _placeholder_thumb_icon()
+        return self._placeholder
+
+    def queue(self, item, entry):
+        """item にサムネイルを付ける（無ければプレースホルダのまま）。"""
+        url = yt_core.thumbnail_url(entry)
+        if not url:
+            return
+        icon = self._icons.get(url)
+        if icon is not None:
+            self._icons.move_to_end(url)
+            item.setIcon(icon)
+            return
+        waiting = self._inflight.get(url)
+        if waiting is not None:
+            waiting.append(item)
+            return
+        self._inflight[url] = [item]
+        fallback = yt_core.thumbnail_fallback_url(entry)
+        self._pool.submit(self._fetch, url, fallback)
+
+    def _fetch(self, url, fallback):
+        data = self._read_disk(url)
+        if data is None:
+            data = self._download(url)
+            if data is None and fallback and fallback != url:
+                data = self._read_disk(fallback) or self._download(fallback)
+            if data is not None:
+                self._write_disk(url, data)
+        self._ready.emit(url, data or b"")
+
+    def _read_disk(self, url):
+        name = yt_core.thumbnail_cache_filename(url)
+        if not name:
+            return None
+        try:
+            with open(os.path.join(self._cache_dir, name), "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _write_disk(self, url, data):
+        name = yt_core.thumbnail_cache_filename(url)
+        if not name:
+            return
+        try:
+            os.makedirs(self._cache_dir, exist_ok=True)
+            tmp = os.path.join(self._cache_dir, name + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, os.path.join(self._cache_dir, name))
+        except OSError:
+            return
+        self._writes_since_prune += 1
+        if self._writes_since_prune >= 50:
+            self._writes_since_prune = 0
+            yt_core.prune_thumbnail_cache(self._cache_dir)
+
+    @staticmethod
+    def _download(url):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status != 200:
+                    return None
+                data = resp.read(512 * 1024)
+            return data or None
+        except Exception:  # noqa: BLE001 - 失敗はプレースホルダでよい
+            return None
+
+    def _on_ready(self, url, data):
+        items = self._inflight.pop(url, [])
+        if not data:
+            return
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            return
+        scaled = pix.scaled(THUMB_W, THUMB_H,
+                             Qt.KeepAspectRatioByExpanding,
+                             Qt.SmoothTransformation)
+        # 中央を切り取って112x63ちょうどにする（Shorts縦長も同じ枠）
+        x = max(0, (scaled.width() - THUMB_W) // 2)
+        y = max(0, (scaled.height() - THUMB_H) // 2)
+        icon = QIcon(scaled.copy(x, y, THUMB_W, THUMB_H))
+        self._icons[url] = icon
+        while len(self._icons) > 400:
+            self._icons.popitem(last=False)
+        for item in items:
+            try:
+                item.setIcon(icon)
+            except RuntimeError:
+                pass  # リスト再描画で消えたitem
 
 
 class YtdlTimingLogger:
@@ -400,6 +537,7 @@ def search_videos(query, include_shorts, cookies=None):
             "title": e.get("title") or "",
             "channel": e.get("channel") or e.get("uploader") or "",
             "duration": e.get("duration"),
+            "published": yt_core.published_from_info(e),
             "width": e.get("width"),
             "height": e.get("height"),
             "url": e.get("url") or e.get("webpage_url")
@@ -1435,6 +1573,8 @@ class MainWindow(QMainWindow):
         self._sabr_start_offset = 0.0
         self._sabr_rebased = None
         self._sabr_restarting = False
+        self._sabr_prestart = None
+        self._sabr_pending_seek = None
         self._fallback_target = None
         self._fallback_audio = None
         self._play_token = 0
@@ -1447,6 +1587,7 @@ class MainWindow(QMainWindow):
         self._last_pos_time = 0.0
         self._fullscreen = False
         self._workers = {}  # worker -> (on_done, on_failed)
+        self.thumb_loader = ThumbnailLoader()
         # ログイン状態
         self.cookies = yt_core.load_cookies_file(COOKIES_PATH)
         self.logged_in = yt_core.has_login_cookies(self.cookies)
@@ -2036,15 +2177,22 @@ class MainWindow(QMainWindow):
         self._throttle_retrying = False
         self._current_video_format_id = None
         self._current_audio_format_id = None
+        self._abandon_sabr_prestart()
         self._stop_sabr_relay()
         self._sabr_active = False
         self._sabr_start_offset = 0.0
         self._sabr_rebased = None
         self._sabr_restarting = False
+        self._sabr_pending_seek = None
         if resume and entry.get("id"):
             self.pending_seek = yt_core.resume_position(
                 self.history.get(entry["id"]))
         self.status_label.setText("読み込み中…")
+        # SABRサイドカー起動（Deno起動＋player取得）をyt-dlp取得と
+        # 並行させる。player取得の回数は従来と同じ計2回で、順序が
+        # 同時になるだけ。開始位置は履歴から決めた pending_seek を
+        # そのまま渡すので、続きから再生の位置は変わらない。
+        self._launch_sabr_prestart(entry, token, self.pending_seek or 0.0)
         url = entry.get("url") or \
             f"https://www.youtube.com/watch?v={entry.get('id')}"
         use_ad = yt_core.should_use_ad_context(
@@ -2059,7 +2207,7 @@ class MainWindow(QMainWindow):
                     self.settings.get("pot_enabled", False)),
                 quality_cap=int(self.settings.get("quality_cap", 1080))),
             lambda info: self.on_resolved(info, token),
-            lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
+            lambda msg: self._extract_failed(token, msg))
 
     def _play_target(self, target, audio_url=None):
         # 映像・音声別ストリームはEDLで1本に束ねて渡す
@@ -2126,6 +2274,93 @@ class MainWindow(QMainWindow):
             return False, "no_deno", relay_dir, None
         return True, None, relay_dir, deno
 
+    def _extract_failed(self, token, msg):
+        if token != self._play_token:
+            return
+        self._abandon_sabr_prestart()
+        self.status_label.setText(f"取得に失敗しました: {msg}")
+
+    def _abandon_sabr_prestart(self):
+        """先行起動したサイドカーを捨てる（再生切替・取得失敗時）。
+
+        起動中なら完了コールバック側で止める。ready済みなら即止める。
+        """
+        state = getattr(self, "_sabr_prestart", None)
+        self._sabr_prestart = None
+        if not state:
+            return
+        state["abandoned"] = True
+        state["continuation"] = None
+        relay = state.get("relay")
+        if relay is not None:
+            relay.stop()
+            state["relay"] = None
+
+    def _launch_sabr_prestart(self, entry, token, start):
+        """yt-dlp取得と並行してSABRサイドカーを先行起動する。
+
+        動画ID確定・非ライブと分かる場合だけ。取得結果がライブや
+        別動画（プレイリスト先頭等）だった場合は on_resolved で
+        捨てて従来経路／通常起動に回す。失敗してもここでは表示せず、
+        on_resolved 側のフォールバックで従来形式へ戻す。
+        """
+        relay_dir = yt_core.sabr_relay_dir(BASE_DIR)
+        reason = yt_core.sabr_prestart_skip_reason(
+            entry,
+            enabled=yt_core.sabr_enabled_pref(
+                bool(self.settings.get("sabr_enabled", True))),
+            relay_ready=relay_dir is not None,
+            logged_in=self.logged_in
+            and os.path.exists(COOKIES_PATH))
+        if reason:
+            return
+        deno = find_deno()
+        if not deno:
+            return
+        state = {
+            "token": token, "video_id": entry.get("id"),
+            "start": float(start or 0.0), "status": "pending",
+            "relay": None, "ready": None, "error": None,
+            "continuation": None, "abandoned": False,
+            "started_at": time.monotonic(),
+        }
+        self._sabr_prestart = state
+        print("[yt-player] sabr relay: prestarting "
+              f"video_id={state['video_id']} start={state['start']:.1f}s "
+              "(parallel with extract)", flush=True)
+
+        def done(result):
+            relay, ready = result
+            if state["abandoned"] or token != self._play_token:
+                relay.stop()
+                return
+            state["status"] = "ready"
+            state["relay"] = relay
+            state["ready"] = ready
+            print("[yt-player] sabr prestart ready in "
+                  f"{time.monotonic() - state['started_at']:.2f}s",
+                  flush=True)
+            cont = state.get("continuation")
+            if cont:
+                state["continuation"] = None
+                cont(state)
+
+        def failed(msg):
+            if state["abandoned"] or token != self._play_token:
+                return
+            state["status"] = "failed"
+            state["error"] = msg
+            print("[yt-player] sabr prestart failed:", msg, flush=True)
+            cont = state.get("continuation")
+            if cont:
+                state["continuation"] = None
+                cont(state)
+
+        self.run_worker(
+            lambda: self._start_sabr_relay(
+                relay_dir, deno, state["video_id"], state["start"]),
+            done, failed)
+
     def _start_sabr_relay(self, relay_dir, deno, video_id, start):
         """ワーカースレッドで呼ぶ。ready辞書を返す（失敗は例外）。"""
         command = yt_core.build_sabr_command(
@@ -2165,6 +2400,11 @@ class MainWindow(QMainWindow):
         self._begin_playback(
             token, f"http://127.0.0.1:{port}/video",
             {"url": f"http://127.0.0.1:{port}/audio"}, info)
+        pending = self._sabr_pending_seek
+        self._sabr_pending_seek = None
+        if pending is not None and yt_core.sabr_seek_needs_restart(
+                start, pending):
+            self._restart_sabr_at(pending)
 
     def _seek_to(self, target_pos):
         """明示シークの入口。SABR遠距離シークは中継を張り替える。"""
@@ -2174,7 +2414,12 @@ class MainWindow(QMainWindow):
             target_pos = float(target_pos)
         except (TypeError, ValueError):
             return
-        if self._sabr_active and not self._sabr_restarting:
+        if self._sabr_active and self._sabr_restarting:
+            # 張り替え中のシークを古い中継へ投げても効かないため、
+            # 最新の希望位置だけ覚えて完了後に再判定する
+            self._sabr_pending_seek = target_pos
+            return
+        if self._sabr_active:
             current = self._position()
             if yt_core.sabr_seek_needs_restart(current, target_pos):
                 self._restart_sabr_at(target_pos)
@@ -2222,6 +2467,12 @@ class MainWindow(QMainWindow):
             self._sabr_rebased = None
             if self._fallback_target:
                 self.pending_seek = target_pos
+                try:
+                    self.player["loop-file"] = (
+                        "inf" if getattr(self, "_current_is_shorts", False)
+                        and self.settings.get("shorts_loop") else "no")
+                except Exception:  # noqa: BLE001
+                    pass
                 self._begin_playback(
                     token, self._fallback_target,
                     self._fallback_audio, info)
@@ -2424,11 +2675,20 @@ class MainWindow(QMainWindow):
         # SABR中継を優先する。メタデータ・字幕・フォールバック形式は
         # 取得済みのinfoをそのまま使い、サイドカー起動に失敗したら
         # 追加取得なしで従来経路へ戻る（待ちは期限までの残りのみ）。
+        # 先行起動済みサイドカーの扱い: 取得結果と動画IDが一致し
+        # SABRを使う判定ならそのまま使う。ライブ判明・別動画・
+        # 設定OFF等では捨てる（この場合は通常起動もしない）。
+        prestart = self._sabr_prestart
+        if prestart is not None and (
+                prestart.get("token") != token or not use_sabr
+                or prestart.get("video_id") != info.get("id")):
+            print("[yt-player] sabr prestart discarded:",
+                  f"reason={sabr_reason or 'video_id_mismatch'}",
+                  flush=True)
+            self._abandon_sabr_prestart()
+            prestart = None
         if use_sabr:
             start = self.pending_seek or 0.0
-            print("[yt-player] sabr relay: starting",
-                  f"video_id={info.get('id')} start={start:.1f}s",
-                  flush=True)
             self.status_label.setText("SABR中継を準備中…")
 
             def sabr_done(result):
@@ -2452,10 +2712,34 @@ class MainWindow(QMainWindow):
                 else:
                     self._begin_playback(token, target, audio, info)
 
-            self.run_worker(
-                lambda: self._start_sabr_relay(
-                    relay_dir, deno, info.get("id"), start),
-                sabr_done, sabr_failed)
+            if prestart is not None:
+                # 並行起動の結果を使う。開始位置は先行起動時に
+                # pending_seek（続きから再生位置）を渡し済み。
+                start = prestart["start"]
+
+                def prestart_continue(state):
+                    if self._sabr_prestart is state:
+                        self._sabr_prestart = None
+                    if state["status"] == "ready":
+                        sabr_done((state["relay"], state["ready"]))
+                    else:
+                        sabr_failed(state.get("error") or "不明なエラー")
+
+                if prestart["status"] == "pending":
+                    print("[yt-player] sabr relay: waiting for prestart",
+                          f"video_id={info.get('id')} start={start:.1f}s",
+                          flush=True)
+                    prestart["continuation"] = prestart_continue
+                else:
+                    prestart_continue(prestart)
+            else:
+                print("[yt-player] sabr relay: starting",
+                      f"video_id={info.get('id')} start={start:.1f}s",
+                      flush=True)
+                self.run_worker(
+                    lambda: self._start_sabr_relay(
+                        relay_dir, deno, info.get("id"), start),
+                    sabr_done, sabr_failed)
         elif wait > 0:
             if sabr_reason:
                 print("[yt-player] sabr relay skipped:", sabr_reason,
@@ -2480,7 +2764,9 @@ class MainWindow(QMainWindow):
             info.get("webpage_url"),
             position=self.pending_seek,
             duration=info.get("duration") or 0,
-            is_shorts=is_shorts, is_live=bool(info.get("is_live")))
+            is_shorts=is_shorts, is_live=bool(info.get("is_live")),
+            published=yt_core.published_from_info(
+                info, getattr(self, "current_entry", None)))
         self._refresh_history()
         self._setup_subtitles(info)
         self._load_sponsor_segments()
@@ -2920,18 +3206,20 @@ class MainWindow(QMainWindow):
         else:
             self.time_label.setText(
                 f"{yt_core.format_time(pos)} / {yt_core.format_time(duration)}")
-        if (self._sabr_active and not self._sabr_restarting
-                and getattr(self, "_current_is_shorts", False)
-                and self.settings.get("shorts_loop")):
-            try:
-                eof = bool(self.player.eof_reached)
-            except Exception:  # noqa: BLE001
-                eof = False
-            if eof:
-                print("[yt-player] sabr shorts loop: restarting relay",
-                      flush=True)
-                self._restart_sabr_at(0.0)
-                return
+        try:
+            eof = bool(self.player.eof_reached)
+        except Exception:  # noqa: BLE001
+            eof = False
+        if yt_core.sabr_shorts_loop_due(
+                sabr_active=self._sabr_active,
+                restarting=self._sabr_restarting,
+                is_shorts=getattr(self, "_current_is_shorts", False),
+                loop_enabled=self.settings.get("shorts_loop"),
+                eof_reached=eof):
+            print("[yt-player] sabr shorts loop: restarting relay",
+                  flush=True)
+            self._restart_sabr_at(0.0)
+            return
         if not paused:
             self._check_sponsor_skip(pos)
         if self.cc_on and self.cues:
@@ -3150,12 +3438,21 @@ class MainWindow(QMainWindow):
                     self.current_info.get("id"), pos, self._duration() or None)
 
     # ---- ホーム / リスト / 登録（公式）
+    def _make_video_item(self, list_widget, entry, label=None):
+        """サムネイル付きの動画リスト行を作る（読み込みは非同期）。"""
+        list_widget.setIconSize(QSize(THUMB_W, THUMB_H))
+        item = QListWidgetItem(label or yt_core.entry_label(entry))
+        item.setData(Qt.UserRole, entry)
+        item.setIcon(self.thumb_loader.placeholder())
+        item.setSizeHint(QSize(0, THUMB_H + 4))
+        list_widget.addItem(item)
+        self.thumb_loader.queue(item, entry)
+        return item
+
     def _fill_video_list(self, list_widget, entries):
         list_widget.clear()
         for entry in entries:
-            item = QListWidgetItem(yt_core.entry_label(entry))
-            item.setData(Qt.UserRole, entry)
-            list_widget.addItem(item)
+            self._make_video_item(list_widget, entry)
 
     def load_home(self, shorts=False):
         if not self.logged_in:
@@ -3405,9 +3702,7 @@ class MainWindow(QMainWindow):
     def on_search_done(self, entries):
         self.panel.search_list.clear()
         for entry in entries:
-            item = QListWidgetItem(yt_core.entry_label(entry))
-            item.setData(Qt.UserRole, entry)
-            self.panel.search_list.addItem(item)
+            self._make_video_item(self.panel.search_list, entry)
         self.panel.search_status.setText(f"{len(entries)}件")
 
     def on_include_shorts_toggled(self, _checked):
@@ -3424,9 +3719,7 @@ class MainWindow(QMainWindow):
             pos = yt_core.resume_position(entry)
             if pos:
                 label += f"（{yt_core.format_time(pos)}から）"
-            item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, entry)
-            self.panel.history_list.addItem(item)
+            self._make_video_item(self.panel.history_list, entry, label)
 
     def _load_channels(self):
         import json
@@ -3491,9 +3784,7 @@ class MainWindow(QMainWindow):
     def _on_feed_done(self, channel_id, items):
         self.panel.feed_list.clear()
         for entry in items:
-            item = QListWidgetItem(yt_core.entry_label(entry))
-            item.setData(Qt.UserRole, entry)
-            self.panel.feed_list.addItem(item)
+            self._make_video_item(self.panel.feed_list, entry)
         # チャンネル名が取れたら登録名に反映
         if items and items[0].get("channel"):
             for ch in self.channels:
@@ -3516,6 +3807,7 @@ class MainWindow(QMainWindow):
         self._play_token += 1
         self._waiting_playback = False
         self._save_position()
+        self._abandon_sabr_prestart()
         self._stop_sabr_relay()
         if self.panel.detached:
             self.panel.detached = False

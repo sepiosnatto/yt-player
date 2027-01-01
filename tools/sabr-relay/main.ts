@@ -150,27 +150,77 @@ if (maxHeight > 720) {
 
 type AnyStream = ReadableStream<Uint8Array>;
 
-function prepend(first: Uint8Array, rest: AnyStream): AnyStream {
+// Backpressure bounds. googlevideo's SabrStream already pauses its
+// network read loop while a track queue is at its high-water mark
+// (waitForDrain / Track.streamFull in 5.2.0), but only for locked
+// streams; confirmFirstChunk + the wrapper below keep both tracks
+// locked from the start, so the fetch loop only pulls as mpv (via
+// the localhost HTTP response) consumes. Pin the marks explicitly
+// instead of relying on library defaults (16MiB video / ~2-3MiB
+// audio in 5.2.0) so a library update cannot silently unbound the
+// queue. The wrapper queue is bounded separately and chunks are
+// sliced so one large segment cannot sit whole in the HTTP queue.
+const VIDEO_HIGH_WATER_MARK = 16 * 1024 * 1024;
+const AUDIO_HIGH_WATER_MARK = 2 * 1024 * 1024;
+const RELAY_QUEUE_HIGH_WATER_MARK = 1024 * 1024;
+const RELAY_SLICE_BYTES = 256 * 1024;
+
+type RelayStats = {
+  label: string;
+  upstreamBytes: number;   // read from googlevideo
+  downstreamBytes: number; // enqueued toward mpv
+};
+
+function newStats(label: string): RelayStats {
+  return { label, upstreamBytes: 0, downstreamBytes: 0 };
+}
+
+function boundedRelayStream(
+  first: Uint8Array,
+  rest: AnyStream,
+  stats: RelayStats,
+): AnyStream {
   const reader = rest.getReader();
-  let sentFirst = false;
+  let pending: Uint8Array | null = first;
+  let offset = 0;
   return new ReadableStream({
     async pull(controller) {
-      if (!sentFirst) {
-        sentFirst = true;
-        controller.enqueue(first);
-        return;
+      try {
+        if (!pending) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          stats.upstreamBytes += value.byteLength;
+          pending = value;
+          offset = 0;
+        }
+        const slice = pending.subarray(
+          offset,
+          Math.min(pending.byteLength, offset + RELAY_SLICE_BYTES),
+        );
+        offset += slice.byteLength;
+        if (offset >= pending.byteLength) pending = null;
+        stats.downstreamBytes += slice.byteLength;
+        controller.enqueue(slice);
+      } catch (e) {
+        controller.error(e);
       }
-      const { done, value } = await reader.read();
-      if (done) controller.close();
-      else controller.enqueue(value);
     },
     cancel: () => reader.cancel().catch(() => {}),
-  });
+  }, new ByteLengthQueuingStrategy({
+    highWaterMark: RELAY_QUEUE_HIGH_WATER_MARK,
+  }));
 }
 
 // Wait for the first chunk so a format attempt is only accepted once
 // data actually flows; the chunk is put back in front of the stream.
-async function confirmFirstChunk(stream: AnyStream, label: string): Promise<AnyStream> {
+async function confirmFirstChunk(
+  stream: AnyStream,
+  label: string,
+  stats: RelayStats,
+): Promise<AnyStream> {
   const reader = stream.getReader();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -186,8 +236,9 @@ async function confirmFirstChunk(stream: AnyStream, label: string): Promise<AnyS
     if (first.done || !first.value) {
       throw new Error(`${label} stream ended before first chunk`);
     }
+    stats.upstreamBytes += first.value.byteLength;
     reader.releaseLock();
-    return prepend(first.value, stream);
+    return boundedRelayStream(first.value, stream, stats);
   } catch (e) {
     await reader.cancel().catch(() => {});
     throw e;
@@ -261,6 +312,7 @@ type Relay = {
   videoMime: string | undefined;
   audioMime: string | undefined;
   actualStartSec: number | null;
+  stats: RelayStats[];
 };
 
 async function createRelay(): Promise<Relay> {
@@ -317,6 +369,8 @@ async function createRelay(): Promise<Relay> {
           clientVersion: yt.session.context.client.clientVersion,
         },
         formats,
+        videoHighWaterMark: VIDEO_HIGH_WATER_MARK,
+        audioHighWaterMark: AUDIO_HIGH_WATER_MARK,
         callbacks: {
           onReloadPlayerResponse: async (reloadCtx: unknown) => {
             reloadCount++;
@@ -408,9 +462,11 @@ async function createRelay(): Promise<Relay> {
         `${sel.audioFormat?.mimeType}`);
       // Both streams must produce a first chunk before the HTTP
       // server starts, so "ready" means data is actually flowing.
+      const videoStats = newStats("video");
+      const audioStats = newStats("audio");
       const [videoStream, audioStream] = await Promise.all([
-        confirmFirstChunk(result.videoStream, "video"),
-        confirmFirstChunk(result.audioStream, "audio"),
+        confirmFirstChunk(result.videoStream, "video", videoStats),
+        confirmFirstChunk(result.audioStream, "audio", audioStats),
       ]);
       const knownStarts = Object.values(firstStartMs);
       const actualStartSec = knownStarts.length
@@ -436,6 +492,7 @@ async function createRelay(): Promise<Relay> {
         videoMime: sel.videoFormat?.mimeType as string | undefined,
         audioMime: sel.audioFormat?.mimeType as string | undefined,
         actualStartSec,
+        stats: [videoStats, audioStats],
       };
     } catch (e) {
       lastError = e;
@@ -458,6 +515,19 @@ async function createRelay(): Promise<Relay> {
 
 try {
   const relay = await createRelay();
+  log(`backpressure caps: googlevideo queue video=` +
+    `${VIDEO_HIGH_WATER_MARK / 1048576}MiB audio=` +
+    `${AUDIO_HIGH_WATER_MARK / 1048576}MiB, relay queue=` +
+    `${RELAY_QUEUE_HIGH_WATER_MARK / 1048576}MiB/track`);
+  // Held bytes = read from googlevideo but not yet handed to mpv
+  // (wrapper remainder + queue; excludes googlevideo's own capped
+  // queue and mpv's cache). For long-video memory checks.
+  setInterval(() => {
+    const parts = relay.stats.map((st) =>
+      `${st.label} served=${(st.downstreamBytes / 1048576).toFixed(1)}MiB ` +
+      `held=${((st.upstreamBytes - st.downstreamBytes) / 1024).toFixed(0)}KiB`);
+    log(`relay stats: ${parts.join(" ")}`);
+  }, 30_000);
   // Each stream can be consumed only once (single SABR session);
   // a second request for the same path gets 409.
   let videoServed = false;
