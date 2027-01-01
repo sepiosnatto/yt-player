@@ -2575,3 +2575,37 @@ class SearchBarRouteTest(unittest.TestCase):
             music_mode=True, subtitle_list_mode=True)
         self.assertEqual(route["kind"], "music")
         self.assertFalse(route["close_subtitle_list"])
+
+
+class FullscreenOverlayTest(unittest.TestCase):
+    def test_visible_only_in_fullscreen_and_not_idle(self):
+        self.assertTrue(yt_core.fullscreen_overlay_visible(
+            fullscreen=True, idle_seconds=0.0))
+        self.assertTrue(yt_core.fullscreen_overlay_visible(
+            fullscreen=True, idle_seconds=2.4))
+        self.assertFalse(yt_core.fullscreen_overlay_visible(
+            fullscreen=True, idle_seconds=2.5))
+        self.assertFalse(yt_core.fullscreen_overlay_visible(
+            fullscreen=True, idle_seconds=10.0))
+        self.assertFalse(yt_core.fullscreen_overlay_visible(
+            fullscreen=False, idle_seconds=0.0))
+
+    def test_invalid_idle_is_treated_as_active(self):
+        self.assertTrue(yt_core.fullscreen_overlay_visible(
+            fullscreen=True, idle_seconds=None))
+        self.assertTrue(yt_core.fullscreen_overlay_visible(
+            fullscreen=True, idle_seconds="x"))
+
+    def test_title_overlay_conditions(self):
+        self.assertTrue(yt_core.title_overlay_should_show(
+            fullscreen=True, has_title=True, cursor_in_video=True,
+            idle_seconds=0.5))
+        self.assertFalse(yt_core.title_overlay_should_show(
+            fullscreen=True, has_title=False, cursor_in_video=True))
+        self.assertFalse(yt_core.title_overlay_should_show(
+            fullscreen=True, has_title=True, cursor_in_video=False))
+        self.assertFalse(yt_core.title_overlay_should_show(
+            fullscreen=False, has_title=True, cursor_in_video=True))
+        self.assertFalse(yt_core.title_overlay_should_show(
+            fullscreen=True, has_title=True, cursor_in_video=True,
+            idle_seconds=99.0))

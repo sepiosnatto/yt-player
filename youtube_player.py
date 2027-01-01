@@ -97,10 +97,11 @@ def _set_verbose_log(settings):
 
 try:
     from PySide6.QtCore import (
-        Qt, QTimer, Signal, QObject, QEvent, QSize, QUrl,
+        Qt, QTimer, Signal, QObject, QEvent, QPoint, QRect, QSize, QUrl,
     )
     from PySide6.QtGui import (
-        QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap,
+        QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon,
+        QPainter, QPixmap,
         QTextDocument,
     )
     from PySide6.QtWidgets import (
@@ -195,6 +196,111 @@ class ClickSeekSlider(QSlider):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+
+
+_FS_OVERLAY_BTN_QSS = """
+    QPushButton {
+        background-color: rgba(20, 20, 20, 110);
+        color: rgba(255, 255, 255, 190);
+        border: 1px solid rgba(255, 255, 255, 70);
+        border-radius: 6px;
+        padding: 5px 10px;
+        font-size: 12px;
+    }
+    QPushButton:hover {
+        background-color: rgba(20, 20, 20, 220);
+        color: #ffffff;
+        border-color: rgba(255, 255, 255, 180);
+    }
+    QPushButton:checked {
+        background-color: rgba(74, 106, 138, 200);
+        color: #ffffff;
+        border-color: rgba(255, 255, 255, 180);
+    }
+    QPushButton:disabled {
+        color: rgba(255, 255, 255, 90);
+        border-color: rgba(255, 255, 255, 35);
+    }
+"""
+
+
+class ExitFsOverlay(QWidget):
+    """全画面時に右上へ薄く浮かぶ「CC」「戻す」ボタン（nico-player寄せ）。
+
+    字幕バー本体は全画面で隠すため、字幕on/off（CC）だけは
+    「戻す」と同じ右上半透明オーバーレイに並べて残す。
+    mpvの上に子ウィジェットは重ねられないため独立ツールウィンドウ。
+    """
+    exit_requested = Signal()
+    cc_toggled = Signal(bool)
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint
+                         | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.cc_btn = QPushButton("CC")
+        self.cc_btn.setStyleSheet(_FS_OVERLAY_BTN_QSS)
+        self.cc_btn.setToolTip("字幕の表示 / 非表示")
+        self.cc_btn.setCursor(Qt.PointingHandCursor)
+        self.cc_btn.setCheckable(True)
+        self.cc_btn.setChecked(True)
+        self.cc_btn.toggled.connect(self.cc_toggled.emit)
+        lay.addWidget(self.cc_btn)
+        btn = QPushButton("戻す")
+        btn.setStyleSheet(_FS_OVERLAY_BTN_QSS)
+        btn.setToolTip("全画面を抜ける（Esc / F / F11）")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(self.exit_requested.emit)
+        lay.addWidget(btn)
+        self.adjustSize()
+
+
+class _TextOverlay(QWidget):
+    """クリック透過の半透明テキストオーバーレイ（タイトル／字幕用）。"""
+
+    def __init__(self, font_size=13, bold=False, wrap=False):
+        self._wrap = wrap
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint
+                         | Qt.WindowTransparentForInput
+                         | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.label = QLabel("")
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setAlignment(Qt.AlignCenter)
+        self.label.setWordWrap(wrap)
+        weight = "bold" if bold else "normal"
+        self.label.setStyleSheet(
+            "QLabel { background-color: rgba(0, 0, 0, 160);"
+            " color: #ffffff; border-radius: 6px;"
+            f" padding: 5px 10px; font-size: {font_size}px;"
+            f" font-weight: {weight}; }}")
+        lay.addWidget(self.label)
+        self._text = ""
+
+    def set_text(self, text, max_width=0):
+        text = str(text or "").strip()
+        if self._wrap and max_width > 0:
+            # 字幕は省略せず折り返す（幅だけ上限に合わせる）
+            self.label.setFixedWidth(max_width)
+        elif max_width > 0:
+            fm = QFontMetrics(self.label.font())
+            text = fm.elidedText(text, Qt.ElideRight,
+                                 max(40, max_width - 20))
+        if text != self._text:
+            self._text = text
+            self.label.setText(text)
+            self.adjustSize()
+        return bool(text)
 
 
 # Qtキー → yt_core.playback_key_action 用のキー名
@@ -2760,6 +2866,8 @@ class MainWindow(QMainWindow):
         self._last_pos_time = 0.0
         self._live_behind_state = None  # ライブ遅れ表示のヒステリシス状態
         self._fullscreen = False
+        self._was_maximized_before_fs = False
+        self._fs_last_mouse_at = 0.0
         self._workers = {}  # worker -> (on_done, on_failed)
         self.thumb_loader = ThumbnailLoader()
         # ログイン状態
@@ -2821,6 +2929,7 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
+        self._root_layout = root
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(4)
 
@@ -2907,7 +3016,11 @@ class MainWindow(QMainWindow):
         left_lay.addWidget(self.video_wrap, 1)
 
         # 字幕バー [言語選択▼][CC][現在の字幕][一覧]
-        sub_bar = QHBoxLayout()
+        # 全画面では丸ごと隠すためウィジェットに包む（CCだけ右上
+        # オーバーレイに残す）
+        self.subtitle_bar = QWidget()
+        sub_bar = QHBoxLayout(self.subtitle_bar)
+        sub_bar.setContentsMargins(0, 0, 0, 0)
         self.lang_combo = QComboBox()
         self.lang_combo.setMinimumWidth(130)
         self.lang_combo.currentIndexChanged.connect(self.on_subtitle_lang_changed)
@@ -2932,12 +3045,14 @@ class MainWindow(QMainWindow):
         sub_bar.addWidget(self.cc_btn)
         sub_bar.addWidget(self.subtitle_label, 1)
         sub_bar.addWidget(list_btn)
-        left_lay.addLayout(sub_bar)
+        left_lay.addWidget(self.subtitle_bar)
         # 再生前は字幕の有無が分からないので、まず無効状態で出す
         self._reset_subtitle_controls(has_video=False)
 
         # 操作バー（nico-player寄せ: 線画アイコン＋ツールチップ＋指カーソル）
-        ctrl = QHBoxLayout()
+        self.ctrl_bar = QWidget()
+        ctrl = QHBoxLayout(self.ctrl_bar)
+        ctrl.setContentsMargins(0, 0, 0, 0)
         ctrl.setSpacing(4)
         self.prev_btn = _icon_button("キューの前へ", 36)
         self.prev_btn.clicked.connect(lambda: self.play_queue_step(-1))
@@ -2987,7 +3102,7 @@ class MainWindow(QMainWindow):
         ctrl.addWidget(self.time_label)
         ctrl.addWidget(self.speed_combo)
         ctrl.addWidget(self.fs_btn)
-        left_lay.addLayout(ctrl)
+        left_lay.addWidget(self.ctrl_bar)
         self._play_icon_state = None
         self._apply_button_icons()
 
@@ -2999,6 +3114,15 @@ class MainWindow(QMainWindow):
         self.panel.detach_requested.connect(self.toggle_detach)
         self.splitter.addWidget(self.panel)
         self.splitter.setSizes([860, 400])
+        # 全画面オーバーレイ（右上CC/戻す、左上タイトル、下部字幕）
+        self.fs_overlay = ExitFsOverlay()
+        self.fs_overlay.exit_requested.connect(self.toggle_fullscreen)
+        self.fs_overlay.cc_toggled.connect(self._on_fs_cc_toggled)
+        self.title_overlay = _TextOverlay(font_size=13)
+        self.subtitle_overlay = _TextOverlay(font_size=20, bold=True, wrap=True)
+        self._fs_idle_timer = QTimer(self)
+        self._fs_idle_timer.setSingleShot(True)
+        self._fs_idle_timer.timeout.connect(self._fs_idle_timeout)
 
         self._refresh_history()
         self._refresh_channels()
@@ -3531,6 +3655,9 @@ class MainWindow(QMainWindow):
         self.subtitle_label.setFont(f)
 
     def eventFilter(self, obj, event):
+        if getattr(self, "_fullscreen", False) \
+                and event.type() == QEvent.MouseMove:
+            self._fs_mouse_activity()
         if obj is getattr(self, "video_wrap", None) \
                 and event.type() == QEvent.Resize:
             btn = self.artwork_btn
@@ -3573,6 +3700,9 @@ class MainWindow(QMainWindow):
         focus = app.focusWidget() if app is not None else None
         # 対象ウィンドウはメインと分離パネルだけ（設定ダイアログ等は除く）
         allowed = [self]
+        fs_overlay = getattr(self, "fs_overlay", None)
+        if fs_overlay is not None:
+            allowed.append(fs_overlay)
         panel = getattr(self, "panel", None)
         if panel is not None and getattr(panel, "detached", False):
             allowed.append(panel)
@@ -4392,6 +4522,7 @@ class MainWindow(QMainWindow):
             tooltip or "字幕の言語を選ぶ")
         self.cc_btn.setToolTip(
             tooltip or "字幕の表示 / 非表示")
+        self._sync_fs_cc_button()
         self.subtitle_list_btn.setToolTip(
             tooltip or "右パネル全体を字幕一覧にする / 戻す")
         # 字幕が無い・取れないことが確定したら、開いたままの字幕一覧は
@@ -4551,8 +4682,27 @@ class MainWindow(QMainWindow):
             return
         self._load_cues(self.subtitle_tracks[idx])
 
+    def _on_fs_cc_toggled(self, on):
+        # 全画面右上オーバーレイのCCを字幕バーのCCへ反映する
+        if self.cc_btn.isChecked() != on:
+            self.cc_btn.setChecked(on)  # on_cc_toggled経由で同期される
+
+    def _sync_fs_cc_button(self):
+        overlay = getattr(self, "fs_overlay", None)
+        if overlay is None:
+            return
+        btn = overlay.cc_btn
+        btn.blockSignals(True)
+        btn.setChecked(bool(self.cc_on))
+        btn.setEnabled(self.cc_btn.isEnabled())
+        btn.setToolTip(self.cc_btn.toolTip())
+        btn.blockSignals(False)
+
     def on_cc_toggled(self, on):
         self.cc_on = on
+        self._sync_fs_cc_button()
+        if not on:
+            self._update_subtitle_overlay("")
         if not on:
             # 字幕なし等の状態表示は残し、現在字幕だけ消す
             self._apply_subtitle_controls()
@@ -5116,17 +5266,137 @@ class MainWindow(QMainWindow):
         self.update_setting("speed", speed)
 
     def toggle_fullscreen(self):
+        """動画だけ全画面（nico-player寄せ）。
+
+        上部バー・右パネル・操作バー・字幕バー本体・ステータスは
+        全部隠し、字幕on/off（CC）だけ「戻す」と同じ右上半透明
+        オーバーレイに残す。字幕本文は下部オーバーレイで出す。
+        マウスが止まったらオーバーレイとカーソルを隠す。
+        """
         self._fullscreen = not self._fullscreen
         if self._fullscreen:
+            self._was_maximized_before_fs = self.isMaximized()
             self.top_bar.setVisible(False)
+            self.subtitle_bar.setVisible(False)
+            self.ctrl_bar.setVisible(False)
+            self.status_label.setVisible(False)
             if not self.panel.detached:
                 self.panel.setVisible(False)
+            self._root_layout.setContentsMargins(0, 0, 0, 0)
             self.showFullScreen()
+            self._sync_fs_cc_button()
+            QTimer.singleShot(80, self._fs_mouse_activity)
+            if self.cc_on and self.cues:
+                self._update_subtitle_overlay(
+                    yt_core.cue_at(self.cues, self._position()))
         else:
+            self._fs_idle_timer.stop()
+            self.fs_overlay.hide()
+            self.title_overlay.hide()
+            self.subtitle_overlay.hide()
+            self._set_fs_cursor_hidden(False)
+            self._root_layout.setContentsMargins(4, 4, 4, 4)
             self.top_bar.setVisible(True)
+            self.subtitle_bar.setVisible(True)
+            self.ctrl_bar.setVisible(True)
+            self.status_label.setVisible(True)
             if not self.panel.detached:
                 self.panel.setVisible(True)
-            self.showNormal()
+            # ジャケット⇔動画切り替えボタンの表示を戻す
+            self.artwork_btn.setVisible(
+                bool(getattr(self, "_current_is_music", False)))
+            if self._was_maximized_before_fs:
+                self.showMaximized()
+            else:
+                self.showNormal()
+
+    def _fs_screen_geometry(self):
+        screen = self.screen()
+        return screen.geometry() if screen is not None else self.geometry()
+
+    def _position_fs_overlays(self):
+        scr = self._fs_screen_geometry()
+        self.fs_overlay.adjustSize()
+        self.fs_overlay.move(
+            scr.right() - self.fs_overlay.width() - 18, scr.top() + 18)
+        # タイトルは動画エリア左上（nico-playerと同じ）
+        rect = QRect(self.video_wrap.mapToGlobal(QPoint(0, 0)),
+                     self.video_wrap.size())
+        title = str((self.current_info or {}).get("title")
+                    or (self.current_entry or {}).get("title") or "")
+        idle = time.monotonic() - self._fs_last_mouse_at
+        show_title = yt_core.title_overlay_should_show(
+            fullscreen=self._fullscreen, has_title=bool(title.strip()),
+            cursor_in_video=rect.contains(QCursor.pos()),
+            idle_seconds=idle)
+        if show_title:
+            self.title_overlay.set_text(
+                title, max_width=int(rect.width() * 0.8) - 24)
+            self.title_overlay.move(rect.x() + 12, rect.y() + 12)
+            self.title_overlay.show()
+            self.title_overlay.raise_()
+        else:
+            self.title_overlay.hide()
+        self._position_subtitle_overlay()
+
+    def _position_subtitle_overlay(self):
+        if not self.subtitle_overlay.isVisible():
+            return
+        scr = self._fs_screen_geometry()
+        ov = self.subtitle_overlay
+        ov.adjustSize()
+        ov.move(scr.center().x() - ov.width() // 2,
+                scr.bottom() - ov.height() - 36)
+        ov.raise_()
+
+    def _update_subtitle_overlay(self, text):
+        """全画面中の字幕本文を下部オーバーレイへ出す。"""
+        overlay = getattr(self, "subtitle_overlay", None)
+        if overlay is None:
+            return
+        if not self._fullscreen or not self.cc_on or not str(text or "").strip():
+            overlay.hide()
+            return
+        scr = self._fs_screen_geometry()
+        overlay.set_text(text, max_width=int(scr.width() * 0.85))
+        overlay.show()
+        self._position_subtitle_overlay()
+
+    def _set_fs_cursor_hidden(self, hidden):
+        for widget in (self, self.video_container, self.artwork_label):
+            if hidden:
+                widget.setCursor(Qt.BlankCursor)
+            else:
+                widget.unsetCursor()
+
+    def _fs_mouse_activity(self):
+        if not self._fullscreen:
+            return
+        self._fs_last_mouse_at = time.monotonic()
+        self._set_fs_cursor_hidden(False)
+        self._position_fs_overlays()
+        self.fs_overlay.show()
+        self.fs_overlay.raise_()
+        # ジャケット⇔動画切り替えもマウスが動いている間だけ出す
+        if getattr(self, "_current_is_music", False):
+            self.artwork_btn.setVisible(True)
+            self.artwork_btn.raise_()
+        self._fs_idle_timer.start(
+            int(yt_core.FULLSCREEN_OVERLAY_IDLE_SECONDS * 1000))
+
+    def _fs_idle_timeout(self):
+        if not self._fullscreen:
+            return
+        idle = time.monotonic() - self._fs_last_mouse_at
+        if yt_core.fullscreen_overlay_visible(
+                fullscreen=True, idle_seconds=idle):
+            # まだ止まっていない（タイマーの取りこぼし）なら張り直す
+            self._fs_idle_timer.start(500)
+            return
+        self.fs_overlay.hide()
+        self.title_overlay.hide()
+        self.artwork_btn.setVisible(False)
+        self._set_fs_cursor_hidden(True)
 
     def keyPressEvent(self, event):
         # 通常はアプリ全体のeventFilterで処理済み。ここへ来た分だけ
@@ -5316,7 +5586,9 @@ class MainWindow(QMainWindow):
             self.panel.set_lyric_current_row(
                 yt_core.lyric_index_at(self._lyrics["lines"], pos))
         if self.cc_on and self.cues and not self._subtitle_loading:
-            self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
+            cue = yt_core.cue_at(self.cues, pos)
+            self.subtitle_label.setText(cue)
+            self._update_subtitle_overlay(cue)
         if self.panel.subtitle_list_mode and self.cues:
             self.panel.set_subtitle_current_row(
                 yt_core.cue_row_at(self.cues, pos))
@@ -6372,6 +6644,11 @@ class MainWindow(QMainWindow):
         if self.panel.detached:
             self.panel.detached = False
             self.panel.close()
+        for attr in ("fs_overlay", "title_overlay", "subtitle_overlay"):
+            overlay = getattr(self, attr, None)
+            if overlay is not None:
+                overlay.hide()
+                overlay.close()
         super().closeEvent(event)
 
 

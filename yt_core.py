@@ -1570,6 +1570,37 @@ def choose_subtitle_track(tracks, preferred_lang="ja", original_lang=None):
     return tracks[0]
 
 
+FULLSCREEN_OVERLAY_IDLE_SECONDS = 2.5
+
+
+def fullscreen_overlay_visible(*, fullscreen=False, idle_seconds=0.0,
+                               threshold=FULLSCREEN_OVERLAY_IDLE_SECONDS):
+    """全画面オーバーレイ（戻す／CC／タイトル）を出すか。
+
+    マウスが threshold 秒以上止まったら隠す（カーソルも一緒に隠す）。
+    全画面でなければ常に出さない。
+    """
+    if not fullscreen:
+        return False
+    try:
+        idle = float(idle_seconds or 0.0)
+    except (TypeError, ValueError):
+        idle = 0.0
+    return idle < float(threshold)
+
+
+def title_overlay_should_show(*, fullscreen=False, has_title=False,
+                              cursor_in_video=False, idle_seconds=0.0):
+    """動画左上のタイトルオーバーレイを出してよいか（nico-player寄せ）。
+
+    全画面で、マウスが動画エリアに乗っていて、止まっておらず、
+    表示するタイトルがあるときだけ True。
+    """
+    return bool(has_title and cursor_in_video
+                and fullscreen_overlay_visible(
+                    fullscreen=fullscreen, idle_seconds=idle_seconds))
+
+
 def subtitle_control_state(*, has_video=False, loading=False,
                            track_count=0, cue_count=0,
                            live_waiting=False):
