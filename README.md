@@ -28,7 +28,21 @@ Windows向け簡易再生ツールの段階2試作です。
    必要です。nico-playerで使っているDLLをコピーしても構いません。
    無い場合は起動時に案内が出ます。
 
-3. 起動する
+3. （任意・帯域制限対策）PO Token生成スクリプトを取得する
+
+   ```
+   py -3.12 tools/fetch_pot_provider.py
+   ```
+
+   bgutil-ytdlp-pot-provider 2.0.2（監査済み固定版）を
+   `tools/bgutil-ytdlp-pot-provider/` へ取得し、Denoで依存を
+   入れます。取得済みで設定「PO Token providerを使う」がONの
+   ときだけ、再生取得が mweb クライアント＋PO Token 経路に
+   なります（tv_downgraded ではトークンが要求されないため）。
+   失敗時は従来経路へ自動で戻ります。無効化は設定OFFか
+   環境変数 `YT_PLAYER_POT=0`。
+
+4. 起動する
 
    ```
    py youtube_player.py
@@ -133,26 +147,6 @@ InnerTube（おすすめ・登録・高評価など）の両方に使います�
   その際は `py -m pip install -U yt-dlp` で更新してみてください。
 - 履歴・設定・登録チャンネル・Cookieは `data/` フォルダに
   保存されます。
-
-## 環境変数
-
-- `YT_PLAYER_CLIENT`（任意）: yt-dlp の `youtube:player_client` を
-  指定します。**既定は `tv_downgraded`** で、起動ログに
-  `[yt-player] player_client: tv_downgraded` と出ます。
-  yt-dlp の既定（複数クライアント）に戻したいときは
-  `default` / `auto`（大文字小文字不問）または空文字を指定します。
-  PowerShell の例: `$env:YT_PLAYER_CLIENT = "default"` にしてから
-  `py youtube_player.py` で起動。カンマ区切りで複数も指定できます
-  （例: `web,tv`）。
-  解除は `Remove-Item Env:YT_PLAYER_CLIENT`（解除すると既定の
-  `tv_downgraded` に戻ります）。
-  Cookieなしリトライ時は従来どおり `extractor_args` を外して取り直します。
-- `YT_PLAYER_MPV_LOGLEVEL`（任意）: mpv の loglevel を指定します。
-  既定は `info` のままです。原因調査で詳細ログを見たいときは
-  PowerShell で `$env:YT_PLAYER_MPV_LOGLEVEL = "v"` にしてから
-  `py youtube_player.py` で起動します（解除は
-  `Remove-Item Env:YT_PLAYER_MPV_LOGLEVEL`）。通常時の音声切り替えでは
-  環境変数なしでも `[yt-player] mpv diag2:` 行が出ます。
 
 ## テスト
 

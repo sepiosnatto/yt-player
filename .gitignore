@@ -3,3 +3,4 @@ __pycache__/
 data/
 cookies.txt
 *.dll
+tools/bgutil-ytdlp-pot-provider/

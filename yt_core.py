@@ -34,6 +34,9 @@ DEFAULT_SETTINGS = {
     "sponsorblock_enabled": True,    # SponsorBlock自動スキップ
     # 既定はスポンサー系のみ（intro/outro等は本編の味付けを消しやすい）
     "sponsorblock_categories": ["sponsor", "selfpromo"],
+    # PO Token provider（bgutil script）。生成スクリプトが
+    # tools/ 配下に取得済みのときだけ実際に有効になる。
+    "pot_enabled": True,
 }
 
 
@@ -380,6 +383,96 @@ def player_clients_pref(env=None):
     if text.lower() in ("", "default", "auto"):
         return []
     return [c.strip() for c in text.split(",") if c.strip()]
+
+
+# ---- PO Token provider（bgutil-ytdlp-pot-provider、scriptモード） ----
+#
+# yt-dlp公式PO Token Guideの要点:
+# - GVS PO Tokenが要求されるのは web / web_safari / mweb / web_music /
+#   web_creator 等のWeb系クライアント。tv 系・android_vr は要求されない。
+# - 推奨構成は「mweb クライアントへ GVS PO Token を供給する」形。
+#   web は SABR 形式のみのため使わない。
+# つまり既定の tv_downgraded のままプラグインを入れても、トークンは
+# 要求されず生成もされない（ログに Generating 行が出ない）。
+# POT有効時は player_client を mweb 単体へ切り替える。複数クライアント
+# 混在だと、形式選択がトークンの付いていない側のURLを掴みうるため。
+POT_ENV = "YT_PLAYER_POT"
+POT_HOME_ENV = "YT_PLAYER_POT_HOME"
+POT_CLIENTS = ("mweb",)
+# tools/fetch_pot_provider.py が取得する生成スクリプトの置き場所
+# （アプリフォルダからの相対。リポジトリには入れない）。
+POT_SERVER_REL = os.path.join(
+    "tools", "bgutil-ytdlp-pot-provider", "server")
+
+
+def pot_enabled_pref(setting=True, env=None):
+    """POTを使うかどうか。環境変数 YT_PLAYER_POT が設定値より優先。
+
+    "0"/"false"/"off"/"no" で無効、"1"/"true"/"on"/"yes" で有効。
+    それ以外・未設定なら設定値（既定 True）に従う。
+    実際に効くのは生成スクリプトが取得済みのときだけ
+    （pot_server_home が None なら従来経路のまま）。
+    """
+    if env is None:
+        env = os.environ
+    raw = str(env.get(POT_ENV) or "").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    return bool(setting)
+
+
+def pot_server_home(base_dir, env=None, exists=os.path.exists):
+    """bgutil生成スクリプトの server フォルダを返す。無ければ None。
+
+    YT_PLAYER_POT_HOME で明示指定できる（server フォルダそのものを指す）。
+    既定は <base_dir>/tools/bgutil-ytdlp-pot-provider/server。
+    src/generate_once.ts と node_modules の両方があるときだけ有効とみなす
+    （取得途中の半端な状態で有効化しないため）。
+    """
+    if env is None:
+        env = os.environ
+    override = str(env.get(POT_HOME_ENV) or "").strip()
+    home = (os.path.expanduser(override) if override
+            else os.path.join(base_dir, POT_SERVER_REL))
+    if (exists(os.path.join(home, "src", "generate_once.ts"))
+            and exists(os.path.join(home, "node_modules"))):
+        return home
+    return None
+
+
+def pot_player_clients(player_clients):
+    """POT有効時に使う player_client を決める。
+
+    既定（tv_downgraded単体）または yt-dlp既定（[]）のときは
+    mweb 単体へ切り替える。環境変数等で明示指定された組み合わせは
+    そのまま尊重する（Web系を含まなければトークンは要求されない）。
+    """
+    clients = list(player_clients or [])
+    if not clients or clients == list(DEFAULT_PLAYER_CLIENTS):
+        return list(POT_CLIENTS)
+    return clients
+
+
+def build_extractor_args(use_ad_context=False, player_clients=None,
+                         pot_home=None):
+    """yt-dlp の extractor_args を組み立てる。空なら None。
+
+    pot_home があるときは youtubepot-bgutilscript:server_home を付ける
+    （プラグイン側のキー名。READMEの旧表記 youtube-bgutilscript ではない）。
+    """
+    args = {}
+    youtube = {}
+    if use_ad_context:
+        youtube["use_ad_playback_context"] = ["true"]
+    if player_clients:
+        youtube["player_client"] = list(player_clients)
+    if youtube:
+        args["youtube"] = youtube
+    if pot_home:
+        args["youtubepot-bgutilscript"] = {"server_home": [pot_home]}
+    return args or None
 
 
 def _exclude_format_ids(items, exclude_ids):

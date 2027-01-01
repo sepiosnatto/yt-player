@@ -45,6 +45,69 @@ class PlayerClientsPrefTest(unittest.TestCase):
             self.assertEqual(yt_core.player_clients_pref(), ["tv_downgraded"])
 
 
+class PotProviderTest(unittest.TestCase):
+    def test_enabled_pref_setting_and_env_override(self):
+        self.assertTrue(yt_core.pot_enabled_pref(True, {}))
+        self.assertFalse(yt_core.pot_enabled_pref(False, {}))
+        self.assertFalse(yt_core.pot_enabled_pref(
+            True, {yt_core.POT_ENV: "0"}))
+        self.assertTrue(yt_core.pot_enabled_pref(
+            False, {yt_core.POT_ENV: "on"}))
+        # 不明な値は設定値に従う
+        self.assertFalse(yt_core.pot_enabled_pref(
+            False, {yt_core.POT_ENV: "maybe"}))
+
+    def test_server_home_requires_script_and_node_modules(self):
+        base = os.path.join("C:", "yt-player")
+        home = os.path.join(base, yt_core.POT_SERVER_REL)
+        both = {os.path.join(home, "src", "generate_once.ts"),
+                os.path.join(home, "node_modules")}
+        self.assertEqual(
+            yt_core.pot_server_home(base, {}, exists=both.__contains__),
+            home)
+        # 片方だけでは有効化しない
+        self.assertIsNone(yt_core.pot_server_home(
+            base, {}, exists=lambda p: p.endswith("generate_once.ts")))
+        self.assertIsNone(yt_core.pot_server_home(
+            base, {}, exists=lambda p: False))
+
+    def test_server_home_env_override(self):
+        home = os.path.join("D:", "bgutil", "server")
+        self.assertEqual(
+            yt_core.pot_server_home(
+                "C:\\yt-player", {yt_core.POT_HOME_ENV: home},
+                exists=lambda p: True),
+            home)
+
+    def test_player_clients_switch_to_mweb_only_for_default(self):
+        # tv_downgraded では PO Token が要求されないため mweb へ
+        self.assertEqual(
+            yt_core.pot_player_clients(["tv_downgraded"]), ["mweb"])
+        self.assertEqual(yt_core.pot_player_clients([]), ["mweb"])
+        self.assertEqual(yt_core.pot_player_clients(None), ["mweb"])
+        # 明示指定は尊重する
+        self.assertEqual(
+            yt_core.pot_player_clients(["web_safari", "tv"]),
+            ["web_safari", "tv"])
+
+    def test_build_extractor_args(self):
+        self.assertIsNone(yt_core.build_extractor_args())
+        self.assertEqual(
+            yt_core.build_extractor_args(
+                use_ad_context=True, player_clients=["mweb"],
+                pot_home="C:\\bgutil\\server"),
+            {"youtube": {"use_ad_playback_context": ["true"],
+                         "player_client": ["mweb"]},
+             "youtubepot-bgutilscript":
+                 {"server_home": ["C:\\bgutil\\server"]}})
+        self.assertEqual(
+            yt_core.build_extractor_args(player_clients=["tv_downgraded"]),
+            {"youtube": {"player_client": ["tv_downgraded"]}})
+
+    def test_default_setting_enabled(self):
+        self.assertTrue(yt_core.DEFAULT_SETTINGS["pot_enabled"])
+
+
 class TestShorts(unittest.TestCase):
     def test_shorts_url(self):
         self.assertTrue(yt_core.is_shorts_entry(

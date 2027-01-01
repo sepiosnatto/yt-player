@@ -141,7 +141,8 @@ class YtdlTimingLogger:
 
 
 def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
-                use_ad_context=False, player_clients=None):
+                use_ad_context=False, player_clients=None,
+                pot_enabled=None):
     import yt_dlp
     opts = {
         "quiet": True,
@@ -155,11 +156,14 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         opts["lazy_playlist"] = True
     if cookiefile and os.path.exists(cookiefile):
         opts["cookiefile"] = cookiefile
-    if use_ad_context:
-        # 非Premiumログイン時の広告待ち回避。Premium時は付けない
-        # （付けるとPremium形式が消えるため。判定はyt_core側）
-        opts["extractor_args"] = {
-            "youtube": {"use_ad_playback_context": ["true"]}}
+    # PO Token provider（bgutil script）。設定ONかつ生成スクリプトが
+    # 取得済みのときだけ有効。tv_downgraded ではトークンが要求されない
+    # ため、既定クライアントのときは mweb へ切り替える（yt_core参照）。
+    # 失敗・再生可能形式なしのときは下で従来経路へフォールバックする。
+    pot_home = None
+    if not flat and yt_core.pot_enabled_pref(
+            True if pot_enabled is None else pot_enabled):
+        pot_home = yt_core.pot_server_home(BASE_DIR)
     if not flat:
         # 通常再生は youtube:player_client を既定で tv_downgraded に絞る
         # （use_ad_playback_context とは同居させる）。
@@ -169,11 +173,21 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # （スロットリング時の再取得フォールバック用）。
         if player_clients is None:
             player_clients = yt_core.player_clients_pref()
+        if pot_home:
+            player_clients = yt_core.pot_player_clients(player_clients)
         if player_clients:
-            opts.setdefault("extractor_args", {}).setdefault(
-                "youtube", {})["player_client"] = player_clients
             print("[yt-player] player_client:",
                   ",".join(player_clients), flush=True)
+    else:
+        player_clients = []
+    extractor_args = yt_core.build_extractor_args(
+        use_ad_context=use_ad_context,
+        player_clients=player_clients, pot_home=pot_home)
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
+    if pot_home:
+        print("[yt-player] po token: bgutil script (server_home set)",
+              flush=True)
 
     def _attach_timing(obj, elapsed, retried, retry_elapsed, retry_failed):
         """計測用の所要秒数を返す辞書へ添える（型は辞書のまま）。
@@ -206,7 +220,7 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception:
-        if not (cookiefile and not flat):
+        if not ((cookiefile or pot_home) and not flat):
             raise
         info = None
     first_elapsed = time.perf_counter() - t0
@@ -223,7 +237,13 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # 年齢制限・メンバー限定等で Cookie なしが失敗したら元の結果を優先する。
         retry_opts = dict(opts)
         retry_opts.pop("cookiefile", None)
-        retry_opts.pop("extractor_args", None)
+        if pot_home:
+            # Cookieなしでも mweb + POT のまま取り直す
+            # （広告待ち回避の引数だけ落とす）。
+            retry_opts["extractor_args"] = yt_core.build_extractor_args(
+                player_clients=player_clients, pot_home=pot_home)
+        else:
+            retry_opts.pop("extractor_args", None)
         t1 = time.perf_counter()
         try:
             with yt_dlp.YoutubeDL(retry_opts) as ydl:
@@ -231,16 +251,48 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         except Exception:
             retry_elapsed = time.perf_counter() - t1
             total = first_elapsed + retry_elapsed
-            if info is None:
+            if info is None and not pot_home:
                 raise
-            return _attach_timing(info, total, True, retry_elapsed, True)
+            if not pot_home:
+                return _attach_timing(
+                    info, total, True, retry_elapsed, True)
+            first_elapsed = total
+        else:
+            retry_elapsed = time.perf_counter() - t1
+            total = first_elapsed + retry_elapsed
+            if yt_core.has_playable_formats(retry_info):
+                return _attach_timing(
+                    retry_info, total, True, retry_elapsed, False)
+            if not pot_home:
+                if info is None:
+                    return _attach_timing(
+                        retry_info, total, True, retry_elapsed, False)
+                return _attach_timing(
+                    info, total, True, retry_elapsed, False)
+            # POT経路でも再生可能形式が無い。従来経路へ落とす（下）。
+            info = retry_info if info is None else info
+            first_elapsed = total
+    if pot_home and not yt_core.has_playable_formats(info):
+        # mweb + POT で失敗／形式なし（ライブ・年齢制限・生成失敗等）。
+        # 従来の tv_downgraded 経路で取り直す。ここも失敗したら例外を
+        # そのまま上げ、呼び出し側で取得失敗として表示する。
+        print("[yt-player] po token path failed; "
+              "falling back to tv_downgraded", flush=True)
+        fallback_opts = dict(opts)
+        fallback_args = yt_core.build_extractor_args(
+            use_ad_context=use_ad_context,
+            player_clients=list(yt_core.DEFAULT_PLAYER_CLIENTS))
+        if fallback_args:
+            fallback_opts["extractor_args"] = fallback_args
+        else:
+            fallback_opts.pop("extractor_args", None)
+        t1 = time.perf_counter()
+        with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+            fallback_info = ydl.extract_info(url, download=False)
         retry_elapsed = time.perf_counter() - t1
-        total = first_elapsed + retry_elapsed
-        if yt_core.has_playable_formats(retry_info):
-            return _attach_timing(retry_info, total, True, retry_elapsed, False)
-        if info is None:
-            return _attach_timing(retry_info, total, True, retry_elapsed, False)
-        return _attach_timing(info, total, True, retry_elapsed, False)
+        return _attach_timing(
+            fallback_info, first_elapsed + retry_elapsed,
+            True, retry_elapsed, False)
     return _attach_timing(info, first_elapsed, False, None, False)
 
 
@@ -1129,6 +1181,20 @@ class SettingsDialog(QDialog):
             "非Premiumのときだけ広告待ち回避を有効にします。"
             "Premium時は付けるとPremium画質が消えるため付けません。"))
 
+        self.pot_chk = QCheckBox(
+            "PO Token providerを使う（帯域制限対策・要取得）")
+        self.pot_chk.setChecked(
+            bool(self.host.settings.get("pot_enabled", True)))
+        self.pot_chk.toggled.connect(
+            lambda v: self.host.update_setting("pot_enabled", v))
+        lay.addWidget(self.pot_chk)
+        pot_note = QLabel(
+            "tools/fetch_pot_provider.py で生成スクリプトを取得済みの"
+            "ときだけ有効です。有効時は取得クライアントが mweb に"
+            "切り替わり、失敗時は従来経路へ自動で戻ります。")
+        pot_note.setWordWrap(True)
+        lay.addWidget(pot_note)
+
         self.loop_chk = QCheckBox("Shortsを自動ループする")
         self.loop_chk.setChecked(bool(self.host.settings.get("shorts_loop")))
         self.loop_chk.toggled.connect(
@@ -1859,7 +1925,9 @@ class MainWindow(QMainWindow):
             lambda: ydl_extract(
                 url,
                 cookiefile=COOKIES_PATH if self.logged_in else None,
-                use_ad_context=use_ad),
+                use_ad_context=use_ad,
+                pot_enabled=bool(
+                    self.settings.get("pot_enabled", True))),
             lambda info: self.on_resolved(info, token),
             lambda msg: self.status_label.setText(f"取得に失敗しました: {msg}"))
 

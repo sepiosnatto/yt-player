@@ -18,3 +18,7 @@ yt-dlp[default,deno]>=2025.11.12
 
 # Login helper (login_helper.py, WebView2 on Windows)
 pywebview>=4.0
+
+# PO Token provider plugin (script mode). Keep the version in sync with
+# tools/fetch_pot_provider.py (audited pin; re-audit before updating).
+bgutil-ytdlp-pot-provider==2.0.2
