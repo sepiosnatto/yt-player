@@ -1,0 +1,132 @@
+name: Build Windows package
+
+# v* タグを push すると GitHub Releases に zip を添付します。
+# 手動実行（workflow_dispatch）ではビルドして Artifact に保存するだけです。
+# （nico-player の release.yml と同じ流儀。ファイル名は build-exe.yml）
+#
+# 添付する zip は2つ:
+#   yt_player-windows-x64.zip … 全部入り（初回インストール用。土台が変わったときの更新にも使う）
+#   yt_player-update.zip      … 軽量更新用（exe と説明書・SABR中継ソースだけ。
+#                               既存フォルダへ上書きして土台を再利用する）
+# リリース本文の <!-- runtime-compat: N --> が、その版の「土台世代」です。
+# runtime_compat.txt を上げたときだけ N を増やしてください
+# （増えた版は全部入りを取り直す。上げる条件は tools/build_release.py 冒頭）。
+# なお YT-player にはまだアプリ内アップデートが無いため、軽量 zip は
+# 手動上書き用です（data/ と downloads/ は zip に含まれないので消えません）。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Read runtime compat
+        id: runtime_compat
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "runtime_compat.txt")) { throw "runtime_compat.txt がありません" }
+          $value = (Get-Content "runtime_compat.txt" -Raw).Trim()
+          if ($value -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "runtime_compat.txt の値が不正です: $value" }
+          Write-Host "runtime-compat: $value"
+          "value=$value" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      # libmpv-2.dll は PyPI から入らないので、mpv の Windows 向け配布ビルド
+      # （shinchiro/mpv-winbuild-cmake）の最新リリースから取得する。
+      # 取得はソース実行と同じ tools/fetch_libmpv.py（展開に 7-Zip が必要。
+      # windows-latest ランナーには入っている）。
+      - name: Fetch libmpv-2.dll
+        run: python tools/fetch_libmpv.py
+
+      # 配布物に同梱する mpv の GPL / LGPL ライセンス全文を取得
+      # （失敗してもビルドは続ける。nico-player と同じ扱い）
+      - name: Fetch mpv license texts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ".\licenses" | Out-Null
+          foreach ($name in @("LICENSE.GPL", "LICENSE.LGPL")) {
+            $url = "https://raw.githubusercontent.com/mpv-player/mpv/master/$name"
+            $dest = Join-Path ".\licenses" "mpv-$name"
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $dest -Headers @{ "User-Agent" = "yt-player-build" }
+              Write-Host "fetched mpv-$name"
+            } catch {
+              Write-Warning "license text の取得に失敗（$url）: $($_.Exception.Message)"
+            }
+          }
+
+      # PyInstaller ビルド〜SABR中継の依存取得〜zip 2つの組み立てと
+      # 中身検査（必須ファイル・個人データ混入・軽量 zip への土台混入）
+      # まで tools/build_release.py が行う。deno は yt-dlp[deno] 同梱分。
+      - name: Build exe and release zips
+        run: python tools/build_release.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: yt_player-windows-x64
+          path: |
+            yt_player-windows-x64.zip
+            yt_player-update.zip
+          retention-days: 14
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            yt_player-windows-x64.zip
+            yt_player-update.zip
+          body: |
+            ## YT-player ${{ github.ref_name }}
+
+            nico-player風に、公式サイトの余分な要素を削って YouTube を観られる
+            Windows 用の簡易再生ツールです。右パネルでホーム・詳細・検索・
+            マイページ、字幕一覧、ライブチャット、Musicモードが使えます。
+
+            ### ダウンロードと起動
+
+            1. 下の `yt_player-windows-x64.zip` をダウンロード（はじめての人・全部入り）
+            2. 解凍してできた `yt_player` フォルダを好きな場所に置く（**exe だけを移動しない**）
+            3. `yt_player.exe` をダブルクリック
+            4. 初回に「Windows によって PC が保護されました」と出たら「詳細情報」→「実行」
+
+            すでに使っている人は、土台世代（runtime-compat）が変わっていない版では
+            軽量な `yt_player-update.zip` を既存の `yt_player` フォルダへ
+            上書き解凍するだけで更新できます（設定・ログイン状態・保存した動画は
+            そのまま残ります）。世代が変わった版では全部入りを取り直してください。
+
+            詳しい使い方は、同梱の `README.md` を読んでください。
+
+            ### 注意
+
+            - YouTube の非公式なサードパーティ製ツールです。Google / YouTube とは関係ありません。
+            - YouTube 側の仕様変更で動かなくなることがあります。
+            - 動画の保存は私的利用の範囲で、各自の責任で行ってください。
+            - 同梱ライブラリはそれぞれのライセンスに従います（`THIRD_PARTY_NOTICES.md` / `licenses/`）。
+
+            <!-- runtime-compat: ${{ steps.runtime_compat.outputs.value }} -->
