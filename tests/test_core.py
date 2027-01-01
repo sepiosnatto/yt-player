@@ -788,6 +788,63 @@ class TestSubtitles(unittest.TestCase):
         self.assertEqual(
             yt_core.choose_subtitle_track(tracks, "ja", "en").url, "u-ja")
 
+    def test_subtitle_controls_no_tracks_disabled(self):
+        state = yt_core.subtitle_control_state(has_video=True)
+        self.assertFalse(state["lang_enabled"])
+        self.assertFalse(state["cc_enabled"])
+        self.assertFalse(state["list_enabled"])
+        self.assertEqual(state["placeholder"], "字幕なし")
+        self.assertEqual(state["status"], "字幕なし")
+        self.assertIn("字幕データがありません", state["tooltip"])
+
+    def test_subtitle_controls_loading_disabled(self):
+        state = yt_core.subtitle_control_state(
+            has_video=True, loading=True, track_count=3, cue_count=10)
+        self.assertFalse(state["lang_enabled"])
+        self.assertFalse(state["cc_enabled"])
+        self.assertFalse(state["list_enabled"])
+        self.assertEqual(state["placeholder"], "字幕取得中…")
+        self.assertEqual(state["status"], "字幕取得中…")
+
+    def test_subtitle_controls_ready_enabled(self):
+        state = yt_core.subtitle_control_state(
+            has_video=True, track_count=2, cue_count=10)
+        self.assertTrue(state["lang_enabled"])
+        self.assertTrue(state["cc_enabled"])
+        self.assertTrue(state["list_enabled"])
+        self.assertEqual(state["status"], "")
+
+    def test_subtitle_controls_tracks_but_no_cues(self):
+        # トラックはあるが本文が取れない: 言語だけ選び直せる
+        state = yt_core.subtitle_control_state(
+            has_video=True, track_count=2, cue_count=0)
+        self.assertTrue(state["lang_enabled"])
+        self.assertFalse(state["cc_enabled"])
+        self.assertFalse(state["list_enabled"])
+        self.assertEqual(state["status"], "字幕を取得できません")
+
+    def test_subtitle_controls_live_waiting_then_ready(self):
+        waiting = yt_core.subtitle_control_state(
+            has_video=True, track_count=1, cue_count=0,
+            live_waiting=True)
+        self.assertTrue(waiting["lang_enabled"])
+        self.assertFalse(waiting["cc_enabled"])
+        self.assertFalse(waiting["list_enabled"])
+        self.assertEqual(waiting["status"], "字幕取得中…")
+        # 字幕が後から来たら有効化される
+        ready = yt_core.subtitle_control_state(
+            has_video=True, track_count=1, cue_count=5,
+            live_waiting=True)
+        self.assertTrue(ready["cc_enabled"])
+        self.assertTrue(ready["list_enabled"])
+
+    def test_subtitle_controls_idle_before_playback(self):
+        state = yt_core.subtitle_control_state()
+        self.assertFalse(state["lang_enabled"])
+        self.assertFalse(state["cc_enabled"])
+        self.assertFalse(state["list_enabled"])
+        self.assertEqual(state["status"], "")
+
 
 class TestLabels(unittest.TestCase):
     def test_format_time(self):
@@ -2144,6 +2201,22 @@ class MusicParseTest(unittest.TestCase):
         self.assertIn("SAPISIDHASH 123_", headers["Authorization"])
         # 認証情報そのものはAuthorizationに平文で出ない
         self.assertNotIn("secret-value", headers["Authorization"])
+        self.assertEqual(headers["Referer"], "https://music.youtube.com/")
+
+    def test_library_status_and_response_notice(self):
+        # ログイン済みでは未ログイン文言を出さない
+        self.assertNotIn("ログイン連携後",
+                         yt_core.music_library_status_text(True))
+        self.assertIn("ログイン連携後",
+                      yt_core.music_library_status_text(False))
+        data = {"contents": [{"alertRenderer": {
+            "text": {"runs": [{"text": "サインインして"}]},
+        }}]}
+        self.assertEqual(yt_core.music_response_notice(data),
+                         "サインインして")
+        data = {"x": {"signInEndpoint": {}}}
+        self.assertIn("サインイン", yt_core.music_response_notice(data))
+        self.assertIsNone(yt_core.music_response_notice({"contents": []}))
 
     def test_parse_song_item(self):
         data = {"contents": [_music_song_item()]}

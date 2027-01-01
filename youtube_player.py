@@ -1096,7 +1096,13 @@ def fetch_music_search(cookies, query, filter_key="all"):
 def fetch_music_library(cookies, section):
     browse_id = yt_core.MUSIC_LIBRARY_BROWSE[section]
     data = music_post("browse", {"browseId": browse_id}, cookies)
-    return yt_core.parse_music_items(data, limit=200)
+    entries = yt_core.parse_music_items(data, limit=200)
+    notice = yt_core.music_response_notice(data)
+    # 値そのものは出さず、認証が付いたかと件数・案内文だけ残す
+    print(f"[yt-player] music library: section={section} "
+          f"auth={'yes' if cookies else 'no'} entries={len(entries)} "
+          f"notice={notice or '-'}", flush=True)
+    return entries, notice
 
 
 def fetch_music_collection(cookies, browse_id):
@@ -2095,6 +2101,8 @@ class RightPanel(QWidget):
         self.music_tabs.addTab(self._build_music_now(), "再生中")
         self.music_tabs.addTab(self._build_music_search(), "検索")
         self.music_tabs.addTab(self._build_music_library(), "ライブラリ")
+        self.music_tabs.currentChanged.connect(
+            self.host.on_music_tab_changed)
         self.music_stack = QStackedWidget()
         self.music_stack.addWidget(self.music_tabs)
         self.music_stack.addWidget(self._build_music_collection())
@@ -2298,7 +2306,7 @@ class RightPanel(QWidget):
             switch.addWidget(btn)
         lay.addLayout(switch)
         self.music_library_status = QLabel(
-            "ライブラリはログイン連携時に表示します。")
+            "ライブラリを取得します…")
         self.music_library_status.setWordWrap(True)
         lay.addWidget(self.music_library_status)
         self.music_library_list = self._music_list()
@@ -2587,6 +2595,13 @@ class MainWindow(QMainWindow):
         self.cues = []
         self.subtitle_tracks = []
         self.cc_on = True
+        # 字幕バーの状態（取得中/字幕なし/ありでボタン有効・無効を切替）
+        self._subtitle_has_video = False
+        self._subtitle_loading = False
+        self._subtitle_live_waiting = False
+        self._subtitle_load_token = 0
+        self._subtitle_candidates = []
+        self._subtitle_live_retries = 0
         self._seeking = False
         self._current_target = None
         self._current_audio_url = None
@@ -2797,6 +2812,8 @@ class MainWindow(QMainWindow):
         sub_bar.addWidget(self.subtitle_label, 1)
         sub_bar.addWidget(list_btn)
         left_lay.addLayout(sub_bar)
+        # 再生前は字幕の有無が分からないので、まず無効状態で出す
+        self._reset_subtitle_controls(has_video=False)
 
         # 操作バー（nico-player寄せ: 線画アイコン＋ツールチップ＋指カーソル）
         ctrl = QHBoxLayout()
@@ -3066,6 +3083,15 @@ class MainWindow(QMainWindow):
     def _update_login_ui(self):
         # ログイン状態でMusicホーム／ライブラリの中身が変わるため取り直す
         self._music_home_loaded = False
+        self._music_library_section = None
+        for btn in self.panel.music_library_buttons.values():
+            btn.setChecked(False)
+        self.panel.music_library_list.clear()
+        self.panel.music_library_status.setText(
+            yt_core.music_library_status_text(self.logged_in))
+        if self.logged_in and self.music_mode \
+                and self.panel.music_tabs.currentIndex() == 3:
+            self.load_music_library("liked")
         self._refresh_chat_input()
         self.panel.login_state.setText(self.login_summary_text())
         self.panel.login_btn.setText(
@@ -3313,6 +3339,11 @@ class MainWindow(QMainWindow):
             qss = ("QWidget{background:#f5f5f5;color:#222;}"
                    "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
                    "{background:#fff;color:#222;}"
+                   "QPushButton:disabled,QComboBox:disabled"
+                   "{color:#9a9a9a;}"
+                   "QComboBox:disabled{background:#eeeeee;}"
+                   "QPushButton:checked:disabled"
+                   "{background:#cfd8e3;color:#8a97a5;}"
                    "QTabBar::tab{background:#e0e0e0;color:#222;"
                    "padding:4px 12px;}"
                    "QTabBar::tab:selected{background:#fff;color:#000;}"
@@ -3324,6 +3355,12 @@ class MainWindow(QMainWindow):
                    "QPushButton{background:#3a3a3a;color:#e8e8e8;"
                    "padding:4px 10px;}"
                    "QPushButton:checked{background:#4a6a8a;}"
+                   "QPushButton:disabled,QComboBox:disabled"
+                   "{color:#777777;}"
+                   "QPushButton:disabled{background:#2a2a2a;}"
+                   "QComboBox:disabled{background:#242424;}"
+                   "QPushButton:checked:disabled"
+                   "{background:#33475c;color:#8a97a5;}"
                    "QTabBar::tab{background:#2b2b2b;color:#cccccc;"
                    "padding:4px 12px;}"
                    "QTabBar::tab:selected{background:#3a3a3a;"
@@ -3558,6 +3595,8 @@ class MainWindow(QMainWindow):
             self.pending_seek = yt_core.resume_position(
                 self.history.get(entry["id"]))
         self.status_label.setText("読み込み中…")
+        # 前の動画の字幕状態を持ち越さず、取得中として無効化する
+        self._reset_subtitle_controls(has_video=True, loading=True)
         # SABRサイドカー起動（Deno起動＋player取得）をyt-dlp取得と
         # 並行させる。player取得の回数は従来と同じ計2回で、順序が
         # 同時になるだけ。開始位置は履歴から決めた pending_seek を
@@ -3650,6 +3689,7 @@ class MainWindow(QMainWindow):
         if token != self._play_token:
             return
         self._abandon_sabr_prestart()
+        self._reset_subtitle_controls(has_video=False)
         self.status_label.setText(f"取得に失敗しました: {msg}")
 
     def _abandon_sabr_prestart(self):
@@ -4198,7 +4238,68 @@ class MainWindow(QMainWindow):
                 lambda: report_playback(cookies, video_id),
                 lambda _ok: None, lambda _msg: None)
 
+    def _apply_subtitle_controls(self):
+        """字幕の有無・取得状態に応じて字幕バーの有効/無効を反映する。"""
+        state = yt_core.subtitle_control_state(
+            has_video=self._subtitle_has_video,
+            loading=self._subtitle_loading,
+            track_count=len(self.subtitle_tracks),
+            cue_count=len(self.cues),
+            live_waiting=self._subtitle_live_waiting)
+        self.lang_combo.setEnabled(state["lang_enabled"])
+        self.cc_btn.setEnabled(state["cc_enabled"])
+        self.subtitle_list_btn.setEnabled(state["list_enabled"])
+        tooltip = state["tooltip"]
+        self.lang_combo.setToolTip(
+            tooltip or "字幕の言語を選ぶ")
+        self.cc_btn.setToolTip(
+            tooltip or "字幕の表示 / 非表示")
+        self.subtitle_list_btn.setToolTip(
+            tooltip or "右パネル全体を字幕一覧にする / 戻す")
+        # 字幕が無い・取れないことが確定したら、開いたままの字幕一覧は
+        # 閉じる（無効化された「一覧」ボタンで戻れなくなるのを防ぐ）。
+        # 取得中は閉じない（字幕が来たらそのまま一覧に反映される）。
+        panel = getattr(self, "panel", None)
+        if (panel is not None and panel.subtitle_list_mode
+                and not self._subtitle_loading and not self.cues):
+            self.set_subtitle_list_mode(False)
+        # 状態文言は字幕ラベルに出す。字幕ありのときは空にして
+        # tick側の現在字幕表示に任せる。CCを切っている間は出さない
+        # （ただし字幕なし等の状態表示はCCのON/OFFによらず出す）。
+        if state["status"]:
+            self.subtitle_label.setText(state["status"])
+        elif not self.cues or not self.cc_on:
+            self.subtitle_label.setText("")
+        return state
+
+    def _reset_subtitle_controls(self, has_video, loading=False):
+        """動画切替・再生前・取得失敗時に字幕バーを初期状態へ戻す。"""
+        self._subtitle_load_token += 1
+        self._subtitle_has_video = bool(has_video)
+        self._subtitle_loading = bool(loading)
+        self._subtitle_live_waiting = False
+        self._subtitle_candidates = []
+        self._subtitle_live_retries = 0
+        self.cues = []
+        self.subtitle_tracks = []
+        state = yt_core.subtitle_control_state(
+            has_video=has_video, loading=loading)
+        self.lang_combo.blockSignals(True)
+        self.lang_combo.clear()
+        self.lang_combo.addItem(state["placeholder"] or "字幕なし", None)
+        self.lang_combo.blockSignals(False)
+        panel = getattr(self, "panel", None)
+        if panel is not None and panel.subtitle_list_mode:
+            panel.refresh_subtitle_list(self.cues)
+        self._apply_subtitle_controls()
+
     def _setup_subtitles(self, info):
+        self._subtitle_load_token += 1
+        self._subtitle_has_video = True
+        self._subtitle_loading = False
+        self._subtitle_live_waiting = False
+        self._subtitle_candidates = []
+        self._subtitle_live_retries = 0
         self.cues = []
         self.subtitle_label.setText("")
         if self.panel.subtitle_list_mode:
@@ -4222,14 +4323,64 @@ class MainWindow(QMainWindow):
             rest = [t for t in self.subtitle_tracks if t is not chosen]
             rest.sort(key=lambda t: (not t.auto, t.lang == "ja"))
             self._load_cues([chosen] + rest)
+        else:
+            # 字幕トラック自体が無い動画。言語・CC・一覧を無効化する
+            self._apply_subtitle_controls()
 
-    def _load_cues(self, candidates):
+    # ライブ字幕が後から来る場合の再取得（回数上限付き）
+    _SUBTITLE_LIVE_RETRY_LIMIT = 15
+    _SUBTITLE_LIVE_RETRY_MS = 20000
+
+    def _maybe_retry_live_subtitles(self, token):
+        """ライブで字幕本文がまだ空なら、間隔を空けて取り直す。
+
+        到着したら _load_cues の完了側でボタンが有効化される。
+        動画切替・言語切替（token変化）で古い再試行は捨てる。
+        """
+        info = self.current_info or {}
+        if (not info.get("is_live") or not self._subtitle_candidates
+                or self._subtitle_live_retries
+                >= self._SUBTITLE_LIVE_RETRY_LIMIT):
+            self._subtitle_live_waiting = False
+            self._apply_subtitle_controls()
+            return
+        self._subtitle_live_waiting = True
+        self._apply_subtitle_controls()
+        video_id = info.get("id")
+        candidates = list(self._subtitle_candidates)
+
+        def retry():
+            if token != self._subtitle_load_token or self.cues:
+                return
+            if (self.current_info or {}).get("id") != video_id:
+                return
+            self._subtitle_live_retries += 1
+            self._subtitle_live_waiting = False
+            self._load_cues(candidates, keep_retries=True)
+
+        QTimer.singleShot(self._SUBTITLE_LIVE_RETRY_MS, retry)
+
+    def _load_cues(self, candidates, keep_retries=False):
         if not isinstance(candidates, list):
             candidates = [candidates]
+        self._subtitle_candidates = list(candidates)
+        if not keep_retries:
+            self._subtitle_live_retries = 0
+        self._subtitle_load_token += 1
+        token = self._subtitle_load_token
+        self._subtitle_loading = True
+        self._subtitle_live_waiting = False
+        self._apply_subtitle_controls()
 
         def done(result):
+            if token != self._subtitle_load_token:
+                return  # 動画・言語切替後の古い結果は捨てる
             track, cues = result
+            self._subtitle_loading = False
             self.cues = cues
+            if cues:
+                self._subtitle_live_waiting = False
+                self.subtitle_label.setText("")
             if self.panel.subtitle_list_mode:
                 self.panel.refresh_subtitle_list(self.cues)
             if track is not None and track in self.subtitle_tracks:
@@ -4237,28 +4388,46 @@ class MainWindow(QMainWindow):
                 self.lang_combo.setCurrentIndex(
                     self.subtitle_tracks.index(track))
                 self.lang_combo.blockSignals(False)
+            if cues:
+                self._apply_subtitle_controls()
+            else:
+                self._maybe_retry_live_subtitles(token)
+
+        def failed(_msg):
+            if token != self._subtitle_load_token:
+                return
+            self._subtitle_loading = False
+            self.cues = []
+            self._maybe_retry_live_subtitles(token)
 
         self.run_worker(
-            lambda: fetch_first_cues(candidates),
-            done,
-            lambda _msg: setattr(self, "cues", []))
+            lambda: fetch_first_cues(candidates), done, failed)
 
     def on_subtitle_lang_changed(self):
         idx = self.lang_combo.currentData()
         if idx is None or idx >= len(self.subtitle_tracks):
             self.cues = []
+            self._subtitle_loading = False
+            self._subtitle_live_waiting = False
+            self._apply_subtitle_controls()
             return
         self._load_cues(self.subtitle_tracks[idx])
 
     def on_cc_toggled(self, on):
         self.cc_on = on
         if not on:
-            self.subtitle_label.setText("")
+            # 字幕なし等の状態表示は残し、現在字幕だけ消す
+            self._apply_subtitle_controls()
+        elif self.cues:
+            self.subtitle_label.setText(
+                yt_core.cue_at(self.cues, self._position()))
 
     # ---- 字幕一覧モード
     def set_subtitle_list_mode(self, on):
         if on and self.music_mode:
             on = False  # 字幕一覧とMusicは排他（歌詞がその役割）
+        if on and not self.cues:
+            on = False  # 字幕が無い・取得中は一覧を開けない
         if self.subtitle_list_btn.isChecked() != on:
             self.subtitle_list_btn.blockSignals(True)
             self.subtitle_list_btn.setChecked(on)
@@ -5008,7 +5177,7 @@ class MainWindow(QMainWindow):
         if self._lyrics and self._lyrics.get("timed"):
             self.panel.set_lyric_current_row(
                 yt_core.lyric_index_at(self._lyrics["lines"], pos))
-        if self.cc_on and self.cues:
+        if self.cc_on and self.cues and not self._subtitle_loading:
             self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
         if self.panel.subtitle_list_mode and self.cues:
             self.panel.set_subtitle_current_row(
@@ -5233,6 +5402,15 @@ class MainWindow(QMainWindow):
         self.panel.set_music_mode(on)
         if on and not self._music_home_loaded:
             self.load_music_home()
+        if on and self.panel.music_tabs.currentIndex() == 3 \
+                and self._music_library_section is None:
+            self.load_music_library("liked")
+
+    def on_music_tab_changed(self, index):
+        # ライブラリタブを初めて開いたら自動で高評価を取得する
+        # （初期文言だけ残って未ログインに見える状態を避ける）
+        if index == 3 and self._music_library_section is None:
+            self.load_music_library("liked")
 
     def _music_cookies(self):
         return dict(self.cookies) if self.logged_in else None
@@ -5355,13 +5533,23 @@ class MainWindow(QMainWindow):
         self.panel.music_library_status.setText(f"{label}を取得中…")
         cookies = self._music_cookies()
 
-        def done(entries):
+        def done(result):
             if self._music_library_section != section:
                 return
+            entries, notice = result
             self._fill_music_list(self.panel.music_library_list, entries)
-            self.panel.music_library_status.setText(
-                f"{label}: {len(entries)}件" if entries else
-                f"{label}は空でした。")
+            if entries:
+                self.panel.music_library_status.setText(
+                    f"{label}: {len(entries)}件")
+            elif notice:
+                self.panel.music_library_status.setText(
+                    f"{label}を取得できませんでした。\n"
+                    f"Music側の案内: {notice}\n"
+                    "ログイン済みでもこの表示の場合は、Music側で"
+                    "ログインが認識されていない可能性があります。")
+            else:
+                self.panel.music_library_status.setText(
+                    f"{label}は空でした。")
 
         def failed(msg):
             if self._music_library_section != section:

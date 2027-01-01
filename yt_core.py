@@ -1509,6 +1509,76 @@ def choose_subtitle_track(tracks, preferred_lang="ja", original_lang=None):
     return tracks[0]
 
 
+def subtitle_control_state(*, has_video=False, loading=False,
+                           track_count=0, cue_count=0,
+                           live_waiting=False):
+    """字幕バーの有効/無効と表示文言を決める。
+
+    字幕データが無い動画では言語選択・CC・一覧をすべて無効化し、
+    「字幕なし」と明示する。トラックはあるが本文が取れなかった
+    場合は、別の言語を選び直せるよう言語選択だけ有効に残す。
+    取得中は誤操作と競合を避けるため一時的にすべて無効化する。
+    ライブで字幕の到着を待っている間（live_waiting）も同様に
+    CC・一覧は無効のまま、到着したら呼び直して有効化する。
+    """
+    track_count = max(int(track_count or 0), 0)
+    cue_count = max(int(cue_count or 0), 0)
+    if loading:
+        return {
+            "lang_enabled": False,
+            "cc_enabled": False,
+            "list_enabled": False,
+            "placeholder": "字幕取得中…",
+            "status": "字幕取得中…",
+            "tooltip": "字幕を取得しています",
+        }
+    if cue_count > 0:
+        return {
+            "lang_enabled": track_count > 0,
+            "cc_enabled": True,
+            "list_enabled": True,
+            "placeholder": None,
+            "status": "",
+            "tooltip": "",
+        }
+    if live_waiting and track_count > 0:
+        return {
+            "lang_enabled": True,
+            "cc_enabled": False,
+            "list_enabled": False,
+            "placeholder": None,
+            "status": "字幕取得中…",
+            "tooltip": "ライブ字幕の到着を待っています",
+        }
+    if has_video and track_count > 0:
+        return {
+            "lang_enabled": True,
+            "cc_enabled": False,
+            "list_enabled": False,
+            "placeholder": None,
+            "status": "字幕を取得できません",
+            "tooltip": "字幕データを取得できませんでした。"
+                       "別の言語を選んでください",
+        }
+    if has_video:
+        return {
+            "lang_enabled": False,
+            "cc_enabled": False,
+            "list_enabled": False,
+            "placeholder": "字幕なし",
+            "status": "字幕なし",
+            "tooltip": "この動画には字幕データがありません",
+        }
+    return {
+        "lang_enabled": False,
+        "cc_enabled": False,
+        "list_enabled": False,
+        "placeholder": "字幕なし",
+        "status": "",
+        "tooltip": "動画を再生すると字幕の有無を表示します",
+    }
+
+
 # ---------------------------------------------------------------- 表示整形
 
 def format_time(seconds):
@@ -3432,7 +3502,61 @@ def music_context(mobile=False):
 
 
 def music_headers(cookies, timestamp=None):
-    return innertube_headers(cookies, timestamp, origin=MUSIC_ORIGIN)
+    headers = innertube_headers(cookies, timestamp, origin=MUSIC_ORIGIN)
+    headers["Referer"] = MUSIC_ORIGIN + "/"
+    return headers
+
+
+def music_library_status_text(logged_in, loaded=False):
+    """ライブラリ初期表示。ログイン済みなのに未ログイン文言を残さない。"""
+    if loaded:
+        return ""
+    if logged_in:
+        return "ライブラリを取得します…"
+    return ("ライブラリはログイン連携後に表示されます。\n"
+            "マイページの「ログイン」から連携してください。")
+
+
+def music_response_notice(data):
+    """Music応答内の案内文（サインイン要求等）を拾う。無ければNone。
+
+    ライブラリが空のときに「空でした」で終わらせず、サーバー側が
+    ログインを認識していないのか等の理由を表示するための診断用。
+    """
+    texts = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key in ("alertRenderer", "alertWithButtonRenderer",
+                        "musicAlertRenderer", "messageRenderer",
+                        "musicMessageRenderer"):
+                renderer = node.get(key)
+                if isinstance(renderer, dict):
+                    for field in ("text", "title", "subtitle"):
+                        value = renderer.get(field)
+                        if isinstance(value, dict):
+                            runs = value.get("runs") or []
+                            text = "".join(
+                                r.get("text") or "" for r in runs
+                                if isinstance(r, dict)).strip()
+                            if not text:
+                                text = (value.get("simpleText") or "").strip()
+                            if text:
+                                texts.append(text)
+            if "signInEndpoint" in node or "signInRequired" in node:
+                texts.append("サインインが必要です")
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data)
+    seen = []
+    for text in texts:
+        if text not in seen:
+            seen.append(text)
+    return " / ".join(seen) if seen else None
 
 
 def _music_runs(node):
