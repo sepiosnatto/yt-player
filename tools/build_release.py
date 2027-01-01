@@ -132,6 +132,13 @@ def verify_zip_names(names, kind):
             if name.startswith(prefix):
                 raise ValueError(
                     f"{kind} zip に入れてはいけないものがあります: {name}")
+        # 認証情報・個人ファイルは場所を問わず混入禁止
+        base = name.rsplit("/", 1)[-1].lower()
+        if base in ("cookies.txt", "history.json", "settings.json") \
+                or base == ".env" or base.startswith(".env.") \
+                or "/webview2_profile/" in name:
+            raise ValueError(
+                f"{kind} zip に入れてはいけないものがあります: {name}")
         if kind == "update":
             for part in UPDATE_FORBIDDEN_PARTS:
                 if part in name:

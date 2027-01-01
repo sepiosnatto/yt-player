@@ -10,8 +10,9 @@ YT-player 本体のライセンスは未定です（配布を始める前に決�
 | PySide6 / Shiboken6（Qt for Python） | UI | LGPL-3.0-only または GPL-2.0-only または GPL-3.0-only（本アプリは LGPL-3.0 で利用） | https://pypi.org/project/PySide6/ |
 | python-mpv | libmpv 連携 | GPLv2+ または LGPLv2.1+ のデュアル（本アプリは LGPLv2.1+ で利用） | https://github.com/jaseg/python-mpv |
 | libmpv / mpv（`libmpv-2.dll`） | 再生 | mpv 本体は GPLv2+ / LGPLv2.1+ のデュアル。Windows 向け配布ビルド（shinchiro/mpv-winbuild-cmake）は GPL コンポーネントを含む GPLv2+ | https://github.com/mpv-player/mpv ・ https://github.com/shinchiro/mpv-winbuild-cmake |
-| yt-dlp（JS チャレンジ解決スクリプト含む） | 動画情報取得 | Unlicense | https://github.com/yt-dlp/yt-dlp |
-| pywebview / pythonnet | ログイン（WebView2） | BSD-3-Clause / MIT | https://github.com/r0x0r/pywebview ・ https://github.com/pythonnet/pythonnet |
+| yt-dlp（JS チャレンジ解決スクリプト yt-dlp-ejs 含む） | 動画情報取得 | Unlicense | https://github.com/yt-dlp/yt-dlp |
+| bgutil-ytdlp-pot-provider（プラグイン、ソース実行時のみ） | PO Token生成連携 | GPL-3.0 | https://github.com/Brainicism/bgutil-ytdlp-pot-provider |
+| pywebview / pythonnet / clr_loader | ログイン（WebView2） | BSD-3-Clause / MIT / MIT | https://github.com/r0x0r/pywebview ・ https://github.com/pythonnet/pythonnet ・ https://github.com/pythonnet/clr-loader |
 | imageio-ffmpeg | ffmpeg バイナリの同梱 | BSD-2-Clause | https://github.com/imageio/imageio-ffmpeg |
 | ffmpeg（imageio-ffmpeg 同梱バイナリ） | 保存時の映像・音声結合 | FFmpeg 本体のライセンス（ビルドにより LGPL / GPL） | https://ffmpeg.org/legal.html |
 | Deno（`deno.exe`） | SABR中継・JS チャレンジ解決 | MIT | https://github.com/denoland/deno |

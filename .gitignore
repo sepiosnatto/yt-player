@@ -22,3 +22,13 @@ tools/sabr-relay/node_modules/
 # 注意: yt_player.spec は手書きのビルド定義なので入れる
 # （nico-player の *.spec 除外とは違う）。
 # tools/sabr-relay/deno.lock も依存ピンの記録として入れる。
+
+# 認証情報・個人データ（念のため）
+.env
+.env.*
+!.env.example
+*.log
+installed_version.txt
+webview2_profile/
+history.json
+settings.json

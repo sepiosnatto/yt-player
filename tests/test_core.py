@@ -1872,7 +1872,7 @@ class MpvDiagTest(unittest.TestCase):
             # 以下は出してはいけない（文字列・未知キー）
             "cache-start": 1.0,
             "url": "https://example.com/video?sig=secret",
-            "filename": "C:\\Users\\natto\\secret.txt",
+            "filename": "C:\\Users\\user\\secret.txt",
         }
         got = yt_core.extract_mpv_cache_diag(state)
         self.assertEqual(got, {
@@ -3564,6 +3564,14 @@ class ReleasePackagingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_release.verify_zip_names(
                 full + ["yt_player/downloads/a.mkv"], "full")
+        # 認証情報ファイルは _internal 等の中でも混入禁止
+        for bad in ("yt_player/_internal/cookies.txt",
+                    "yt_player/.env",
+                    "yt_player/tools/.env.local",
+                    "yt_player/_internal/history.json",
+                    "yt_player/data2/webview2_profile/Default/Cookies"):
+            with self.assertRaises(ValueError):
+                build_release.verify_zip_names(full + [bad], "full")
         with self.assertRaises(ValueError):
             build_release.verify_zip_names(
                 update + ["yt_player/installed_version.txt"], "update")

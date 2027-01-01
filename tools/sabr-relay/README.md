@@ -6,8 +6,7 @@ yt-dlp取得URLの帯域制限（直接URL経路で約13.7KB/sまで絞られた
 サイドカー。YT-player本体（Python）から子プロセスとして起動し、
 mpvへ `http://127.0.0.1:<port>/video` と `/audio` を渡す想定。
 
-試作v6（`~/workspace/proactivity/sabr-spike-v6-20270101/`）で実機確定
-した事実を前提にしている:
+試作段階の実機測定で確定した事実を前提にしている:
 
 - **WEBクライアント＋Cookieで成功**: 119.9Mbps、h264/mp4 1080p
   itag 137 + aac itag 140、約60秒で止まる壁なし
