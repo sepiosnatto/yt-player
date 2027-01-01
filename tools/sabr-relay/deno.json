@@ -1,0 +1,1 @@
+{"imports":{"googlevideo/sabr-stream":"jsr:@luanrt/googlevideo@5.2.0/sabr-stream","googlevideo/utils":"jsr:@luanrt/googlevideo@5.2.0/utils","youtubei.js":"npm:youtubei.js@18.3.0"}}

@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import urllib.error
@@ -648,6 +649,87 @@ def fetch_first_cues(candidates):
 
 # ------------------------------------------------------------------ 右パネル
 
+
+def find_deno():
+    """deno実行ファイルの場所。PATH優先、無ければPythonのScripts。"""
+    found = shutil.which("deno")
+    if found:
+        return found
+    cand = os.path.join(sysconfig.get_path("scripts"),
+                        "deno" + (sysconfig.get_config_var("EXE") or ""))
+    return cand if os.path.exists(cand) else None
+
+
+class SabrRelay:
+    """SABR中継サイドカー（Deno）の起動・停止とready待ち。
+
+    サイドカーはstdoutへJSON行でready/errorを通知し、それ以外の
+    ログは [sabr-relay] 付きで出す。Cookie値・署名URLは出さない
+    約束なので、ここでは行をそのままコンソールへ流す。
+    """
+
+    def __init__(self, command):
+        self.command = command
+        self.proc = None
+        self.ready = None
+        self.error = None
+        self._event = threading.Event()
+
+    def start(self, timeout=40.0):
+        """起動してreadyを待つ。成功でready辞書、失敗で例外。"""
+        self.proc = subprocess.Popen(
+            self.command, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        threading.Thread(target=self._reader, daemon=True).start()
+        if not self._event.wait(timeout):
+            self.stop()
+            raise RuntimeError(f"SABR中継の起動が{timeout:.0f}秒以内に"
+                               "完了しませんでした")
+        if self.error:
+            self.stop()
+            raise RuntimeError(self.error)
+        return self.ready
+
+    def _reader(self):
+        try:
+            for line in self.proc.stdout:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                event = yt_core.parse_sabr_event(line)
+                if event and event.get("event") == "ready":
+                    self.ready = event
+                    self._event.set()
+                    continue
+                if event and event.get("event") == "error":
+                    self.error = str(event.get("message") or "不明なエラー")
+                    self._event.set()
+                    continue
+                print(line, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if self.ready is None and self.error is None:
+                self.error = "SABR中継プロセスが終了しました"
+            self._event.set()
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class RightPanel(QWidget):
     """右パネル。分離時はこのウィジェット自体が別ウィンドウへ引っ越す。"""
     detach_requested = Signal()
@@ -1199,6 +1281,21 @@ class SettingsDialog(QDialog):
             "非Premiumのときだけ広告待ち回避を有効にします。"
             "Premium時は付けるとPremium画質が消えるため付けません。"))
 
+        self.sabr_chk = QCheckBox(
+            "SABR中継を使う（帯域制限対策・要取得）")
+        self.sabr_chk.setChecked(
+            bool(self.host.settings.get("sabr_enabled", True)))
+        self.sabr_chk.toggled.connect(
+            lambda v: self.host.update_setting("sabr_enabled", v))
+        lay.addWidget(self.sabr_chk)
+        sabr_note = QLabel(
+            "tools/fetch_sabr_relay.py で依存を取得済みで、"
+            "ログイン済みのときだけ有効です。通常動画・Shortsは"
+            "公式プレイヤーと同じSABR経路で受け、失敗時は従来経路へ"
+            "自動で戻ります。ライブは従来経路のままです。")
+        sabr_note.setWordWrap(True)
+        lay.addWidget(sabr_note)
+
         self.pot_chk = QCheckBox(
             "PO Token providerを使う（帯域制限対策・要取得）")
         self.pot_chk.setChecked(
@@ -1332,6 +1429,14 @@ class MainWindow(QMainWindow):
         # 直前に選ばれた映像・音声の format_id（低速リトライ時の除外用）
         self._current_video_format_id = None
         self._current_audio_format_id = None
+        # SABR中継の状態
+        self._sabr_relay = None
+        self._sabr_active = False
+        self._sabr_start_offset = 0.0
+        self._sabr_rebased = None
+        self._sabr_restarting = False
+        self._fallback_target = None
+        self._fallback_audio = None
         self._play_token = 0
         self._waiting_playback = False
         # クリックから再生開始までの計測（[yt-player] timing: ログ用）
@@ -1931,6 +2036,11 @@ class MainWindow(QMainWindow):
         self._throttle_retrying = False
         self._current_video_format_id = None
         self._current_audio_format_id = None
+        self._stop_sabr_relay()
+        self._sabr_active = False
+        self._sabr_start_offset = 0.0
+        self._sabr_rebased = None
+        self._sabr_restarting = False
         if resume and entry.get("id"):
             self.pending_seek = yt_core.resume_position(
                 self.history.get(entry["id"]))
@@ -1971,7 +2081,11 @@ class MainWindow(QMainWindow):
         self._current_target = target
         self._current_audio_url = audio_url
         self._audio_retry_done = False
-        self._audio_candidates = yt_core.audio_candidates(info) if audio else []
+        # SABR中継中は音声候補の切り替え・低速リトライを使わない
+        # （中継URLは1回限りのストリームで、候補という概念が無い）
+        self._audio_candidates = (
+            [] if self._sabr_active
+            else yt_core.audio_candidates(info) if audio else [])
         self._audio_candidate_index = 0
         self._audio_retry_pos = 0.0
         self._audio_403_last_switch = 0.0
@@ -1987,6 +2101,136 @@ class MainWindow(QMainWindow):
         self.player.pause = False
         self.play_btn.setText("⏸")
         self.status_label.setText(info.get("title") or "")
+
+
+    # ---- SABR中継
+    def _stop_sabr_relay(self):
+        relay, self._sabr_relay = self._sabr_relay, None
+        if relay is not None:
+            relay.stop()
+
+    def _sabr_decision(self, info):
+        """(使うか, 理由コード, relay_dir, deno) を返す。"""
+        relay_dir = yt_core.sabr_relay_dir(BASE_DIR)
+        reason = yt_core.sabr_skip_reason(
+            info,
+            enabled=yt_core.sabr_enabled_pref(
+                bool(self.settings.get("sabr_enabled", True))),
+            relay_ready=relay_dir is not None,
+            logged_in=self.logged_in
+            and os.path.exists(COOKIES_PATH))
+        if reason:
+            return False, reason, relay_dir, None
+        deno = find_deno()
+        if not deno:
+            return False, "no_deno", relay_dir, None
+        return True, None, relay_dir, deno
+
+    def _start_sabr_relay(self, relay_dir, deno, video_id, start):
+        """ワーカースレッドで呼ぶ。ready辞書を返す（失敗は例外）。"""
+        command = yt_core.build_sabr_command(
+            deno, relay_dir, video_id, COOKIES_PATH,
+            quality_cap=int(self.settings.get("quality_cap", 1080)),
+            start_seconds=start)
+        relay = SabrRelay(command)
+        ready = relay.start()
+        return relay, ready
+
+    def _begin_sabr_playback(self, token, relay, ready, info, start):
+        if token != self._play_token:
+            relay.stop()
+            return
+        self._stop_sabr_relay()
+        self._sabr_relay = relay
+        self._sabr_active = True
+        self._sabr_start_offset = float(start or 0.0)
+        self._sabr_rebased = None
+        self._sabr_restarting = False
+        # 開始位置はサイドカー側で指定済み。mpv側シークはしない
+        self.pending_seek = 0.0
+        try:
+            self.player["loop-file"] = "no"
+        except Exception:  # noqa: BLE001
+            pass
+        port = int(ready.get("port"))
+        print("[yt-player] sabr relay ready:",
+              f"port={port} video_itag={ready.get('videoItag')}",
+              f"audio_itag={ready.get('audioItag')}",
+              f"height={ready.get('height')} start={start:.1f}s",
+              flush=True)
+        # available_at（広告待ち）は直接URL経路の概念で、
+        # SABR経路ではサーバー側のペーシングに任せて待たない
+        self._begin_playback(
+            token, f"http://127.0.0.1:{port}/video",
+            {"url": f"http://127.0.0.1:{port}/audio"}, info)
+
+    def _seek_to(self, target_pos):
+        """明示シークの入口。SABR遠距離シークは中継を張り替える。"""
+        if self.player is None:
+            return
+        try:
+            target_pos = float(target_pos)
+        except (TypeError, ValueError):
+            return
+        if self._sabr_active and not self._sabr_restarting:
+            current = self._position()
+            if yt_core.sabr_seek_needs_restart(current, target_pos):
+                self._restart_sabr_at(target_pos)
+                return
+        try:
+            self.player.seek(target_pos, reference="absolute")
+        except Exception:  # noqa: BLE001  # core shutdown 後等
+            pass
+
+    def _restart_sabr_at(self, target_pos):
+        info = self.current_info or {}
+        video_id = info.get("id")
+        use, reason, relay_dir, deno = self._sabr_decision(info)
+        if not use or not video_id:
+            # 張り替えられない場合はmpvシークに任せる
+            try:
+                self.player.seek(target_pos, reference="absolute")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        token = self._play_token
+        self._sabr_restarting = True
+        self.status_label.setText("SABR中継を張り替えています…")
+        try:
+            self.player.pause = True
+        except Exception:  # noqa: BLE001
+            pass
+        print("[yt-player] sabr seek restart:",
+              f"to={target_pos:.1f}s", flush=True)
+        self._stop_sabr_relay()
+
+        def done(result):
+            relay, ready = result
+            self._begin_sabr_playback(
+                token, relay, ready, info, target_pos)
+
+        def failed(msg):
+            self._sabr_restarting = False
+            if token != self._play_token:
+                return
+            print("[yt-player] sabr seek restart failed:", msg,
+                  "-> falling back to direct formats", flush=True)
+            self._sabr_active = False
+            self._sabr_start_offset = 0.0
+            self._sabr_rebased = None
+            if self._fallback_target:
+                self.pending_seek = target_pos
+                self._begin_playback(
+                    token, self._fallback_target,
+                    self._fallback_audio, info)
+            else:
+                self.status_label.setText(
+                    f"SABR中継の張り替えに失敗しました: {msg}")
+
+        self.run_worker(
+            lambda: self._start_sabr_relay(
+                relay_dir, deno, video_id, target_pos),
+            done, failed)
 
     def _wait_then_play(self, token, target, audio, info, wait):
         """available_at までGUIを止めずに待ち、カウントダウンを出す。
@@ -2096,6 +2340,7 @@ class MainWindow(QMainWindow):
 
         is_shorts = yt_core.is_shorts_entry(info) or \
             yt_core.is_shorts_url(info.get("webpage_url") or "")
+        self._current_is_shorts = is_shorts
         self.player["loop-file"] = (
             "inf" if is_shorts and self.settings.get("shorts_loop") else "no")
 
@@ -2162,7 +2407,47 @@ class MainWindow(QMainWindow):
                   f"ad_wait={wait:.2f}s | first_frame_pending")
         except Exception:  # noqa: BLE001
             pass
-        if wait > 0:
+        # SABR中継を優先する。メタデータ・字幕・フォールバック形式は
+        # 取得済みのinfoをそのまま使い、サイドカー起動に失敗したら
+        # 追加取得なしで従来経路（available_at待ち含む）へ戻る。
+        self._fallback_target = target
+        self._fallback_audio = audio
+        use_sabr, sabr_reason, relay_dir, deno = (False, None, None, None)
+        if not throttle_fallback:
+            use_sabr, sabr_reason, relay_dir, deno = \
+                self._sabr_decision(info)
+        if use_sabr:
+            start = self.pending_seek or 0.0
+            print("[yt-player] sabr relay: starting",
+                  f"video_id={info.get('id')} start={start:.1f}s",
+                  flush=True)
+            self.status_label.setText("SABR中継を準備中…")
+
+            def sabr_done(result):
+                relay, ready = result
+                self._begin_sabr_playback(
+                    token, relay, ready, info, start)
+
+            def sabr_failed(msg):
+                if token != self._play_token:
+                    return
+                print("[yt-player] sabr relay failed:", msg,
+                      "-> falling back to direct formats", flush=True)
+                self._sabr_active = False
+                if wait > 0:
+                    self._waiting_playback = True
+                    self._wait_then_play(token, target, audio, info, wait)
+                else:
+                    self._begin_playback(token, target, audio, info)
+
+            self.run_worker(
+                lambda: self._start_sabr_relay(
+                    relay_dir, deno, info.get("id"), start),
+                sabr_done, sabr_failed)
+        elif wait > 0:
+            if sabr_reason:
+                print("[yt-player] sabr relay skipped:", sabr_reason,
+                      flush=True)
             self._waiting_playback = True
             try:
                 self.player.pause = True
@@ -2170,6 +2455,9 @@ class MainWindow(QMainWindow):
                 pass
             self._wait_then_play(token, target, audio, info, wait)
         else:
+            if sabr_reason:
+                print("[yt-player] sabr relay skipped:", sabr_reason,
+                      flush=True)
             self._begin_playback(token, target, audio, info)
         self.panel.show_detail(info)
         self.panel.tabs.setCurrentIndex(1)  # 詳細タブへ
@@ -2297,7 +2585,7 @@ class MainWindow(QMainWindow):
     def on_subtitle_line_clicked(self, item):
         start = item.data(Qt.UserRole)
         if self.player is not None and start is not None:
-            self.player.seek(float(start), reference="absolute")
+            self._seek_to(float(start))
 
     # ---- SponsorBlock
     def set_sponsorblock_enabled(self, on):
@@ -2354,10 +2642,7 @@ class MainWindow(QMainWindow):
         if seg is None or key(seg) in self._sponsor_skipped:
             return
         self._sponsor_skipped.add(key(seg))
-        try:
-            self.player.seek(seg.end + 0.05, reference="absolute")
-        except Exception:  # noqa: BLE001  # core shutdown 後等
-            return
+        self._seek_to(seg.end + 0.05)
         self.status_label.setText(
             "SponsorBlock: "
             f"{yt_core.sponsorblock_category_label(seg.category)}区間を"
@@ -2445,8 +2730,7 @@ class MainWindow(QMainWindow):
             return
         duration = self._duration()
         if duration:
-            self.player.seek(duration * self.seek_slider.value() / 1000.0,
-                             reference="absolute")
+            self._seek_to(duration * self.seek_slider.value() / 1000.0)
 
     def on_volume_changed(self, value):
         if self.player is not None:
@@ -2483,8 +2767,7 @@ class MainWindow(QMainWindow):
 
     def on_chapter_clicked(self, item):
         if self.player is not None:
-            self.player.seek(float(item.data(Qt.UserRole)),
-                             reference="absolute")
+            self._seek_to(float(item.data(Qt.UserRole)))
 
     def _duration(self):
         # 通常動画はyt-dlpが知っている尺を最初から使う。
@@ -2503,9 +2786,22 @@ class MainWindow(QMainWindow):
         if self.player is None:
             return 0.0
         try:
-            return float(self.player.time_pos or 0.0)
+            raw = float(self.player.time_pos or 0.0)
         except Exception:  # noqa: BLE001
             return 0.0
+        if self._sabr_active:
+            if self._sabr_rebased is None:
+                detected = yt_core.sabr_detect_rebased(
+                    raw, self._sabr_start_offset)
+                if detected is not None:
+                    self._sabr_rebased = detected
+                    print("[yt-player] sabr position:",
+                          f"raw={raw:.1f} offset="
+                          f"{self._sabr_start_offset:.1f} "
+                          f"rebased={detected}", flush=True)
+            return yt_core.sabr_position(
+                raw, self._sabr_start_offset, self._sabr_rebased)
+        return raw
 
     def on_tick(self):
         # 終了処理中・mpv core shutdown 後はプロパティ参照で
@@ -2542,7 +2838,7 @@ class MainWindow(QMainWindow):
             mpv_duration = float(self.player.duration or 0.0)
         except Exception:  # noqa: BLE001
             pass
-        if self.pending_seek and mpv_duration:
+        if self.pending_seek and mpv_duration and not self._sabr_active:
             try:
                 self.player.seek(self.pending_seek, reference="absolute")
             except Exception:  # noqa: BLE001  # core shutdown 後等
@@ -2569,7 +2865,8 @@ class MainWindow(QMainWindow):
         stalled = yt_core.is_audio_stalled(
             now - self._last_pos_time, paused=paused,
             paused_for_cache=paused_for_cache)
-        if self._current_target and not self._throttle_retrying:
+        if (self._current_target and not self._throttle_retrying
+                and not self._sabr_active):
             # 極低速スロットリング（通信速度が50KB/s未満）なら、音声候補の
             # 切り替えより前に、手元の info から別フォーマットへ1回だけ
             # 即座に切り替えて復旧を試す（再取得しないので0秒）。
@@ -2611,6 +2908,18 @@ class MainWindow(QMainWindow):
         else:
             self.time_label.setText(
                 f"{yt_core.format_time(pos)} / {yt_core.format_time(duration)}")
+        if (self._sabr_active and not self._sabr_restarting
+                and getattr(self, "_current_is_shorts", False)
+                and self.settings.get("shorts_loop")):
+            try:
+                eof = bool(self.player.eof_reached)
+            except Exception:  # noqa: BLE001
+                eof = False
+            if eof:
+                print("[yt-player] sabr shorts loop: restarting relay",
+                      flush=True)
+                self._restart_sabr_at(0.0)
+                return
         if not paused:
             self._check_sponsor_skip(pos)
         if self.cc_on and self.cues:
@@ -2636,6 +2945,8 @@ class MainWindow(QMainWindow):
         フォールバックさせる。URL・Cookie等の機密はログに出さない。
         """
         if self.player is None or self.current_info is None:
+            return False
+        if self._sabr_active:
             return False
         if self._throttle_retry_done:
             return False
@@ -2735,6 +3046,8 @@ class MainWindow(QMainWindow):
     def _switch_audio_candidate(self, reason, stalled=False, pos=None,
                                 now=None):
         """今の音声候補を捨て、次の候補で読み直す。切り替えたらTrue。"""
+        if self._sabr_active:
+            return False
         if self.player is None or not self._current_target:
             return False
         if self._audio_candidate_index + 1 >= len(self._audio_candidates):
@@ -3191,6 +3504,7 @@ class MainWindow(QMainWindow):
         self._play_token += 1
         self._waiting_playback = False
         self._save_position()
+        self._stop_sabr_relay()
         if self.panel.detached:
             self.panel.detached = False
             self.panel.close()

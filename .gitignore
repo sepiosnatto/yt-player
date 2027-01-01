@@ -4,3 +4,4 @@ data/
 cookies.txt
 *.dll
 tools/bgutil-ytdlp-pot-provider/
+tools/sabr-relay/.deps-fetched

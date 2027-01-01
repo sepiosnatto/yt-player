@@ -154,6 +154,91 @@ class PotProviderTest(unittest.TestCase):
             {"is_live": True, "formats": [self._fmt(360)]}))
 
 
+class SabrRelayTest(unittest.TestCase):
+    def test_enabled_pref(self):
+        self.assertTrue(yt_core.sabr_enabled_pref(True, {}))
+        self.assertFalse(yt_core.sabr_enabled_pref(False, {}))
+        self.assertFalse(yt_core.sabr_enabled_pref(
+            True, {yt_core.SABR_ENV: "0"}))
+        self.assertTrue(yt_core.sabr_enabled_pref(
+            False, {yt_core.SABR_ENV: "on"}))
+        self.assertTrue(yt_core.DEFAULT_SETTINGS["sabr_enabled"])
+
+    def test_relay_dir_requires_marker(self):
+        exists = lambda p: p.endswith("main.ts")
+        self.assertIsNone(yt_core.sabr_relay_dir("/base", exists=exists))
+        exists = lambda p: True
+        self.assertEqual(
+            yt_core.sabr_relay_dir("/base", exists=exists),
+            os.path.join("/base", "tools", "sabr-relay"))
+
+    def test_skip_reason(self):
+        info = {"id": "abcdefghijk"}
+        base = dict(enabled=True, relay_ready=True, logged_in=True)
+        self.assertIsNone(yt_core.sabr_skip_reason(info, **base))
+        self.assertEqual(yt_core.sabr_skip_reason(
+            info, **{**base, "enabled": False}), "disabled")
+        self.assertEqual(yt_core.sabr_skip_reason(
+            info, **{**base, "relay_ready": False}), "not_fetched")
+        self.assertEqual(yt_core.sabr_skip_reason(
+            info, **{**base, "logged_in": False}), "not_logged_in")
+        self.assertEqual(yt_core.sabr_skip_reason(
+            {"id": "x", "is_live": True}, **base), "live")
+        self.assertEqual(yt_core.sabr_skip_reason(
+            {}, **base), "no_video_id")
+        self.assertEqual(yt_core.sabr_skip_reason(
+            None, **base), "no_video_id")
+
+    def test_attempts_h264_first(self):
+        self.assertEqual(
+            yt_core.sabr_attempts(1080),
+            [("h264/mp4", 1080), ("vp9/webm", 1080),
+             ("h264/mp4", 720), ("vp9/webm", 720)])
+        self.assertEqual(
+            yt_core.sabr_attempts(480),
+            [("h264/mp4", 480), ("vp9/webm", 480)])
+        self.assertEqual(yt_core.sabr_attempts("x")[0], ("h264/mp4", 1080))
+
+    def test_seek_needs_restart(self):
+        self.assertFalse(yt_core.sabr_seek_needs_restart(100, 130))
+        self.assertFalse(yt_core.sabr_seek_needs_restart(100, 80))
+        self.assertTrue(yt_core.sabr_seek_needs_restart(100, 200))
+        self.assertTrue(yt_core.sabr_seek_needs_restart(100, 10))
+        self.assertFalse(yt_core.sabr_seek_needs_restart(None, "x"))
+
+    def test_position_offset(self):
+        self.assertEqual(yt_core.sabr_position(605, 600, False), 605)
+        self.assertEqual(yt_core.sabr_position(5, 600, True), 605)
+        self.assertEqual(yt_core.sabr_position(5, 600, None), 5)
+        self.assertTrue(yt_core.sabr_detect_rebased(5, 600))
+        self.assertFalse(yt_core.sabr_detect_rebased(605, 600))
+        self.assertIsNone(yt_core.sabr_detect_rebased(0, 600))
+        self.assertIsNone(yt_core.sabr_detect_rebased(3, 0))
+
+    def test_parse_event(self):
+        ready = yt_core.parse_sabr_event(
+            '{"event":"ready","port":12345,"videoItag":137}')
+        self.assertEqual(ready["port"], 12345)
+        err = yt_core.parse_sabr_event(
+            '{"event":"error","message":"LOGIN_REQUIRED"}')
+        self.assertEqual(err["message"], "LOGIN_REQUIRED")
+        self.assertIsNone(yt_core.parse_sabr_event("[sabr-relay] log"))
+        self.assertIsNone(yt_core.parse_sabr_event("{broken"))
+        self.assertIsNone(yt_core.parse_sabr_event(""))
+
+    def test_build_command(self):
+        cmd = yt_core.build_sabr_command(
+            "deno", os.path.join("tools", "sabr-relay"),
+            "abcdefghijk", "data/cookies.txt",
+            quality_cap=720, start_seconds=90)
+        self.assertEqual(cmd[0], "deno")
+        self.assertIn("--allow-net", cmd)
+        self.assertIn("--allow-read=data/cookies.txt", cmd)
+        self.assertIn("abcdefghijk", cmd)
+        self.assertEqual(cmd[cmd.index("--height") + 1], "720")
+        self.assertEqual(cmd[cmd.index("--start") + 1], "90.000")
+        self.assertEqual(cmd[cmd.index("--port") + 1], "0")
+
 class TestShorts(unittest.TestCase):
     def test_shorts_url(self):
         self.assertTrue(yt_core.is_shorts_entry(

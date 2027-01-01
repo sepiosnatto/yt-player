@@ -37,6 +37,9 @@ DEFAULT_SETTINGS = {
     # PO Token provider（bgutil script）。生成スクリプトが
     # tools/ 配下に取得済みのときだけ実際に有効になる。
     "pot_enabled": False,
+    # SABR中継（Denoサイドカー）。依存取得済み＋ログイン済みの
+    # ときだけ実際に有効になる。失敗時は従来経路へ自動で戻る。
+    "sabr_enabled": True,
 }
 
 
@@ -570,6 +573,194 @@ def _exclude_format_ids(items, exclude_ids):
     kept = [f for f in items if str(f.get("format_id")) not in excluded]
     return kept if kept else items
 
+
+# ---- SABR中継（Denoサイドカー、tools/sabr-relay/） ----
+#
+# 実機で確定した事実（2027-01-01）:
+# - WEBクライアント＋Cookie（youtube.com分のみ重複排除）でSABR成功。
+#   401.4MB/26.8s（119.9Mbps）、h264/mp4 1080p + aac、60秒壁なし。
+# - ANDROID_VR＋Cookieは400、Cookieなしはボット確認
+#   （LOGIN_REQUIRED）が続くことがある。
+# - 直接URL経路（tv_downgraded）は約13.7KB/sまで絞られ、
+#   mweb+POTはSABR-only実験で360pしか残らなかった。
+# よってVOD/ShortsはSABR中継を優先し、失敗したら取得済みの
+# yt-dlp形式（従来経路）へ自動で戻す。ライブは従来経路のまま。
+# メタデータ・字幕等は従来どおりyt-dlp取得のinfoを使うため、
+# player取得は yt-dlp 1回＋サイドカー1回の計2回になる。
+# 繰り返し取得はボット確認の引き金になるため、サイドカー側は
+# 失敗時にリトライで叩き続けず即座に諦める作りにしてある。
+SABR_ENV = "YT_PLAYER_SABR"
+SABR_RELAY_REL = os.path.join("tools", "sabr-relay")
+# tools/fetch_sabr_relay.py が依存取得後に置く目印。
+# main.ts自体はリポジトリに入るため、これが無い間は未取得とみなす。
+SABR_FETCHED_MARKER = ".deps-fetched"
+# 明示シークで中継を張り替える距離（秒）。これ以内はmpvの
+# キャッシュ内シークに任せる（SABRは実時間の20倍超で引けるため
+# 前方キャッシュは厚い。張り替えはplayer再取得を伴うので多用しない）。
+SABR_SEEK_RESTART_FORWARD = 60.0
+SABR_SEEK_RESTART_BACKWARD = 30.0
+
+
+def sabr_enabled_pref(setting=True, env=None):
+    """SABR中継を使うかどうか。環境変数 YT_PLAYER_SABR が優先。
+
+    "0"/"false"/"off"/"no" で無効、"1"/"true"/"on"/"yes" で有効。
+    それ以外・未設定なら設定値（既定 True）に従う。
+    """
+    if env is None:
+        env = os.environ
+    raw = str(env.get(SABR_ENV) or "").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    return bool(setting)
+
+
+def sabr_relay_dir(base_dir, exists=os.path.exists):
+    """依存取得済みのサイドカーフォルダを返す。未取得なら None。"""
+    home = os.path.join(base_dir, SABR_RELAY_REL)
+    if (exists(os.path.join(home, "main.ts"))
+            and exists(os.path.join(home, SABR_FETCHED_MARKER))):
+        return home
+    return None
+
+
+def sabr_skip_reason(info, *, enabled, relay_ready, logged_in):
+    """SABR中継を使わない理由コード。使う場合は None。
+
+    - "disabled": 設定/環境変数でOFF
+    - "not_fetched": サイドカー依存が未取得
+    - "not_logged_in": Cookieなしはボット確認で弾かれるため試さない
+    - "live": ライブは従来経路（HLS）のまま
+    - "no_video_id": 動画IDが取れない
+    """
+    if not enabled:
+        return "disabled"
+    if not relay_ready:
+        return "not_fetched"
+    if not logged_in:
+        return "not_logged_in"
+    if not info or not isinstance(info, dict):
+        return "no_video_id"
+    if info.get("is_live"):
+        return "live"
+    if not info.get("id"):
+        return "no_video_id"
+    return None
+
+
+def sabr_attempts(quality_cap=1080):
+    """サイドカー側の形式試行順（ラベル, 高さ上限）。
+
+    h264/mp4 は実機で成功が確認できているため最優先。
+    vp9/webm は未確認なので次点。コーデック優先設定は従来経路側の
+    選択に効くもので、SABR側は確認済み経路を優先する。
+    """
+    try:
+        cap = int(quality_cap)
+    except (TypeError, ValueError):
+        cap = 1080
+    if cap <= 0:
+        cap = 1080
+    attempts = [("h264/mp4", cap), ("vp9/webm", cap)]
+    if cap > 720:
+        attempts += [("h264/mp4", 720), ("vp9/webm", 720)]
+    return attempts
+
+
+def sabr_seek_needs_restart(current_pos, target_pos):
+    """明示シークで中継を張り替えるべきか。
+
+    近距離はmpvキャッシュ内シークに任せ、遠距離だけ
+    SabrStreamを作り直す（startAtMs指定で張り替え）。
+    """
+    try:
+        diff = float(target_pos) - float(current_pos)
+    except (TypeError, ValueError):
+        return False
+    if diff > SABR_SEEK_RESTART_FORWARD:
+        return True
+    if diff < -SABR_SEEK_RESTART_BACKWARD:
+        return True
+    return False
+
+
+def sabr_position(raw_pos, start_offset, rebased):
+    """mpvの再生位置を動画の絶対位置へ直す。
+
+    中継を途中から始めた場合、mpvが断片のタイムスタンプどおり
+    絶対位置を返すか、0起点に直して返すかは未確認。rebased は
+    最初の位置観測で決めた判定（Trueなら0起点）で、None の間は
+    そのまま返す。
+    """
+    try:
+        pos = float(raw_pos or 0.0)
+        offset = float(start_offset or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if rebased and offset > 0:
+        return pos + offset
+    return pos
+
+
+def sabr_detect_rebased(raw_pos, start_offset):
+    """最初の位置観測から0起点かどうかを判定する。判定不能なら None。"""
+    try:
+        pos = float(raw_pos or 0.0)
+        offset = float(start_offset or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if offset <= 5.0 or pos <= 0:
+        return None
+    return pos < offset / 2.0
+
+
+def parse_sabr_event(line):
+    """サイドカーstdoutのJSON行を読む。JSONでなければ None。
+
+    ready: {"event":"ready","port":N,...}
+    error: {"event":"error","message":"..."}
+    Cookie値・署名URL等はサイドカー側で出さない約束。
+    """
+    if not line:
+        return None
+    text = str(line).strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and obj.get("event") in ("ready", "error"):
+        return obj
+    return None
+
+
+def build_sabr_command(deno_path, relay_dir, video_id, cookies_path,
+                       quality_cap=1080, start_seconds=0.0):
+    """サイドカー起動コマンド（引数リスト）を組み立てる。"""
+    try:
+        cap = int(quality_cap)
+    except (TypeError, ValueError):
+        cap = 1080
+    if cap <= 0:
+        cap = 1080
+    try:
+        start = max(0.0, float(start_seconds or 0.0))
+    except (TypeError, ValueError):
+        start = 0.0
+    return [
+        deno_path, "run",
+        "--allow-net",
+        f"--allow-read={cookies_path}",
+        os.path.join(relay_dir, "main.ts"),
+        "--video-id", str(video_id),
+        "--cookies", str(cookies_path),
+        "--height", str(cap),
+        "--start", f"{start:.3f}",
+        "--port", "0",
+    ]
 
 def select_formats(info, quality_cap=1080, codec_pref="vp9", video_proto=None,
                    exclude_video_ids=None, exclude_audio_ids=None):
