@@ -3327,6 +3327,38 @@ def description_html(text, dark=True):
             f'{body}</div>')
 
 
+def description_display(text, expanded=False, dark=True):
+    """説明文の表示用HTMLと省略有無を返す純関数。
+
+    省略される長さで折りたたみ中なら冒頭プレビューだけを控えめな
+    色で出し、展開時・短い説明では全文HTMLを出す。表示側は
+    内部スクロールしない欄にこれを入れ、タブ全体のスクロールで
+    全文を読む形にする（二重スクロール回避）。
+    """
+    preview, truncated = description_preview(text)
+    if truncated and not expanded:
+        muted = "#aaaaaa" if dark else "#606060"
+        body = html.escape(preview).replace("\n", "<br>")
+        return (f'<div style="line-height:155%; color:{muted}">'
+                f'{body}</div>'), True
+    return description_html(text, dark=dark), truncated
+
+
+def capped_list_height(total_height, cap=210):
+    """一覧欄の高さを内容に合わせつつ上限で止める純関数。
+
+    チャプター欄のように件数が少ない一覧は、内容ぴったりの高さに
+    して空欄を作らず、多いときだけ内部スクロールにする。
+    """
+    try:
+        total = int(total_height)
+    except (TypeError, ValueError):
+        return 0
+    if total <= 0:
+        return 0
+    return min(total, max(0, int(cap)))
+
+
 def description_preview(text, max_chars=160, max_lines=3):
     """折りたたみ時の冒頭プレビュー (文字列, 省略したか) を返す純関数。"""
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")

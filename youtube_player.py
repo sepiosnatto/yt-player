@@ -72,11 +72,11 @@ try:
     )
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-        QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+        QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
         QListWidgetItem, QMainWindow, QMenu,
         QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
-        QStackedWidget, QStyledItemDelegate, QStyle, QTabWidget, QTextEdit,
-        QTextBrowser, QVBoxLayout,
+        QSizePolicy, QStackedWidget, QStyledItemDelegate, QStyle,
+        QTabWidget, QTextEdit, QTextBrowser, QVBoxLayout,
         QWidget,
     )
 except ImportError:
@@ -1466,6 +1466,8 @@ class RightPanel(QWidget):
     def _build_detail_page(self):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.detail_scroll = scroll
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(8, 8, 8, 8)
@@ -1506,34 +1508,48 @@ class RightPanel(QWidget):
         lay.addLayout(row2)
 
         # 説明は冒頭プレビュー＋「もっと見る」で全文（公式の形）。
-        # 短い説明はそのまま全文を出す。
+        # 短い説明はそのまま全文を出す。全文は内部スクロールする
+        # ボックスではなく、内容の高さまで伸びる欄に入れ、
+        # タブ全体のスクロールで読む（二重スクロール回避）。
         self._detail_description = ""
-        self.desc_preview = QLabel("")
-        self.desc_preview.setWordWrap(True)
-        lay.addWidget(self.desc_preview)
+        self.detail_desc = QTextBrowser()
+        self.detail_desc.setOpenExternalLinks(False)
+        self.detail_desc.setFrameShape(QFrame.NoFrame)
+        self.detail_desc.setStyleSheet(
+            "QTextBrowser{background:transparent;border:none;}")
+        self.detail_desc.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.detail_desc.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.detail_desc.document().setDocumentMargin(0)
+        self.detail_desc.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # 内容の高さに欄を合わせ、スクロールはタブ側だけにする
+        self.detail_desc.document().documentLayout() \
+            .documentSizeChanged.connect(self._resize_desc)
+        # URLはブラウザ、seek:秒 は再生位置へ（_on_desc_anchor）
+        self.detail_desc.anchorClicked.connect(self._on_desc_anchor)
+        lay.addWidget(self.detail_desc)
         self.desc_toggle = QPushButton("もっと見る")
         self.desc_toggle.setCheckable(True)
         self.desc_toggle.setVisible(False)
         self.desc_toggle.toggled.connect(self._toggle_desc)
-        lay.addWidget(self.desc_toggle)
-        self.detail_desc = QTextBrowser()
-        # URLはブラウザ、seek:秒 は再生位置へ（_on_desc_anchor）
-        self.detail_desc.setOpenExternalLinks(False)
-        self.detail_desc.anchorClicked.connect(self._on_desc_anchor)
-        self.detail_desc.document().setDocumentMargin(8)
-        self.detail_desc.setVisible(False)
-        self.detail_desc.setMaximumHeight(320)
-        lay.addWidget(self.detail_desc)
+        toggle_row = QHBoxLayout()
+        toggle_row.addWidget(self.desc_toggle)
+        toggle_row.addStretch(1)
+        lay.addLayout(toggle_row)
 
-        chapter_heading = QLabel("チャプター")
+        self.chapter_heading = QLabel("チャプター")
         hf = QFont()
         hf.setBold(True)
-        chapter_heading.setFont(hf)
-        lay.addWidget(chapter_heading)
+        self.chapter_heading.setFont(hf)
+        self.chapter_heading.setVisible(False)
+        lay.addWidget(self.chapter_heading)
         self.chapter_list = QListWidget()
         self.chapter_list.setWordWrap(True)
         self.chapter_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.chapter_list.itemClicked.connect(self.host.on_chapter_clicked)
+        self.chapter_list.setVisible(False)
         lay.addWidget(self.chapter_list)
 
         self.comment_heading = QLabel("コメント")
@@ -1546,23 +1562,32 @@ class RightPanel(QWidget):
         self.comment_list.setWordWrap(True)
         self.comment_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff)
-        self.comment_list.setMinimumHeight(360)
-        lay.addWidget(self.comment_list)
+        # 説明が折りたたみの間はタブの残り高さをコメントへ回し、
+        # 説明を展開したらタブ側スクロールで下へ送って読む。
+        # 最小高さは縦1080でも全体が収まる程度に抑える。
+        self.comment_list.setMinimumHeight(320)
+        lay.addWidget(self.comment_list, 1)
         self.comment_more_btn = QPushButton("コメントをさらに読み込む")
         self.comment_more_btn.setVisible(False)
         self.comment_more_btn.clicked.connect(self.host.load_more_comments)
         lay.addWidget(self.comment_more_btn)
-        lay.addStretch(1)
         scroll.setWidget(page)
         return scroll
 
+    def _resize_desc(self, size=None):
+        """説明欄の高さを文書の内容に合わせる（内部スクロールなし）。"""
+        if size is None:
+            size = self.detail_desc.document().size()
+        height = math.ceil(size.height()) \
+            + 2 * self.detail_desc.frameWidth()
+        if height > 0 and height != self.detail_desc.height():
+            self.detail_desc.setFixedHeight(height)
+
     def _toggle_desc(self, shown):
-        self.detail_desc.setVisible(shown)
-        self.desc_preview.setVisible(not shown)
-        self.desc_toggle.setText("閉じる" if shown else "もっと見る")
+        self.refresh_description()
 
     def _on_desc_anchor(self, url):
-        text = url.toString()
+        text = url.toString() if hasattr(url, "toString") else str(url)
         if text.startswith("seek:"):
             try:
                 self.host._seek_to(float(text[5:]))
@@ -1574,22 +1599,19 @@ class RightPanel(QWidget):
     def refresh_description(self):
         """説明プレビュー/全文を現在のテーマで描き直す。"""
         dark = self.host.settings.get("theme", "dark") != "light"
-        preview, truncated = yt_core.description_preview(
-            self._detail_description)
-        # 省略プレビューは控えめな色、全文そのままなら本文色
-        color = ("#aaaaaa" if dark else "#606060") if truncated else \
-            ("#e8e8e8" if dark else "#222222")
-        self.desc_preview.setStyleSheet(f"color:{color};")
-        self.desc_preview.setText(preview)
-        self.desc_toggle.setVisible(truncated)
-        if not truncated:
+        shown = self.desc_toggle.isChecked()
+        page, truncated = yt_core.description_display(
+            self._detail_description, expanded=shown, dark=dark)
+        if not truncated and shown:
+            # 短い説明ではトグル自体を出さない。toggled の再入を
+            # 避けるためシグナルを止めて戻す
+            self.desc_toggle.blockSignals(True)
             self.desc_toggle.setChecked(False)
-        self.detail_desc.setHtml(
-            yt_core.description_html(self._detail_description, dark=dark))
-        self.detail_desc.verticalScrollBar().setValue(0)
-        shown = truncated and self.desc_toggle.isChecked()
-        self.detail_desc.setVisible(shown)
-        self.desc_preview.setVisible(not shown)
+            self.desc_toggle.blockSignals(False)
+            shown = False
+        self.detail_desc.setHtml(page)
+        self._resize_desc()
+        self.desc_toggle.setVisible(truncated)
         self.desc_toggle.setText("閉じる" if shown else "もっと見る")
 
     def show_detail(self, info):
@@ -1597,14 +1619,30 @@ class RightPanel(QWidget):
         self.detail_channel.setText(
             info.get("channel") or info.get("uploader") or "")
         self._detail_description = info.get("description") or ""
+        self.desc_toggle.blockSignals(True)
         self.desc_toggle.setChecked(False)
+        self.desc_toggle.blockSignals(False)
         self.refresh_description()
         self.chapter_list.clear()
-        for ch in yt_core.chapters_from_info(info):
+        chapters = yt_core.chapters_from_info(info)
+        for ch in chapters:
             item = QListWidgetItem(
                 f"{yt_core.format_time(ch.start)}  {ch.title}")
             item.setData(Qt.UserRole, ch.start)
             self.chapter_list.addItem(item)
+        # チャプターが無い動画では見出しごと隠して場所を空ける。
+        # あるときは内容の高さに合わせ、上限を超えた分だけ
+        # 欄内スクロールにする
+        has_chapters = bool(chapters)
+        self.chapter_heading.setVisible(has_chapters)
+        self.chapter_list.setVisible(has_chapters)
+        if has_chapters:
+            total = sum(self.chapter_list.sizeHintForRow(row)
+                        for row in range(self.chapter_list.count()))
+            total += 2 * self.chapter_list.frameWidth()
+            self.chapter_list.setFixedHeight(
+                yt_core.capped_list_height(total, cap=210))
+        self.detail_scroll.verticalScrollBar().setValue(0)
 
     # ---- 検索
     def _build_search(self):

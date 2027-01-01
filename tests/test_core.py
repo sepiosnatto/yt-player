@@ -2056,3 +2056,34 @@ class DescriptionHtmlTest(unittest.TestCase):
         preview, truncated = yt_core.description_preview("あ" * 200)
         self.assertTrue(truncated)
         self.assertLessEqual(len(preview), 161)
+
+    def test_display_collapsed_preview_expanded_full(self):
+        text = "1行目\n2行目\n3行目\n4行目 https://example.com/x"
+        page, truncated = yt_core.description_display(text, dark=True)
+        self.assertTrue(truncated)
+        self.assertIn("1行目<br>2行目<br>3行目…", page)
+        self.assertNotIn("4行目", page)      # 折りたたみは冒頭だけ
+        self.assertNotIn("<a ", page)
+        page, truncated = yt_core.description_display(
+            text, expanded=True, dark=True)
+        self.assertTrue(truncated)
+        self.assertIn("4行目", page)          # 展開で全文
+        self.assertIn('href="https://example.com/x"', page)
+        # 短い説明は折りたたみでも全文（リンク付き）でトグルなし
+        page, truncated = yt_core.description_display(
+            "短い https://example.com/y", dark=True)
+        self.assertFalse(truncated)
+        self.assertIn('href="https://example.com/y"', page)
+        # プレビュー側もエスケープされる
+        page, _ = yt_core.description_display(
+            "<b>太字でない</b>\n2\n3\n4", dark=True)
+        self.assertIn("&lt;b&gt;", page)
+        self.assertNotIn("<b>", page)
+
+    def test_capped_list_height(self):
+        self.assertEqual(yt_core.capped_list_height(0), 0)
+        self.assertEqual(yt_core.capped_list_height(-5), 0)
+        self.assertEqual(yt_core.capped_list_height(None), 0)
+        self.assertEqual(yt_core.capped_list_height(90), 90)
+        self.assertEqual(yt_core.capped_list_height(500), 210)
+        self.assertEqual(yt_core.capped_list_height(500, cap=120), 120)
