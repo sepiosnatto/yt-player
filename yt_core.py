@@ -944,6 +944,34 @@ def playback_wait_seconds(video, audio, info=None, now=None,
     return min(float(max_wait), (latest - now) + float(margin))
 
 
+def remaining_wait_seconds(deadline, now=None):
+    """available_at の期限（Unix秒）までの残り待ち秒数。
+
+    SABR中継の起動を試みている間も壁時計は進むので、失敗して
+    直接URL経路へフォールバックするときは、最初に計算した待ちを
+    そのまま待たず、期限までの残りだけを待つ。
+    """
+    try:
+        deadline = float(deadline)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(deadline):
+        return 0.0
+    if now is None:
+        now = time.time()
+    return max(0.0, deadline - float(now))
+
+
+def effective_ad_wait(wait, use_sabr):
+    """実際に適用する広告待ち秒数。SABR経路では待たない。"""
+    if use_sabr:
+        return 0.0
+    try:
+        return max(0.0, float(wait))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def has_playable_formats(info):
     """再生に使える形式（url があり vcodec が none でないもの）が
     1つでもあるか。youtube_player._has_playable_formats と同じ判定。

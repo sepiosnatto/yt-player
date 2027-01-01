@@ -2364,6 +2364,17 @@ class MainWindow(QMainWindow):
         # フォーマットに付く。その時刻より前にmpvで開くとHTTP 403に
         # なるため（mpv-player/mpv#18192）、時刻まで待ってから再生する。
         wait = yt_core.playback_wait_seconds(video, audio, info)
+        # SABR起動を試みる間も壁時計は進む。フォールバック時は
+        # この期限までの残りだけ待つ（待ちの二重適用を防ぐ）
+        wait_deadline = time.time() + wait
+        # SABR中継を使うかは待ちの適用前に決める。SABR経路では
+        # available_at待ちをしない（直接URL経路だけの概念）
+        self._fallback_target = target
+        self._fallback_audio = audio
+        use_sabr, sabr_reason, relay_dir, deno = (False, None, None, None)
+        if not throttle_fallback:
+            use_sabr, sabr_reason, relay_dir, deno = \
+                self._sabr_decision(info)
         # 再生可能な全フォーマットのうち最も早い available_at が何秒後か。
         # 待ちが短い別形式を選べば速くなるかの判断材料（診断用）。
         try:
@@ -2406,18 +2417,13 @@ class MainWindow(QMainWindow):
                           if since_click is not None else "?s")
             print(f"[yt-player] timing: extract={extract_text} "
                   f"(retry={retry_text}) | since_click={since_text} | "
-                  f"ad_wait={wait:.2f}s | first_frame_pending")
+                  f"ad_wait={yt_core.effective_ad_wait(wait, use_sabr):.2f}s | "
+                  f"sabr={'on' if use_sabr else 'off'} | first_frame_pending")
         except Exception:  # noqa: BLE001
             pass
         # SABR中継を優先する。メタデータ・字幕・フォールバック形式は
         # 取得済みのinfoをそのまま使い、サイドカー起動に失敗したら
-        # 追加取得なしで従来経路（available_at待ち含む）へ戻る。
-        self._fallback_target = target
-        self._fallback_audio = audio
-        use_sabr, sabr_reason, relay_dir, deno = (False, None, None, None)
-        if not throttle_fallback:
-            use_sabr, sabr_reason, relay_dir, deno = \
-                self._sabr_decision(info)
+        # 追加取得なしで従来経路へ戻る（待ちは期限までの残りのみ）。
         if use_sabr:
             start = self.pending_seek or 0.0
             print("[yt-player] sabr relay: starting",
@@ -2436,9 +2442,13 @@ class MainWindow(QMainWindow):
                 print("[yt-player] sabr relay failed:", msg,
                       "-> falling back to direct formats", flush=True)
                 self._sabr_active = False
-                if wait > 0:
+                remaining = yt_core.remaining_wait_seconds(wait_deadline)
+                print("[yt-player] fallback ad_wait remaining:",
+                      f"{remaining:.2f}s", flush=True)
+                if remaining > 0:
                     self._waiting_playback = True
-                    self._wait_then_play(token, target, audio, info, wait)
+                    self._wait_then_play(
+                        token, target, audio, info, remaining)
                 else:
                     self._begin_playback(token, target, audio, info)
 

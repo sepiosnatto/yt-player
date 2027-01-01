@@ -1012,6 +1012,23 @@ class TestPlaybackWait(unittest.TestCase):
         self.assertAlmostEqual(yt_core.playback_wait_seconds(
             {"available_at": "1006"}, None, now=now, margin=0), 6.0)
 
+    def test_remaining_wait_after_sabr_attempt(self):
+        # SABR起動に3秒かけて失敗したら、待ちは残りだけ
+        self.assertAlmostEqual(
+            yt_core.remaining_wait_seconds(1005.67, now=1003.0), 2.67)
+        # 期限を過ぎていれば待たない
+        self.assertEqual(
+            yt_core.remaining_wait_seconds(1005.67, now=1010.0), 0.0)
+        self.assertEqual(yt_core.remaining_wait_seconds(None), 0.0)
+        self.assertEqual(
+            yt_core.remaining_wait_seconds(float("nan")), 0.0)
+
+    def test_effective_ad_wait_sabr_skips(self):
+        self.assertEqual(yt_core.effective_ad_wait(5.67, True), 0.0)
+        self.assertAlmostEqual(yt_core.effective_ad_wait(5.67, False), 5.67)
+        self.assertEqual(yt_core.effective_ad_wait(-1, False), 0.0)
+        self.assertEqual(yt_core.effective_ad_wait("x", False), 0.0)
+
 
 class CookielessRetryTest(unittest.TestCase):
     def test_https_video_and_audio_no_retry(self):
