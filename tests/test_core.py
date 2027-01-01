@@ -1717,3 +1717,168 @@ class TestPublishedLabel(unittest.TestCase):
         search = yt_core.parse_innertube_search(data)
         self.assertEqual(search[0]["published"], "3日前")
         self.assertEqual(search[0]["duration"], 754)
+
+
+class LiveChatTest(unittest.TestCase):
+    def _next_data(self, is_replay=False):
+        return {"contents": {"twoColumnWatchNextResults": {
+            "conversationBar": {"liveChatRenderer": {
+                "isReplay": is_replay,
+                "continuations": [
+                    {"reloadContinuationData": {"continuation": "FIRST"}}],
+                "actionPanel": {"liveChatMessageInputRenderer": {
+                    "sendButton": {"buttonRenderer": {
+                        "serviceEndpoint": {
+                            "sendLiveChatMessageEndpoint": {
+                                "params": "SEND"}}}}}}}}}}}
+
+    def test_entry_live_and_replay(self):
+        entry = yt_core.parse_live_chat_entry(self._next_data())
+        self.assertEqual(entry["continuation"], "FIRST")
+        self.assertFalse(entry["is_replay"])
+        self.assertEqual(entry["send_params"], "SEND")
+        entry = yt_core.parse_live_chat_entry(self._next_data(True))
+        self.assertTrue(entry["is_replay"])
+        self.assertIsNone(yt_core.parse_live_chat_entry({"contents": {}}))
+        self.assertIsNone(yt_core.parse_live_chat_entry(None))
+
+    def test_mode_from_info(self):
+        self.assertEqual(yt_core.chat_mode_from_info(
+            {"is_live": True}), "live")
+        self.assertEqual(yt_core.chat_mode_from_info(
+            {"live_status": "is_upcoming"}), "live")
+        self.assertEqual(yt_core.chat_mode_from_info(
+            {"was_live": True}), "replay")
+        self.assertEqual(yt_core.chat_mode_from_info(
+            {"live_status": "post_live"}), "replay")
+        self.assertIsNone(yt_core.chat_mode_from_info(
+            {"live_status": "not_live"}))
+        self.assertIsNone(yt_core.chat_mode_from_info(None))
+
+    def _chat_data(self):
+        return {"continuationContents": {"liveChatContinuation": {
+            "continuations": [
+                {"invalidationContinuationData": {
+                    "timeoutMs": 10000, "continuation": "NEXT"}}],
+            "actions": [
+                {"addChatItemAction": {"item": {
+                    "liveChatTextMessageRenderer": {
+                        "id": "m1",
+                        "authorName": {"simpleText": "@alice"},
+                        "authorExternalChannelId": "UC1",
+                        "message": {"runs": [
+                            {"text": "こんにちは"},
+                            {"emoji": {"shortcuts": [":_wave:"]}}]},
+                        "authorBadges": [
+                            {"liveChatAuthorBadgeRenderer": {
+                                "icon": {"iconType": "MODERATOR"}}},
+                            {"liveChatAuthorBadgeRenderer": {
+                                "customThumbnail": {"thumbnails": []}}}]}}}},
+                {"addChatItemAction": {"item": {
+                    "liveChatPaidMessageRenderer": {
+                        "id": "m2",
+                        "authorName": {"simpleText": "@bob"},
+                        "message": {"runs": [{"text": "応援"}]},
+                        "purchaseAmountText": {"simpleText": "¥500"},
+                        "authorBadges": [
+                            {"liveChatAuthorBadgeRenderer": {
+                                "icon": {"iconType": "OWNER"}}}]}}}},
+                {"addChatItemAction": {"item": {
+                    "liveChatPlaceholderItemRenderer": {"id": "m3"}}}},
+                {"removeChatItemAction": {"targetItemId": "m0"}},
+                {"removeChatItemByAuthorAction": {
+                    "externalChannelId": "UC9"}},
+            ],
+            "actionPanel": {"liveChatMessageInputRenderer": {
+                "sendButton": {"buttonRenderer": {"serviceEndpoint": {
+                    "sendLiveChatMessageEndpoint": {
+                        "params": "SEND2"}}}}}}}}}
+
+    def test_parse_live_chat(self):
+        result = yt_core.parse_live_chat(self._chat_data())
+        self.assertEqual([m["id"] for m in result["messages"]],
+                         ["m1", "m2"])
+        first = result["messages"][0]
+        self.assertEqual(first["author"], "@alice")
+        self.assertEqual(first["text"], "こんにちは:_wave:")
+        self.assertTrue(first["roles"]["moderator"])
+        self.assertTrue(first["roles"]["member"])
+        self.assertEqual(yt_core.chat_role_label(first["roles"]),
+                         "モデレーター・メンバー")
+        paid = result["messages"][1]
+        self.assertEqual(paid["kind"], "paid")
+        self.assertEqual(paid["amount"], "¥500")
+        self.assertTrue(paid["roles"]["owner"])
+        self.assertEqual(result["continuation"], "NEXT")
+        self.assertEqual(result["timeout_ms"], 10000)
+        self.assertEqual(result["send_params"], "SEND2")
+        self.assertEqual(result["removed_ids"], ["m0"])
+        self.assertEqual(result["removed_author_ids"], ["UC9"])
+
+    def test_parse_replay_offsets_and_continuations(self):
+        data = {"continuationContents": {"liveChatContinuation": {
+            "continuations": [
+                {"liveChatReplayContinuationData": {
+                    "continuation": "PAGE2"}},
+                {"playerSeekContinuationData": {
+                    "continuation": "SEEK"}}],
+            "actions": [
+                {"replayChatItemAction": {
+                    "videoOffsetTimeMsec": "65000",
+                    "actions": [{"addChatItemAction": {"item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "r1",
+                            "authorName": {"simpleText": "@carol"},
+                            "message": {"runs": [{"text": "リプレイ"}]},
+                        }}}}]}}]}}}
+        result = yt_core.parse_live_chat(data)
+        self.assertEqual(result["continuation"], "PAGE2")
+        self.assertEqual(result["seek_continuation"], "SEEK")
+        self.assertEqual(result["messages"][0]["offset"], 65.0)
+        due, rest = yt_core.replay_due_messages(
+            result["messages"] + [{"id": "x", "offset": 100.0}], 64.0)
+        self.assertEqual([m["id"] for m in due], ["r1"])
+        self.assertEqual([m["id"] for m in rest], ["x"])
+
+    def test_bodies_and_poll_delay(self):
+        body = yt_core.live_chat_poll_body("TOK")
+        self.assertEqual(body["continuation"], "TOK")
+        self.assertNotIn("currentPlayerState", body)
+        body = yt_core.live_chat_poll_body("TOK", 12345)
+        self.assertEqual(body["currentPlayerState"]["playerOffsetMs"],
+                         "12345")
+        send = yt_core.live_chat_send_body("P", "やあ", "123")
+        self.assertEqual(send["params"], "P")
+        self.assertEqual(send["clientMessageId"], "123")
+        self.assertEqual(
+            send["richMessage"]["textSegments"], [{"text": "やあ"}])
+        self.assertEqual(yt_core.chat_poll_delay_ms(10000), 10000)
+        self.assertEqual(yt_core.chat_poll_delay_ms(100), 1000)
+        self.assertEqual(yt_core.chat_poll_delay_ms(999999), 15000)
+        self.assertEqual(yt_core.chat_poll_delay_ms(None), 5000)
+
+    def test_send_state_and_slow_mode(self):
+        enabled, _ = yt_core.chat_send_state(True, "live", "P")
+        self.assertTrue(enabled)
+        enabled, reason = yt_core.chat_send_state(False, "live", "P")
+        self.assertFalse(enabled)
+        self.assertIn("ログイン", reason)
+        enabled, reason = yt_core.chat_send_state(True, "replay", "P")
+        self.assertFalse(enabled)
+        self.assertIn("リプレイ", reason)
+        enabled, reason = yt_core.chat_send_state(
+            True, "live", None, notice="メンバー限定です")
+        self.assertFalse(enabled)
+        self.assertEqual(reason, "メンバー限定です")
+        enabled, reason = yt_core.chat_send_state(
+            True, "live", "P", cooldown_remaining=3.2)
+        self.assertFalse(enabled)
+        self.assertIn("あと4秒", reason)
+        self.assertEqual(yt_core.slow_mode_seconds(
+            "低速モードが有効です（5秒に1回）"), 5)
+        self.assertIsNone(yt_core.slow_mode_seconds("メンバー限定です"))
+
+    def test_comments_result_carries_chat_entry(self):
+        result = yt_core.parse_comments(self._next_data(is_replay=True))
+        self.assertTrue(result["live_chat"]["is_replay"])
+        self.assertEqual(result["live_chat"]["continuation"], "FIRST")

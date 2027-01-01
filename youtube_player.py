@@ -4,8 +4,9 @@
 左に再生画面（libmpv埋め込み）、右にホーム／詳細／検索／マイページ。
 ログインは別プロセスの login_helper.py（pywebview/WebView2）で行い、
 Cookieを data/cookies.txt に保存してyt-dlpとInnerTubeの両方に使う。
-字幕一覧モード・SponsorBlock・通常コメント表示を実装済み。
-Musicモード・ライブチャットは段階3後半で実装予定。
+字幕一覧モード・SponsorBlock・通常コメント表示・ライブチャット
+（表示・投稿・チャットリプレイ）を実装済み。
+Musicモードは段階3後半で実装予定。
 
 起動（Windows）:
     py -m pip install -r requirements.txt
@@ -715,10 +716,42 @@ def fetch_comments(cookies, video_id, continuation=None):
     result = yt_core.parse_comments(data)
     if result["comments"] or not result["continuation"]:
         return result
+    entry = result.get("live_chat")
     data = innertube_post(
         "next", {"context": yt_core.innertube_context(),
                  "continuation": result["continuation"]}, cookies)
-    return yt_core.parse_comments(data)
+    result = yt_core.parse_comments(data)
+    if entry and not result.get("live_chat"):
+        result["live_chat"] = entry
+    return result
+
+
+def fetch_live_chat_entry(cookies, video_id):
+    """next応答からライブチャットの入口（continuation等）を取る。"""
+    data = innertube_post(
+        "next", {"context": yt_core.innertube_context(),
+                 "videoId": video_id}, cookies)
+    return yt_core.parse_live_chat_entry(data)
+
+
+def fetch_live_chat(cookies, continuation, replay=False,
+                    player_offset_ms=None):
+    """ライブチャット／チャットリプレイを1ページ取る。"""
+    endpoint = ("live_chat/get_live_chat_replay" if replay
+                else "live_chat/get_live_chat")
+    data = innertube_post(
+        endpoint,
+        yt_core.live_chat_poll_body(continuation, player_offset_ms),
+        cookies)
+    return yt_core.parse_live_chat(data)
+
+
+def send_live_chat(cookies, params, text):
+    """ライブチャットへ投稿する。送信できたメッセージを返す（無ければNone）。"""
+    data = innertube_post(
+        "live_chat/send_message",
+        yt_core.live_chat_send_body(params, text), cookies)
+    return yt_core.parse_live_chat_send_result(data)
 
 
 def report_playback(cookies, video_id):
@@ -1070,8 +1103,157 @@ class RightPanel(QWidget):
         self.home_shorts_mode = shorts
         self.host.load_home(shorts)
 
-    # ---- 詳細
+    # ---- 詳細（ライブ時は［詳細／チャット］切り替え付き）
     def _build_detail(self):
+        # 外側: 切り替えボタン（ライブ/アーカイブ時だけ表示）＋
+        # 詳細ページとチャットページのスタック
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(4)
+        switch = QHBoxLayout()
+        self.detail_page_btn = QPushButton("詳細")
+        self.chat_page_btn = QPushButton("チャット")
+        for btn in (self.detail_page_btn, self.chat_page_btn):
+            btn.setCheckable(True)
+            switch.addWidget(btn)
+        self.detail_page_btn.setChecked(True)
+        self.detail_page_btn.clicked.connect(
+            lambda: self.show_detail_page(False))
+        self.chat_page_btn.clicked.connect(
+            lambda: self.show_detail_page(True))
+        self.detail_switch_row = QWidget()
+        self.detail_switch_row.setLayout(switch)
+        self.detail_switch_row.setVisible(False)
+        outer_lay.addWidget(self.detail_switch_row)
+        self.detail_stack = QStackedWidget()
+        self.detail_stack.addWidget(self._build_detail_page())
+        self.detail_stack.addWidget(self._build_chat_page())
+        outer_lay.addWidget(self.detail_stack, 1)
+        self.detail_chat_mode = None  # None / "live" / "replay"
+        return outer
+
+    def _build_chat_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.chat_status = QLabel("")
+        self.chat_status.setWordWrap(True)
+        lay.addWidget(self.chat_status)
+        self.chat_list = QListWidget()
+        self.chat_list.setWordWrap(True)
+        self.chat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.chat_list.verticalScrollBar().valueChanged.connect(
+            self._on_chat_scrolled)
+        lay.addWidget(self.chat_list, 1)
+        self.chat_new_btn = QPushButton("新着メッセージ")
+        self.chat_new_btn.setVisible(False)
+        self.chat_new_btn.clicked.connect(self._chat_jump_to_bottom)
+        lay.addWidget(self.chat_new_btn)
+        self.chat_notice = QLabel("")
+        self.chat_notice.setWordWrap(True)
+        lay.addWidget(self.chat_notice)
+        row = QHBoxLayout()
+        self.chat_input = QLineEdit()
+        self.chat_input.setPlaceholderText("ライブチャットに投稿")
+        self.chat_input.returnPressed.connect(self.host.on_chat_send)
+        self.chat_send_btn = QPushButton("送信")
+        self.chat_send_btn.clicked.connect(self.host.on_chat_send)
+        row.addWidget(self.chat_input, 1)
+        row.addWidget(self.chat_send_btn)
+        lay.addLayout(row)
+        self._chat_follow = True
+        self._chat_programmatic_scroll = False
+        self._chat_unread = 0
+        return page
+
+    def set_detail_chat_mode(self, mode):
+        """mode: None（通常動画）/ "live" / "replay"。
+
+        ライブ中は詳細側に通常コメントを出さない。アーカイブと
+        通常動画では通常コメントを表示する。切り替えは詳細ページへ
+        戻してから行う（動画が変わったらまず詳細を見せる）。
+        """
+        self.detail_chat_mode = mode
+        self.detail_switch_row.setVisible(mode is not None)
+        self.chat_page_btn.setText(
+            "チャットリプレイ" if mode == "replay" else "チャット")
+        show_comments = mode != "live"
+        for widget in (self.comment_heading, self.comment_status,
+                       self.comment_list):
+            widget.setVisible(show_comments)
+        if not show_comments:
+            self.comment_more_btn.setVisible(False)
+        self.show_detail_page(False)
+
+    def show_detail_page(self, chat):
+        self.detail_page_btn.setChecked(not chat)
+        self.chat_page_btn.setChecked(chat)
+        self.detail_stack.setCurrentIndex(1 if chat else 0)
+        if chat:
+            self._chat_jump_to_bottom()
+
+    def _on_chat_scrolled(self, value):
+        if self._chat_programmatic_scroll:
+            return
+        bar = self.chat_list.verticalScrollBar()
+        self._chat_follow = value >= bar.maximum() - 4
+        if self._chat_follow:
+            self._chat_unread = 0
+            self.chat_new_btn.setVisible(False)
+
+    def _chat_jump_to_bottom(self):
+        self._chat_follow = True
+        self._chat_unread = 0
+        self.chat_new_btn.setVisible(False)
+        self._chat_programmatic_scroll = True
+        try:
+            self.chat_list.scrollToBottom()
+        finally:
+            self._chat_programmatic_scroll = False
+
+    def clear_chat(self):
+        self.chat_list.clear()
+        self._chat_follow = True
+        self._chat_unread = 0
+        self.chat_new_btn.setVisible(False)
+        self.chat_status.setText("")
+        self.chat_notice.setText("")
+
+    def append_chat_items(self, items):
+        """(表示テキスト, message_id, author_id) のリストを末尾へ足す。"""
+        if not items:
+            return
+        for text, message_id, author_id in items:
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, message_id)
+            item.setData(Qt.UserRole + 1, author_id)
+            self.chat_list.addItem(item)
+        # 長時間配信で際限なく増えないよう上限を付ける
+        while self.chat_list.count() > 500:
+            self.chat_list.takeItem(0)
+        if self._chat_follow:
+            self._chat_jump_to_bottom()
+        else:
+            self._chat_unread += len(items)
+            self.chat_new_btn.setText(
+                f"新着メッセージ（{self._chat_unread}件）")
+            self.chat_new_btn.setVisible(True)
+
+    def remove_chat_items(self, message_ids, author_ids):
+        if not message_ids and not author_ids:
+            return
+        ids = set(message_ids or [])
+        authors = set(author_ids or [])
+        for row in range(self.chat_list.count() - 1, -1, -1):
+            item = self.chat_list.item(row)
+            if item.data(Qt.UserRole) in ids or \
+                    (item.data(Qt.UserRole + 1)
+                     and item.data(Qt.UserRole + 1) in authors):
+                self.chat_list.takeItem(row)
+
+    def _build_detail_page(self):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         page = QWidget()
@@ -1123,7 +1305,8 @@ class RightPanel(QWidget):
         self.chapter_list.itemClicked.connect(self.host.on_chapter_clicked)
         lay.addWidget(self.chapter_list)
 
-        lay.addWidget(QLabel("コメント"))
+        self.comment_heading = QLabel("コメント")
+        lay.addWidget(self.comment_heading)
         self.comment_status = QLabel("（動画を選ぶとコメントが出ます）")
         self.comment_status.setWordWrap(True)
         lay.addWidget(self.comment_status)
@@ -1523,8 +1706,8 @@ class SettingsDialog(QDialog):
         lay.addWidget(QLabel(yt_core.APP_NAME))
         lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
         lay.addWidget(QLabel(
-            "段階3試作です。字幕一覧・SponsorBlock・コメント表示は\n"
-            "実装済み。Musicモードとライブチャットは後半で実装予定です。"))
+            "段階3試作です。字幕一覧・SponsorBlock・コメント表示・\n"
+            "ライブチャットは実装済み。Musicモードは後半で実装予定です。"))
         lay.addStretch(1)
         return page
 
@@ -1602,6 +1785,28 @@ class MainWindow(QMainWindow):
         self._sponsor_skipped = set()
         self._comment_continuation = None
         self._comment_video_id = None
+        # ライブチャット
+        self._chat_mode = None        # None / "live" / "replay"
+        self._chat_video_id = None
+        self._chat_generation = 0     # 動画切替で古い応答を捨てる
+        self._chat_continuation = None
+        self._chat_initial_continuation = None
+        self._chat_seek_continuation = None
+        self._chat_send_params = None
+        self._chat_notice = ""
+        self._chat_seen_ids = set()
+        self._chat_history = []       # 表示済み＋遅延待ち（offset付き）
+        self._chat_pending = []       # まだ表示時刻でない分
+        self._chat_poll_inflight = False
+        self._chat_replay_inflight = False
+        self._chat_replay_exhausted = False
+        self._chat_replay_retry_after = 0.0
+        self._chat_failures = 0
+        self._chat_cooldown_until = 0.0
+        self._chat_sending = False
+        self._chat_poll_timer = QTimer(self)
+        self._chat_poll_timer.setSingleShot(True)
+        self._chat_poll_timer.timeout.connect(self._poll_live_chat)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1908,6 +2113,7 @@ class MainWindow(QMainWindow):
         return text
 
     def _update_login_ui(self):
+        self._refresh_chat_input()
         self.panel.login_state.setText(self.login_summary_text())
         self.panel.login_btn.setText(
             "再ログイン" if self.login_expired else
@@ -1955,6 +2161,7 @@ class MainWindow(QMainWindow):
                 self.logged_in = yt_core.has_login_cookies(self.cookies)
                 self.login_expired = False
                 self._update_login_ui()
+                self._maybe_restart_chat_after_login()
                 self.status_label.setText("ログインしました。")
                 if self.logged_in:
                     self.panel.tabs.setCurrentIndex(0)
@@ -1982,6 +2189,7 @@ class MainWindow(QMainWindow):
                 self.logged_in = yt_core.has_login_cookies(self.cookies)
                 self.login_expired = False
                 self._update_login_ui()
+                self._maybe_restart_chat_after_login()
                 if self.logged_in and not was:
                     self.panel.tabs.setCurrentIndex(0)
                     self.refresh_account()
@@ -2160,6 +2368,8 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         self._save_position()
+        # 前の動画のチャット取得を止める（新しい動画の判定は取得後）
+        self._reset_chat(entry.get("id"), None)
         # 待機中に別の動画を開いたら古いタイマーに再生させない
         self._play_token += 1
         token = self._play_token
@@ -2414,6 +2624,8 @@ class MainWindow(QMainWindow):
             target_pos = float(target_pos)
         except (TypeError, ValueError):
             return
+        # ライブチャット／リプレイも再生位置へ追従させる
+        self._on_chat_seek(target_pos)
         if self._sabr_active and self._sabr_restarting:
             # 張り替え中のシークを古い中継へ投げても効かないため、
             # 最新の希望位置だけ覚えて完了後に再判定する
@@ -2770,15 +2982,21 @@ class MainWindow(QMainWindow):
         self._refresh_history()
         self._setup_subtitles(info)
         self._load_sponsor_segments()
-        if info.get("is_live"):
+        # ライブチャット: ライブはチャット取得を開始し通常コメントは
+        # 出さない。アーカイブは通常コメント＋チャットリプレイ。
+        # 判定が付かない動画は、コメント取得のnext応答にチャット入口が
+        # あれば後からリプレイとして有効化する（_load_comments側）。
+        chat_mode = yt_core.chat_mode_from_info(info)
+        self._reset_chat(info.get("id"), chat_mode)
+        if chat_mode == "live":
             self._comment_video_id = info.get("id")
             self.panel.comment_list.clear()
             self.panel.comment_more_btn.setVisible(False)
-            self.panel.comment_status.setText(
-                "ライブ配信中は通常コメントではなくライブチャットです"
-                "（段階3後半で実装予定）。")
+            self._start_live_chat(info.get("id"))
         else:
             self._load_comments(info.get("id"))
+            if chat_mode == "replay":
+                self._start_live_chat(info.get("id"))
         # Premium形式が見えたらPremium確定として記録する
         if self.logged_in and any(
                 yt_core.is_premium_format(f)
@@ -2979,6 +3197,15 @@ class MainWindow(QMainWindow):
             self.panel.comment_more_btn.setVisible(
                 bool(self._comment_continuation))
             self.panel.comment_more_btn.setEnabled(True)
+            # yt-dlp情報でアーカイブ判定が付かなかった動画でも、
+            # next応答にチャット入口があればリプレイを有効化する
+            entry = result.get("live_chat")
+            if entry and self._chat_mode is None \
+                    and self._chat_video_id == video_id:
+                self._chat_mode = "replay" if entry.get("is_replay") \
+                    else "live"
+                self.panel.set_detail_chat_mode(self._chat_mode)
+                self._begin_chat_with_entry(entry)
 
         def failed(msg):
             if self._comment_video_id != video_id:
@@ -3015,6 +3242,379 @@ class MainWindow(QMainWindow):
         if self._comment_video_id and self._comment_continuation:
             self._load_comments(self._comment_video_id,
                                 self._comment_continuation, append=True)
+
+    # ---- ライブチャット
+    def _reset_chat(self, video_id, mode):
+        self._chat_generation += 1
+        self._chat_poll_timer.stop()
+        self._chat_mode = mode
+        self._chat_video_id = video_id
+        self._chat_continuation = None
+        self._chat_initial_continuation = None
+        self._chat_seek_continuation = None
+        self._chat_send_params = None
+        self._chat_notice = ""
+        self._chat_seen_ids = set()
+        self._chat_history = []
+        self._chat_pending = []
+        self._chat_poll_inflight = False
+        self._chat_replay_inflight = False
+        self._chat_replay_exhausted = False
+        self._chat_replay_retry_after = 0.0
+        self._chat_failures = 0
+        self._chat_cooldown_until = 0.0
+        self._chat_sending = False
+        self.panel.clear_chat()
+        self.panel.chat_input.clear()
+        self.panel.set_detail_chat_mode(mode)
+        self._refresh_chat_input()
+
+    def _start_live_chat(self, video_id):
+        """next応答からチャット入口を取り、ポーリング／リプレイを開始する。"""
+        if not video_id:
+            return
+        generation = self._chat_generation
+        cookies = dict(self.cookies) if self.logged_in else {}
+        self.panel.chat_status.setText("チャットを取得中…")
+
+        def done(entry):
+            if generation != self._chat_generation:
+                return
+            if not entry:
+                self.panel.chat_status.setText(
+                    "この配信ではチャットが使えません"
+                    "（無効化されている可能性があります）。")
+                self._refresh_chat_input()
+                return
+            # 入口側の判定を優先する（ライブ終了直後等）
+            mode = "replay" if entry.get("is_replay") else "live"
+            if mode != self._chat_mode:
+                self._chat_mode = mode
+                self.panel.set_detail_chat_mode(mode)
+                if mode == "replay" and \
+                        self._comment_video_id == video_id and \
+                        self.panel.comment_list.count() == 0:
+                    self._load_comments(video_id)
+            self._begin_chat_with_entry(entry)
+
+        def failed(msg):
+            if generation != self._chat_generation:
+                return
+            self.panel.chat_status.setText(
+                f"チャットを取得できませんでした: {msg}")
+            self._refresh_chat_input()
+
+        self.run_worker(
+            lambda: fetch_live_chat_entry(cookies, video_id),
+            done, failed)
+
+    def _begin_chat_with_entry(self, entry):
+        self._chat_initial_continuation = entry.get("continuation")
+        self._chat_continuation = entry.get("continuation")
+        self._chat_send_params = entry.get("send_params")
+        self._chat_notice = entry.get("notice") or ""
+        self._refresh_chat_input()
+        if self._chat_mode == "replay":
+            # 続きから再生の位置がまだmpvへ反映されていない場合がある
+            self._fetch_replay_page(
+                max(self._position(), self.pending_seek or 0.0))
+        else:
+            self._poll_live_chat()
+
+    def _schedule_chat_poll(self, delay_ms):
+        if self._chat_mode != "live" or self._closing:
+            return
+        generation = self._chat_generation
+        self._chat_poll_timer.stop()
+        self._chat_poll_timer.timeout.disconnect()
+        self._chat_poll_timer.timeout.connect(
+            lambda: self._poll_live_chat(generation))
+        self._chat_poll_timer.start(max(0, int(delay_ms)))
+
+    def _poll_live_chat(self, generation=None):
+        if generation is None:
+            generation = self._chat_generation
+        if generation != self._chat_generation \
+                or self._chat_mode != "live" \
+                or not self._chat_continuation \
+                or self._chat_poll_inflight or self._closing:
+            return
+        self._chat_poll_inflight = True
+        continuation = self._chat_continuation
+        cookies = dict(self.cookies) if self.logged_in else {}
+
+        def done(result):
+            self._chat_poll_inflight = False
+            if generation != self._chat_generation:
+                return
+            self._chat_failures = 0
+            self._apply_chat_result(result, live=True)
+            if result.get("continuation"):
+                self._chat_continuation = result["continuation"]
+                self._schedule_chat_poll(
+                    yt_core.chat_poll_delay_ms(result.get("timeout_ms")))
+            else:
+                self.panel.chat_status.setText(
+                    "チャットは終了しました。")
+                self._refresh_chat_input()
+
+        def failed(msg):
+            self._chat_poll_inflight = False
+            if generation != self._chat_generation:
+                return
+            self._chat_failures += 1
+            self.panel.chat_status.setText(
+                f"チャット取得に失敗しました（再試行します）: {msg}")
+            # 連続失敗時は間隔を伸ばす（上限60秒）
+            delay = min(60000, 5000 * (2 ** min(self._chat_failures, 4)))
+            self._schedule_chat_poll(delay)
+
+        self.run_worker(
+            lambda: fetch_live_chat(cookies, continuation),
+            done, failed)
+
+    def _fetch_replay_page(self, position, seek=False):
+        """チャットリプレイを1ページ取る。seek時は位置指定で取り直す。"""
+        if self._chat_mode != "replay" or self._chat_replay_inflight \
+                or self._closing \
+                or time.monotonic() < self._chat_replay_retry_after:
+            return
+        if seek:
+            continuation = (self._chat_seek_continuation
+                            or self._chat_initial_continuation)
+            self._chat_replay_exhausted = False
+        else:
+            continuation = self._chat_continuation
+        if not continuation or self._chat_replay_exhausted:
+            return
+        generation = self._chat_generation
+        self._chat_replay_inflight = True
+        cookies = dict(self.cookies) if self.logged_in else {}
+        offset_ms = int(max(0.0, position) * 1000)
+
+        def done(result):
+            self._chat_replay_inflight = False
+            if generation != self._chat_generation:
+                return
+            if result.get("seek_continuation"):
+                self._chat_seek_continuation = \
+                    result["seek_continuation"]
+            if result.get("continuation"):
+                self._chat_continuation = result["continuation"]
+            else:
+                self._chat_replay_exhausted = True
+            self._apply_chat_result(result, live=False)
+            self._release_pending_chat(self._position())
+
+        def failed(msg):
+            self._chat_replay_inflight = False
+            if generation != self._chat_generation:
+                return
+            # 失敗直後にtickから叩き続けないよう間隔を空ける
+            self._chat_replay_retry_after = time.monotonic() + 15.0
+            self.panel.chat_status.setText(
+                f"チャットリプレイを取得できませんでした: {msg}")
+
+        self.run_worker(
+            lambda: fetch_live_chat(
+                cookies, continuation, replay=True,
+                player_offset_ms=offset_ms),
+            done, failed)
+
+    def _apply_chat_result(self, result, live):
+        if result.get("send_params"):
+            self._chat_send_params = result["send_params"]
+        if result.get("notice"):
+            self._chat_notice = result["notice"]
+        self.panel.remove_chat_items(
+            result.get("removed_ids"), result.get("removed_author_ids"))
+        if result.get("removed_ids") or result.get("removed_author_ids"):
+            removed = set(result.get("removed_ids") or [])
+            authors = set(result.get("removed_author_ids") or [])
+            self._chat_history = [
+                m for m in self._chat_history
+                if m.get("id") not in removed
+                and m.get("author_id") not in authors]
+            self._chat_pending = [
+                m for m in self._chat_pending
+                if m.get("id") not in removed
+                and m.get("author_id") not in authors]
+        new_messages = []
+        for message in result.get("messages") or []:
+            message_id = message.get("id")
+            if message_id and message_id in self._chat_seen_ids:
+                continue
+            if message_id:
+                self._chat_seen_ids.add(message_id)
+            if live and message.get("offset") is None:
+                # DVR巻き戻し追従用に、受信時点のライブ端を
+                # そのメッセージの配信内時刻として覚える
+                message = dict(message)
+                message["offset"] = max(
+                    self._duration(), self._position())
+            new_messages.append(message)
+        self._chat_history.extend(new_messages)
+        # 長時間配信でも際限なく持たない
+        if len(self._chat_history) > 2000:
+            self._chat_history = self._chat_history[-2000:]
+        self._chat_pending.extend(new_messages)
+        if self._chat_mode == "live":
+            self.panel.chat_status.setText("ライブチャット")
+        else:
+            self.panel.chat_status.setText("チャットリプレイ")
+        self._refresh_chat_input()
+        self._release_pending_chat(self._position())
+
+    def _release_pending_chat(self, position):
+        """再生位置までに表示すべきチャットを出す（DVR/リプレイ追従）。"""
+        if not self._chat_pending:
+            return
+        due, rest = yt_core.replay_due_messages(
+            self._chat_pending, position,
+            ahead=5.0 if self._chat_mode == "live" else 2.0)
+        self._chat_pending = rest
+        if due:
+            self.panel.append_chat_items(
+                [self._chat_item(message) for message in due])
+
+    def _rebuild_chat_at(self, position):
+        """シーク後に、保持している履歴からその位置までの表示へ戻す。"""
+        self.panel.clear_chat()
+        self._chat_pending = [
+            m for m in self._chat_history
+            if m.get("offset") is not None and m["offset"] > position + 2.0]
+        shown = [m for m in self._chat_history
+                 if m.get("offset") is None
+                 or m["offset"] <= position + 2.0]
+        self.panel.append_chat_items(
+            [self._chat_item(m) for m in shown[-500:]])
+        self.panel.chat_status.setText(
+            "ライブチャット" if self._chat_mode == "live"
+            else "チャットリプレイ")
+        self._refresh_chat_input()
+
+    @staticmethod
+    def _chat_item(message):
+        head = message.get("author") or "（名前なし）"
+        role = yt_core.chat_role_label(message.get("roles"))
+        if role:
+            head += f"（{role}）"
+        if message.get("amount"):
+            head += f" [{message['amount']}]"
+        text = message.get("text") or ""
+        if message.get("kind") == "membership" and not text:
+            text = "メンバーになりました"
+        return (f"{head}: {text}", message.get("id") or "",
+                message.get("author_id") or "")
+
+    def _chat_tick(self, position):
+        """on_tickから呼ばれるチャットの追従処理（軽い処理だけ）。"""
+        if self._chat_mode is None or self._closing:
+            return
+        self._release_pending_chat(position)
+        if self._chat_mode == "replay" \
+                and not self._chat_replay_exhausted \
+                and not self._chat_replay_inflight:
+            # 先の分が30秒分を切ったら次ページを先読みする
+            ahead = [m["offset"] for m in self._chat_pending
+                     if m.get("offset") is not None]
+            if not ahead or max(ahead) < position + 30.0:
+                self._fetch_replay_page(position)
+        if self._chat_cooldown_until:
+            self._refresh_chat_input()
+
+    def _on_chat_seek(self, target_pos):
+        """明示シーク時のチャット追従。"""
+        if self._chat_mode is None:
+            return
+        if self._chat_mode == "replay":
+            known = [m["offset"] for m in self._chat_history
+                     if m.get("offset") is not None]
+            if known and min(known) - 5.0 <= target_pos <= max(known):
+                self._rebuild_chat_at(target_pos)
+            else:
+                # 保持範囲外は位置指定で取り直す
+                self._chat_history = []
+                self._chat_pending = []
+                self._chat_seen_ids = set()
+                self.panel.clear_chat()
+                self._fetch_replay_page(target_pos, seek=True)
+        else:
+            # ライブDVR: 保持している履歴の範囲なら表示を戻す。
+            # ライブ端へ戻る場合は遅延待ちを全部出す。
+            self._rebuild_chat_at(target_pos)
+
+    def _maybe_restart_chat_after_login(self):
+        """未ログインで始めたライブチャットは、ログイン後に取り直す。
+
+        投稿用paramsはログイン済み応答にしか含まれないため。
+        既に表示した分はIDで重複排除される。
+        """
+        if self.logged_in and self._chat_mode == "live" \
+                and self._chat_video_id \
+                and not self._chat_send_params:
+            self._start_live_chat(self._chat_video_id)
+
+    def _refresh_chat_input(self):
+        if not hasattr(self, "panel"):
+            return
+        remaining = max(0.0, self._chat_cooldown_until - time.monotonic())
+        if remaining <= 0:
+            self._chat_cooldown_until = 0.0
+        enabled, reason = yt_core.chat_send_state(
+            self.logged_in, self._chat_mode, self._chat_send_params,
+            notice=self._chat_notice, cooldown_remaining=remaining,
+            sending=self._chat_sending)
+        self.panel.chat_input.setEnabled(enabled)
+        self.panel.chat_send_btn.setEnabled(enabled)
+        self.panel.chat_notice.setText(reason)
+        self.panel.chat_notice.setVisible(bool(reason))
+
+    def on_chat_send(self):
+        text = self.panel.chat_input.text().strip()
+        if not text or self._chat_sending:
+            return
+        if not self.logged_in:
+            self.require_login("ライブチャットへの投稿")
+            return
+        if self._chat_mode != "live" or not self._chat_send_params:
+            self._refresh_chat_input()
+            return
+        generation = self._chat_generation
+        params = self._chat_send_params
+        cookies = dict(self.cookies)
+        self._chat_sending = True
+        self._refresh_chat_input()
+
+        def done(message):
+            self._chat_sending = False
+            if generation != self._chat_generation:
+                return
+            self.panel.chat_input.clear()
+            slow = yt_core.slow_mode_seconds(self._chat_notice)
+            if slow:
+                self._chat_cooldown_until = time.monotonic() + slow
+            if message:
+                # 自分の投稿はDVR巻き戻し中でもすぐ見せる
+                message = dict(message)
+                message["offset"] = self._position()
+                self._apply_chat_result(
+                    {"messages": [message]}, live=True)
+            self._refresh_chat_input()
+
+        def failed(msg):
+            self._chat_sending = False
+            if generation != self._chat_generation:
+                return
+            self._refresh_chat_input()
+            QMessageBox.warning(
+                self, "ライブチャット",
+                f"投稿に失敗しました。\n{msg}\n\n"
+                "低速モードやメンバー／登録者限定などの制限の"
+                "可能性があります。")
+
+        self.run_worker(
+            lambda: send_live_chat(cookies, params, text), done, failed)
 
     def toggle_pause(self):
         if self.player is None or self._waiting_playback:
@@ -3141,6 +3741,7 @@ class MainWindow(QMainWindow):
                 self.player.seek(self.pending_seek, reference="absolute")
             except Exception:  # noqa: BLE001  # core shutdown 後等
                 return
+            self._on_chat_seek(self.pending_seek)
             self.pending_seek = 0.0
         # 音声URLが403等で開けないと、無音のまま進んだり同じ場所で
         # 止まったりする。コーデック未取得、または再生位置が6秒以上
@@ -3222,6 +3823,7 @@ class MainWindow(QMainWindow):
             return
         if not paused:
             self._check_sponsor_skip(pos)
+        self._chat_tick(pos)
         if self.cc_on and self.cues:
             self.subtitle_label.setText(yt_core.cue_at(self.cues, pos))
         if self.panel.subtitle_list_mode and self.cues:
@@ -3804,6 +4406,10 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "timer", None)
         if timer is not None:
             timer.stop()
+        chat_timer = getattr(self, "_chat_poll_timer", None)
+        if chat_timer is not None:
+            chat_timer.stop()
+        self._chat_generation += 1
         self._play_token += 1
         self._waiting_playback = False
         self._save_position()

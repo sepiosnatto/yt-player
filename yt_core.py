@@ -2586,5 +2586,412 @@ def parse_comments(data):
                 walk(value)
 
     walk(data)
+    # アーカイブ判定用に、同じnext応答内のチャット入口も返す
+    # （追加リクエストなしでチャットリプレイの有無が分かる）
     return {"comments": comments,
-            "continuation": _comment_continuation_token(data)}
+            "continuation": _comment_continuation_token(data),
+            "live_chat": parse_live_chat_entry(data)}
+
+
+# ---------------------------------------------------------------- ライブチャット
+
+# continuationを包むキーの種類。ライブは invalidation/timed/reload、
+# リプレイは liveChatReplay / playerSeek が来る。
+_CHAT_CONTINUATION_KEYS = (
+    "invalidationContinuationData",
+    "timedContinuationData",
+    "reloadContinuationData",
+    "liveChatReplayContinuationData",
+    "playerSeekContinuationData",
+)
+
+
+def chat_mode_from_info(info):
+    """yt-dlp infoからチャット種別を判定する: "live" / "replay" / None。
+
+    アーカイブ判定は live_status / was_live に頼る。取れていない場合は
+    next応答の liveChatRenderer.isReplay 側で拾う（parse_live_chat_entry）。
+    """
+    info = info or {}
+    status = str(info.get("live_status") or "")
+    if info.get("is_live") or status in ("is_live", "is_upcoming"):
+        return "live"
+    if info.get("was_live") or status in ("was_live", "post_live"):
+        return "replay"
+    return None
+
+
+def _chat_runs_text(node):
+    """チャット本文のrunsを文字列にする。カスタム絵文字はショートカット表記。"""
+    if not isinstance(node, dict):
+        return ""
+    if node.get("simpleText"):
+        return node["simpleText"]
+    parts = []
+    for run in node.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        if run.get("text"):
+            parts.append(run["text"])
+            continue
+        emoji = run.get("emoji") or {}
+        shortcuts = emoji.get("shortcuts") or []
+        if shortcuts:
+            parts.append(str(shortcuts[0]))
+        elif emoji.get("emojiId"):
+            parts.append(str(emoji["emojiId"]))
+    return "".join(parts)
+
+
+def _chat_author_roles(renderer):
+    """authorBadgesから配信者/モデレーター/メンバー/認証済みを判定する。
+
+    メンバーバッジは icon ではなく customThumbnail を持つ形で来る。
+    """
+    roles = {"owner": False, "moderator": False,
+             "member": False, "verified": False}
+    for entry in renderer.get("authorBadges") or []:
+        badge = (entry or {}).get("liveChatAuthorBadgeRenderer") or {}
+        icon = ((badge.get("icon") or {}).get("iconType") or "").upper()
+        if icon == "OWNER":
+            roles["owner"] = True
+        elif icon == "MODERATOR":
+            roles["moderator"] = True
+        elif icon == "VERIFIED":
+            roles["verified"] = True
+        if badge.get("customThumbnail"):
+            roles["member"] = True
+    return roles
+
+
+def _chat_message_from_item(item, offset_ms=None):
+    """addChatItemAction の item を表示用メッセージ辞書にする。無ければNone。
+
+    Super Chat等の有料系も「表示」はする（投稿機能は入れない）。
+    """
+    if not isinstance(item, dict):
+        return None
+    kind = None
+    renderer = None
+    for key, name in (
+            ("liveChatTextMessageRenderer", "text"),
+            ("liveChatPaidMessageRenderer", "paid"),
+            ("liveChatPaidStickerRenderer", "paid_sticker"),
+            ("liveChatMembershipItemRenderer", "membership")):
+        if isinstance(item.get(key), dict):
+            kind, renderer = name, item[key]
+            break
+    if renderer is None:
+        return None
+    text = _chat_runs_text(renderer.get("message"))
+    if kind == "membership" and not text:
+        text = _chat_runs_text(renderer.get("headerSubtext")) or \
+            _chat_runs_text(renderer.get("headerPrimaryText"))
+    amount = _runs_text(renderer.get("purchaseAmountText"))
+    if not text and not amount and kind != "membership":
+        return None
+    offset = None
+    if offset_ms is not None:
+        try:
+            offset = float(offset_ms) / 1000.0
+        except (TypeError, ValueError):
+            offset = None
+    return {
+        "id": str(renderer.get("id") or ""),
+        "author": _runs_text(renderer.get("authorName")),
+        "author_id": str(renderer.get("authorExternalChannelId") or ""),
+        "text": text,
+        "kind": kind,
+        "amount": amount,
+        "roles": _chat_author_roles(renderer),
+        "timestamp_text": _runs_text(renderer.get("timestampText")),
+        "offset": offset,
+    }
+
+
+def _chat_continuation_of(continuations):
+    """continuations配列から (token, timeout_ms, 種類) を取り出す。
+
+    リプレイでは liveChatReplay（逐次ページング）と playerSeek
+    （位置指定シーク用）の両方が来ることがあるため、逐次用を優先し、
+    seek用は parse 側で別に拾う。
+    """
+    found = {}
+    for entry in continuations or []:
+        if not isinstance(entry, dict):
+            continue
+        for key in _CHAT_CONTINUATION_KEYS:
+            data = entry.get(key)
+            if isinstance(data, dict) and data.get("continuation"):
+                found.setdefault(key, data)
+    for key in _CHAT_CONTINUATION_KEYS:
+        if key == "playerSeekContinuationData":
+            continue
+        data = found.get(key)
+        if data:
+            timeout = data.get("timeoutMs")
+            try:
+                timeout = int(timeout) if timeout is not None else None
+            except (TypeError, ValueError):
+                timeout = None
+            return data["continuation"], timeout, key
+    return None, None, None
+
+
+def _chat_seek_continuation_of(continuations):
+    for entry in continuations or []:
+        if isinstance(entry, dict):
+            data = entry.get("playerSeekContinuationData")
+            if isinstance(data, dict) and data.get("continuation"):
+                return data["continuation"]
+    return None
+
+
+def _find_first_dict(node, key):
+    """入れ子の中から最初に見つかった node[key]（dict）を返す。"""
+    if isinstance(node, dict):
+        value = node.get(key)
+        if isinstance(value, dict):
+            return value
+        for v in node.values():
+            found = _find_first_dict(v, key)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = _find_first_dict(v, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _chat_send_params(data):
+    """投稿用params（sendLiveChatMessageEndpoint.params）を探す。
+
+    ログイン済みで投稿可能な場合だけ応答に含まれる。
+    """
+    endpoint = _find_first_dict(data, "sendLiveChatMessageEndpoint")
+    if endpoint and endpoint.get("params"):
+        return endpoint["params"]
+    return None
+
+
+def _chat_notice_text(data):
+    """制限・低速モード等の案内文を拾う（取れた範囲で）。
+
+    制限参加（メンバー/登録者限定等）のrendererと、バナーの見出しを
+    対象にする。形が変わって取れなければ空文字（投稿可否自体は
+    send paramsの有無で判定する）。
+    """
+    restricted = _find_first_dict(
+        data, "liveChatRestrictedParticipationRenderer")
+    if restricted:
+        text = _chat_runs_text(restricted.get("message")) or \
+            _runs_text(restricted.get("message"))
+        if text:
+            return text
+    banner = _find_first_dict(data, "liveChatBannerRenderer")
+    if banner:
+        header = _find_first_dict(banner, "liveChatBannerHeaderRenderer")
+        if header:
+            text = _chat_runs_text(header.get("text")) or \
+                _runs_text(header.get("text"))
+            # バナーは固定メッセージ等にも使われるため、制限・低速モードに
+            # 関する文言のときだけ案内として扱う
+            keywords = ("低速", "slow", "制限", "restrict", "メンバー",
+                        "member", "登録者", "subscriber")
+            if text and any(k in text.lower() for k in keywords):
+                return text
+    return ""
+
+
+def parse_live_chat_entry(data):
+    """next応答からライブチャットの入口を取り出す。無ければNone。
+
+    戻り値: {"continuation", "is_replay", "send_params", "notice"}
+    """
+    renderer = _find_first_dict(data, "liveChatRenderer")
+    if not renderer:
+        return None
+    token, _timeout, _kind = _chat_continuation_of(
+        renderer.get("continuations"))
+    if not token:
+        return None
+    return {
+        "continuation": token,
+        "is_replay": bool(renderer.get("isReplay")),
+        "send_params": _chat_send_params(renderer),
+        "notice": _chat_notice_text(renderer),
+    }
+
+
+def parse_live_chat(data):
+    """get_live_chat / get_live_chat_replay 応答をパースする。
+
+    戻り値: {"messages", "continuation", "seek_continuation",
+             "timeout_ms", "send_params", "notice",
+             "removed_ids", "removed_author_ids"}
+    """
+    result = {
+        "messages": [], "continuation": None, "seek_continuation": None,
+        "timeout_ms": None, "send_params": _chat_send_params(data),
+        "notice": _chat_notice_text(data),
+        "removed_ids": [], "removed_author_ids": [],
+    }
+    continuation = None
+    try:
+        continuation = data["continuationContents"]["liveChatContinuation"]
+    except (KeyError, TypeError):
+        continuation = _find_first_dict(data, "liveChatContinuation")
+    if not isinstance(continuation, dict):
+        return result
+    token, timeout, _kind = _chat_continuation_of(
+        continuation.get("continuations"))
+    result["continuation"] = token
+    result["timeout_ms"] = timeout
+    result["seek_continuation"] = _chat_seek_continuation_of(
+        continuation.get("continuations"))
+
+    def handle_action(action, offset_ms=None):
+        if not isinstance(action, dict):
+            return
+        add = action.get("addChatItemAction")
+        if isinstance(add, dict):
+            message = _chat_message_from_item(add.get("item"), offset_ms)
+            if message:
+                result["messages"].append(message)
+            return
+        remove = action.get("removeChatItemAction")
+        if isinstance(remove, dict) and remove.get("targetItemId"):
+            result["removed_ids"].append(str(remove["targetItemId"]))
+            return
+        remove_author = action.get("removeChatItemByAuthorAction")
+        if isinstance(remove_author, dict) and \
+                remove_author.get("externalChannelId"):
+            result["removed_author_ids"].append(
+                str(remove_author["externalChannelId"]))
+
+    for action in continuation.get("actions") or []:
+        if isinstance(action, dict) and \
+                isinstance(action.get("replayChatItemAction"), dict):
+            replay = action["replayChatItemAction"]
+            for inner in replay.get("actions") or []:
+                handle_action(inner, replay.get("videoOffsetTimeMsec"))
+        else:
+            handle_action(action)
+    return result
+
+
+def live_chat_poll_body(continuation, player_offset_ms=None):
+    """get_live_chat / get_live_chat_replay のリクエストボディ。
+
+    リプレイで位置指定するときだけ currentPlayerState を付ける。
+    """
+    body = {"context": innertube_context(), "continuation": continuation}
+    if player_offset_ms is not None:
+        body["currentPlayerState"] = {
+            "playerOffsetMs": str(max(0, int(player_offset_ms)))}
+    return body
+
+
+def live_chat_send_body(params, text, client_message_id=None):
+    """live_chat/send_message のリクエストボディ。"""
+    if client_message_id is None:
+        client_message_id = str(time.time_ns())
+    return {
+        "context": innertube_context(),
+        "params": params,
+        "clientMessageId": str(client_message_id),
+        "richMessage": {"textSegments": [{"text": text}]},
+    }
+
+
+def parse_live_chat_send_result(data):
+    """send_message応答から送信できたメッセージを取り出す（無ければNone）。"""
+    parsed = parse_live_chat(data)
+    if parsed["messages"]:
+        return parsed["messages"][0]
+    # actionsがcontinuationContentsの外に来る形にも対応する
+    actions = (data or {}).get("actions") if isinstance(data, dict) else None
+    for action in actions or []:
+        add = (action or {}).get("addChatItemAction") or {}
+        message = _chat_message_from_item(add.get("item"))
+        if message:
+            return message
+    return None
+
+
+def chat_poll_delay_ms(timeout_ms):
+    """サーバー指定のポーリング間隔を尊重しつつ上下限で丸める。"""
+    try:
+        delay = int(timeout_ms)
+    except (TypeError, ValueError):
+        delay = 5000
+    return max(1000, min(15000, delay))
+
+
+_SLOW_MODE_SECONDS_RE = re.compile(
+    r"(\d+)\s*(?:秒|seconds?|secs?)", re.IGNORECASE)
+
+
+def slow_mode_seconds(notice):
+    """案内文から低速モードの間隔（秒）を拾う。無ければNone。"""
+    text = notice or ""
+    if "低速" not in text and "slow" not in text.lower():
+        return None
+    match = _SLOW_MODE_SECONDS_RE.search(text)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def chat_send_state(logged_in, mode, send_params, notice="",
+                    cooldown_remaining=0.0, sending=False):
+    """投稿欄の有効/無効と理由を決める。戻り値: (enabled, reason)"""
+    if mode == "replay":
+        return False, "チャットリプレイでは投稿できません。"
+    if mode != "live":
+        return False, ""
+    if not logged_in:
+        return False, "投稿するにはログイン連携が必要です。"
+    if sending:
+        return False, "送信中…"
+    if cooldown_remaining and cooldown_remaining > 0:
+        return False, (f"低速モードのため、あと"
+                       f"{math.ceil(cooldown_remaining)}秒待ってください。")
+    if not send_params:
+        if notice:
+            return False, notice
+        return False, ("この配信では投稿できません"
+                       "（メンバー／登録者限定などの可能性があります）。")
+    return True, notice or ""
+
+
+def replay_due_messages(buffer, position, ahead=2.0):
+    """リプレイのバッファから再生位置までに表示すべき分を切り出す。
+
+    buffer: offset（秒）付きメッセージのリスト。
+    戻り値: (表示する分, 残り)。offset不明のものはすぐ表示する。
+    """
+    due, rest = [], []
+    for message in buffer or []:
+        offset = message.get("offset")
+        if offset is None or offset <= position + ahead:
+            due.append(message)
+        else:
+            rest.append(message)
+    due.sort(key=lambda m: (m.get("offset") is None, m.get("offset") or 0))
+    return due, rest
+
+
+def chat_role_label(roles):
+    """役割の短い表示（配信者/モデレーター/メンバー）。無ければ空。"""
+    roles = roles or {}
+    labels = []
+    if roles.get("owner"):
+        labels.append("配信者")
+    if roles.get("moderator"):
+        labels.append("モデレーター")
+    if roles.get("member"):
+        labels.append("メンバー")
+    return "・".join(labels)
