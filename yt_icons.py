@@ -26,7 +26,7 @@ ACCENT_COLORS = {"dark": "#7FA8E8", "light": "#1A66CC"}
 
 ICON_NAMES = ("play", "pause", "repeat", "repeat_one", "contplay",
               "back10", "forward10", "url_play", "prev", "next",
-              "fullscreen", "shuffle", "volume", "settings")
+              "fullscreen", "shuffle", "volume", "settings", "search")
 
 
 def icon_color(theme: str, accent: bool = False) -> str:
@@ -249,6 +249,11 @@ def _draw_glyph(p: QPainter, name: str, color: str):
             # 反時計回り: 上（134°）から左→下→右と回り、上（88°）で矢じり
             p.drawArc(rect, 134 * 16, 314 * 16)
             _curved_arrow_head(p, cx, cy, r, 88.0, +1, qc, width=4.0, length=3.5)
+
+    elif name == "search":
+        # 虫眼鏡（常設検索バー用）
+        p.drawEllipse(QRectF(4.2, 4.2, 12.6, 12.6))
+        p.drawLine(QPointF(15.2, 15.2), QPointF(20.4, 20.4))
 
     elif name == "url_play":
         # 動画下の再生/一時停止（裸の三角）と区別できるよう、枠付きの再生

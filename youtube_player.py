@@ -1331,6 +1331,33 @@ class RightPanel(QWidget):
         top.addWidget(self.vol_slider)
         layout.addLayout(top)
 
+        # 常設検索バー（nico-player式にタブ群の上へ置く）。
+        # どのタブからでも検索でき、動画モードでは通常検索、
+        # MusicモードではMusic検索になる。URL欄と同じ角丸枠＋
+        # アイコンボタン形で、入力内容はモードごとに保持する。
+        # 字幕一覧モードでもこの行は残る（検索したら字幕一覧を
+        # 閉じて検索タブへ移る）。分離中もパネルごと付いてくる。
+        self._search_queries = {"video": "", "music": ""}
+        self.search_bar = QFrame()
+        self.search_bar.setObjectName("searchBar")
+        self.search_bar.setFixedHeight(30)
+        search_lay = QHBoxLayout(self.search_bar)
+        search_lay.setContentsMargins(2, 2, 2, 2)
+        search_lay.setSpacing(2)
+        self.panel_search_input = QLineEdit()
+        self.panel_search_input.setMinimumWidth(80)
+        self.panel_search_input.returnPressed.connect(
+            host.on_panel_search)
+        self.panel_search_btn = QPushButton()
+        self.panel_search_btn.setFixedSize(26, 26)
+        self.panel_search_btn.setIconSize(QSize(18, 18))
+        self.panel_search_btn.setCursor(Qt.PointingHandCursor)
+        self.panel_search_btn.clicked.connect(host.on_panel_search)
+        search_lay.addWidget(self.panel_search_input, 1)
+        search_lay.addWidget(self.panel_search_btn, 0)
+        layout.addWidget(self.search_bar)
+        self._apply_search_bar_route(music_mode=False)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_home(), "ホーム")
         self.tabs.addTab(self._build_detail(), "詳細")
@@ -1415,8 +1442,23 @@ class RightPanel(QWidget):
         self.subtitle_list_mode = False
         self.stack.setCurrentIndex(2 if self.music_mode else 0)
 
+    def _apply_search_bar_route(self, music_mode):
+        """常設検索バーのプレースホルダ等をモードに合わせる。"""
+        route = yt_core.search_bar_route(music_mode=music_mode)
+        self.panel_search_input.setPlaceholderText(route["placeholder"])
+        self.panel_search_input.setToolTip(route["tooltip"])
+        self.panel_search_btn.setToolTip(route["tooltip"])
+
     def set_music_mode(self, on):
-        self.music_mode = bool(on)
+        on = bool(on)
+        if on != self.music_mode:
+            # 入力内容はモードごとに保持し、切り替えで混ざらないようにする
+            current = "music" if self.music_mode else "video"
+            nxt = "music" if on else "video"
+            self._search_queries[current] = self.panel_search_input.text()
+            self.panel_search_input.setText(self._search_queries[nxt])
+        self.music_mode = on
+        self._apply_search_bar_route(music_mode=on)
         if self.music_btn.isChecked() != on:
             self.music_btn.blockSignals(True)
             self.music_btn.setChecked(on)
@@ -1891,15 +1933,7 @@ class RightPanel(QWidget):
     def _build_search(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        row = QHBoxLayout()
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("キーワード検索")
-        self.search_input.returnPressed.connect(self.host.on_search)
-        self.search_btn = QPushButton("検索")
-        self.search_btn.clicked.connect(self.host.on_search)
-        row.addWidget(self.search_input, 1)
-        row.addWidget(self.search_btn)
-        lay.addLayout(row)
+        # 検索入力欄はタブ群の上の常設検索バーへ移した。
         # チェックボックスは検索結果の頭に置く（検索窓の横ではない）
         self.include_shorts_chk = QCheckBox("Shortsを含める")
         self.include_shorts_chk.setChecked(
@@ -2225,11 +2259,10 @@ class RightPanel(QWidget):
     def _build_music_search(self):
         page = QWidget()
         lay = QVBoxLayout(page)
+        # 検索入力欄はタブ群の上の常設検索バーへ移した。
+        # 種別切り替えは検索結果の頭に残す。
         row = QHBoxLayout()
-        self.music_search_input = QLineEdit()
-        self.music_search_input.setPlaceholderText("曲・アーティストを検索")
-        self.music_search_input.returnPressed.connect(
-            self.host.on_music_search)
+        row.addWidget(QLabel("種別"))
         self.music_search_filter = QComboBox()
         for key, label in (("all", "すべて"), ("songs", "曲"),
                            ("albums", "アルバム"),
@@ -2237,11 +2270,9 @@ class RightPanel(QWidget):
                            ("playlists", "プレイリスト"),
                            ("videos", "動画")):
             self.music_search_filter.addItem(label, key)
-        search_btn = QPushButton("検索")
-        search_btn.clicked.connect(self.host.on_music_search)
-        row.addWidget(self.music_search_input, 1)
-        row.addWidget(self.music_search_filter)
-        row.addWidget(search_btn)
+        self.music_search_filter.setToolTip(
+            "検索する種別（変えたら上の検索バーで再検索）")
+        row.addWidget(self.music_search_filter, 1)
         lay.addLayout(row)
         self.music_search_status = QLabel("")
         self.music_search_status.setWordWrap(True)
@@ -3218,6 +3249,9 @@ class MainWindow(QMainWindow):
         if vol_icon is not None:
             vol_icon.setPixmap(
                 yt_icons.render_pixmap("volume", color, 18))
+        search_btn = getattr(panel, "panel_search_btn", None)
+        if search_btn is not None:
+            search_btn.setIcon(yt_icons.make_icon("search", color, 18))
         self._play_icon_state = None
         self._sync_play_button()
         self._sync_repeat_button()
@@ -3262,17 +3296,19 @@ class MainWindow(QMainWindow):
             "（押すとオフ → 全体 → 1曲）")
 
     def set_theme(self, theme, save=True):
-        # URLアドレスバー（nico式）: 入力欄と再生ボタンを1つの角丸枠に
+        # URLアドレスバー／常設検索バー（nico式）:
+        # 入力欄とボタンを1つの角丸枠に収める
         url_bar_qss = (
-            "#urlBar{background-color:%s;border:1px solid %s;"
+            "#urlBar,#searchBar{background-color:%s;border:1px solid %s;"
             "border-radius:6px;}"
-            "#urlBar QLineEdit{background:transparent;border:none;"
-            "padding:0 4px;}"
-            "#urlBar QPushButton{border:none;background:transparent;"
-            "padding:0;}"
-            "#urlBar QPushButton:hover{background-color:%s;"
-            "border-radius:5px;}"
-            "#urlBar QPushButton:disabled{background:transparent;}")
+            "#urlBar QLineEdit,#searchBar QLineEdit"
+            "{background:transparent;border:none;padding:0 4px;}"
+            "#urlBar QPushButton,#searchBar QPushButton"
+            "{border:none;background:transparent;padding:0;}"
+            "#urlBar QPushButton:hover,#searchBar QPushButton:hover"
+            "{background-color:%s;border-radius:5px;}"
+            "#urlBar QPushButton:disabled,"
+            "#searchBar QPushButton:disabled{background:transparent;}")
         if theme == "light":
             qss = ("QWidget{background:#f5f5f5;color:#222;}"
                    "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
@@ -5251,10 +5287,29 @@ class MainWindow(QMainWindow):
 
         self.run_worker(lambda: fetch_music_home(cookies), done, failed)
 
-    def on_music_search(self):
-        query = self.panel.music_search_input.text().strip()
+    def on_panel_search(self):
+        """常設検索バーからの検索。モードで検索先を切り替える。"""
+        query = self.panel.panel_search_input.text().strip()
         if not query:
             return
+        route = yt_core.search_bar_route(
+            music_mode=self.music_mode,
+            subtitle_list_mode=self.panel.subtitle_list_mode)
+        if route["kind"] == "music":
+            self.on_music_search()
+        else:
+            if route["close_subtitle_list"]:
+                self.set_subtitle_list_mode(False)
+            self.on_search()
+
+    def on_music_search(self):
+        query = self.panel.panel_search_input.text().strip()
+        if not query:
+            return
+        # コレクション表示中でも検索タブへ移って結果を見せる
+        self.panel.music_stack.setCurrentIndex(0)
+        self.panel.music_tabs.setCurrentIndex(
+            yt_core.search_bar_route(music_mode=True)["tab_index"])
         filter_key = self.panel.music_search_filter.currentData() or "all"
         self.panel.music_search_status.setText("検索中…")
         cookies = self._music_cookies()
@@ -5856,9 +5911,14 @@ class MainWindow(QMainWindow):
 
     # ---- 検索
     def on_search(self):
-        query = self.panel.search_input.text().strip()
+        query = self.panel.panel_search_input.text().strip()
         if not query:
             return
+        # どのタブ（字幕一覧含む）からでも検索タブへ移って結果を見せる
+        if self.panel.subtitle_list_mode:
+            self.set_subtitle_list_mode(False)
+        self.panel.tabs.setCurrentIndex(
+            yt_core.search_bar_route()["tab_index"])
         include = self.panel.include_shorts_chk.isChecked()
         self.panel.search_status.setText("検索中…")
         cookies = dict(self.cookies) if self.logged_in else None
@@ -5875,7 +5935,9 @@ class MainWindow(QMainWindow):
 
     def on_include_shorts_toggled(self, _checked):
         # 切り替え時は現在の検索を自動でやり直す
-        if self.panel.search_input.text().strip():
+        # （常設バーはモードで共用なので動画モードのときだけ）
+        if not self.music_mode \
+                and self.panel.panel_search_input.text().strip():
             self.on_search()
 
     # ---- マイページ

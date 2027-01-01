@@ -4029,3 +4029,32 @@ def eof_repeat_action(*, queue_length=0, repeat="off", is_shorts=False,
     if repeat in ("one", "all"):
         return "restart_relay" if sabr_active else "seek_zero"
     return None
+
+
+# ---------------------------------------------------------------------------
+# 常設検索バー（nico-player式にタブ群の上へ置く）
+# ---------------------------------------------------------------------------
+
+def search_bar_route(music_mode=False, subtitle_list_mode=False):
+    """常設検索バーの検索先・表示・切り替え先を決める。
+
+    動画モードでは通常検索、MusicモードではMusic検索になる。
+    どちらも検索タブは3番目（index 2）。字幕一覧モードは動画モード
+    側の表示なので、そこから検索したら字幕一覧を閉じて検索タブへ
+    移る（Musicと字幕一覧は排他なのでMusic側では起きない）。
+    """
+    if music_mode:
+        return {
+            "kind": "music",
+            "placeholder": "曲・アーティストを検索",
+            "tooltip": "YouTube Musicを検索（Enterでも検索）",
+            "tab_index": 2,
+            "close_subtitle_list": False,
+        }
+    return {
+        "kind": "video",
+        "placeholder": "キーワード検索",
+        "tooltip": "動画を検索（Enterでも検索）",
+        "tab_index": 2,
+        "close_subtitle_list": bool(subtitle_list_mode),
+    }

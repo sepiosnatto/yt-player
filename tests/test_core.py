@@ -2422,3 +2422,29 @@ class EofRepeatActionTest(unittest.TestCase):
             queue_length=0, repeat="off"))
         self.assertIsNone(yt_core.eof_repeat_action(
             queue_length=0, repeat="off", sabr_active=True))
+
+
+class SearchBarRouteTest(unittest.TestCase):
+    def test_video_mode(self):
+        route = yt_core.search_bar_route()
+        self.assertEqual(route["kind"], "video")
+        self.assertEqual(route["placeholder"], "キーワード検索")
+        self.assertEqual(route["tab_index"], 2)
+        self.assertFalse(route["close_subtitle_list"])
+
+    def test_music_mode(self):
+        route = yt_core.search_bar_route(music_mode=True)
+        self.assertEqual(route["kind"], "music")
+        self.assertEqual(route["placeholder"], "曲・アーティストを検索")
+        self.assertEqual(route["tab_index"], 2)
+        self.assertFalse(route["close_subtitle_list"])
+
+    def test_subtitle_list_closes_on_video_search(self):
+        route = yt_core.search_bar_route(subtitle_list_mode=True)
+        self.assertEqual(route["kind"], "video")
+        self.assertTrue(route["close_subtitle_list"])
+        # Musicと字幕一覧は排他なので、Music側では閉じる対象にならない
+        route = yt_core.search_bar_route(
+            music_mode=True, subtitle_list_mode=True)
+        self.assertEqual(route["kind"], "music")
+        self.assertFalse(route["close_subtitle_list"])
