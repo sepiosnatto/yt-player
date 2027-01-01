@@ -64,6 +64,37 @@ sys.path.insert(0, BASE_DIR)
 import yt_core  # noqa: E402
 import yt_icons  # noqa: E402
 
+
+# ------------------------------------------------------------------ ログ
+# 切り分け用詳細ログは既定OFF（設定→基本、または環境変数
+# YT_PLAYER_VERBOSE_LOG=1 で有効化）。既定ではエラーと最小限の
+# 状態（フォールバック等）だけを出す。詳細ログでも署名付きURL・
+# Cookie値・トークンは yt_core.mask_ytdl_log_text で伏せる。
+_VERBOSE_LOG = yt_core.verbose_log_enabled(
+    yt_core.load_settings(SETTINGS_PATH))
+
+
+def _masked_log_args(args):
+    return " ".join(
+        yt_core.mask_ytdl_log_text(a, max_len=2000) for a in args)
+
+
+def _log(*args, **_kwargs):
+    """詳細ログ（既定OFF）。"""
+    if _VERBOSE_LOG:
+        print(_masked_log_args(args), flush=True)
+
+
+def _warn_log(*args, **_kwargs):
+    """エラー・フォールバック等の最小限の状態（常時、伏せ字付き）。"""
+    print(_masked_log_args(args), flush=True)
+
+
+def _set_verbose_log(settings):
+    global _VERBOSE_LOG
+    _VERBOSE_LOG = yt_core.verbose_log_enabled(settings)
+    return _VERBOSE_LOG
+
 try:
     from PySide6.QtCore import (
         Qt, QTimer, Signal, QObject, QEvent, QSize, QUrl,
@@ -74,8 +105,9 @@ try:
     )
     from PySide6.QtWidgets import (
         QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication,
-        QCheckBox, QComboBox, QDialog,
-        QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+        QButtonGroup, QCheckBox, QComboBox, QDialog,
+        QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView,
+        QListWidget,
         QListWidgetItem, QMainWindow, QMenu,
         QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
         QSpinBox, QSplitter,
@@ -538,11 +570,14 @@ class YtdlTimingLogger:
     yt-dlp の取得を絶対に落とさない。
     """
 
-    def __init__(self, t0):
+    def __init__(self, t0, verbose=False):
         self._t0 = t0
         self._last = t0
+        self._verbose = verbose
 
     def _emit(self, level, message):
+        if level in ("debug", "info") and not self._verbose:
+            return
         try:
             now = time.perf_counter()
             elapsed = now - self._t0
@@ -607,7 +642,7 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         if pot_home:
             player_clients = yt_core.pot_player_clients(player_clients)
         if player_clients:
-            print("[yt-player] player_client:",
+            _log("[yt-player] player_client:",
                   ",".join(player_clients), flush=True)
     else:
         player_clients = []
@@ -617,7 +652,7 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
     if extractor_args:
         opts["extractor_args"] = extractor_args
     if pot_home:
-        print("[yt-player] po token: bgutil script (server_home set)",
+        _log("[yt-player] po token: bgutil script (server_home set)",
               flush=True)
 
     def _attach_timing(obj, elapsed, retried, retry_elapsed, retry_failed):
@@ -639,14 +674,14 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         return obj
 
     t0 = time.perf_counter()
-    if not flat and yt_core.ytdl_timing_enabled():
-        # 再生取得のときだけ、extractの各工程を経過秒つきで出す
-        # （既定ON。YT_PLAYER_DEBUG_YTDLP_TIMING=0 でOFF）。
-        # verbose が無いと yt-dlp の debug 行（player取得・JS解読の
-        # 進捗など）が logger に届かないため付ける。大量に出る
-        # パラメータダンプ等は logger 側で選別して捨てる。
-        opts["logger"] = YtdlTimingLogger(t0)
-        opts["verbose"] = True
+    if not flat:
+        # warning / error は常時、工程別の debug は詳細ログ有効時のみ。
+        # verbose が無いと yt-dlp の debug 行が logger に届かないため、
+        # 詳細ログ有効時だけ付ける。機密は logger 側で伏せる。
+        timing = yt_core.ytdl_timing_enabled(verbose=_VERBOSE_LOG)
+        opts["logger"] = YtdlTimingLogger(t0, verbose=timing)
+        if timing:
+            opts["verbose"] = True
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -714,7 +749,7 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         # 従来の tv_downgraded 経路で取り直す。取り直しも失敗したら、
         # POT側に再生可能形式があればそちらで再生し、無ければ例外を
         # そのまま上げて呼び出し側で取得失敗として表示する。
-        print("[yt-player] po token path insufficient "
+        _warn_log("[yt-player] po token path insufficient "
               f"({pot_reason}); falling back to tv_downgraded",
               flush=True)
         fallback_opts = dict(opts)
@@ -732,7 +767,7 @@ def ydl_extract(url, flat=False, playlistend=None, cookiefile=None,
         except Exception:
             retry_elapsed = time.perf_counter() - t1
             if yt_core.has_playable_formats(info):
-                print("[yt-player] tv_downgraded fallback failed; "
+                _warn_log("[yt-player] tv_downgraded fallback failed; "
                       "using po token path result", flush=True)
                 return _attach_timing(
                     info, first_elapsed + retry_elapsed,
@@ -1099,7 +1134,7 @@ def fetch_music_library(cookies, section):
     entries = yt_core.parse_music_items(data, limit=200)
     notice = yt_core.music_response_notice(data)
     # 値そのものは出さず、認証が付いたかと件数・案内文だけ残す
-    print(f"[yt-player] music library: section={section} "
+    _log(f"[yt-player] music library: section={section} "
           f"auth={'yes' if cookies else 'no'} entries={len(entries)} "
           f"notice={notice or '-'}", flush=True)
     return entries, notice
@@ -1228,8 +1263,8 @@ class SabrRelay:
     """SABR中継サイドカー（Deno）の起動・停止とready待ち。
 
     サイドカーはstdoutへJSON行でready/errorを通知し、それ以外の
-    ログは [sabr-relay] 付きで出す。Cookie値・署名URLは出さない
-    約束なので、ここでは行をそのままコンソールへ流す。
+    ログは [sabr-relay] 付きで出す。詳細ログ有効時だけ流し、
+    その場合も伏せ字を通す（エラーは例外側で伝わる）。
     """
 
     def __init__(self, command):
@@ -1271,7 +1306,7 @@ class SabrRelay:
                     self.error = str(event.get("message") or "不明なエラー")
                     self._event.set()
                     continue
-                print(line, flush=True)
+                _log(line)
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -2361,158 +2396,247 @@ class RightPanel(QWidget):
 # ------------------------------------------------------------------ 設定画面
 
 class SettingsDialog(QDialog):
+    """設定: 基本・再生・字幕/歌詞・アプリ情報（nico-playerの設定画面に寄せた形）。
+
+    タブ内はスクロールできる箱に入れ、項目は用途ごとのグループ枠にまとめる。
+    選択肢の少ない項目はプルダウンではなくトグルボタンの選択式にする
+    （保存値は従来と同じで、設定JSONの形式は変えない）。
+    """
+
     def __init__(self, host):
         super().__init__(host)
         self.host = host
         self.setWindowTitle("設定")
-        self.resize(460, 420)
-        lay = QVBoxLayout(self)
-        tabs = QTabWidget()
-        lay.addWidget(tabs)
-        tabs.addTab(self._basic(), "基本")
-        tabs.addTab(self._playback(), "再生")
-        tabs.addTab(self._subtitles(), "字幕・歌詞")
-        tabs.addTab(self._info(), "アプリ情報")
+        self.setMinimumWidth(440)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs, 1)
+        self.tabs.addTab(self._make_tab(self._basic), "基本")
+        self.tabs.addTab(self._make_tab(self._playback), "再生")
+        self.tabs.addTab(self._make_tab(self._subtitles), "字幕・歌詞")
+        self.tabs.addTab(self._make_tab(self._info), "アプリ情報")
+        close_row = QHBoxLayout()
+        close_row.setContentsMargins(12, 8, 12, 12)
+        close_row.addStretch(1)
         close_btn = QPushButton("閉じる")
+        close_btn.setFixedHeight(28)
+        close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.accept)
-        lay.addWidget(close_btn)
+        close_row.addWidget(close_btn)
+        outer.addLayout(close_row)
+        # 一番背の高いタブ（再生）がなるべく収まる高さで開く
+        # （画面に収まらない分はタブ内スクロール）
+        try:
+            screen = self.screen() or QApplication.primaryScreen()
+            limit = 800
+            if screen is not None:
+                limit = max(420, screen.availableGeometry().height() - 120)
+            self.resize(476, min(720, limit))
+        except Exception:
+            self.resize(476, 640)
 
-    def _basic(self):
+    # --- 共通部品（nico-playerの設定画面の作法） ---
+
+    def _make_tab(self, build):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         page = QWidget()
+        scroll.setWidget(page)
         lay = QVBoxLayout(page)
-        lay.addWidget(QLabel("ログイン切り替え"))
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        build(lay)
+        lay.addStretch(1)
+        return scroll
+
+    @staticmethod
+    def _group(lay, title):
+        box = QGroupBox(title)
+        box_lay = QVBoxLayout(box)
+        box_lay.setSpacing(6)
+        lay.addWidget(box)
+        return box_lay
+
+    @staticmethod
+    def _note(text):
+        note = QLabel(text)
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #888888; font-size: 11px;")
+        return note
+
+    def _choice_buttons(self, key, on_change, tooltips=None):
+        """選択肢をトグルボタン列にする。現在値は設定から読み、押すと即保存。"""
+        current = yt_core.setting_choice_value(
+            key, self.host.settings.get(key))
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        buttons = {}
+        for label, value in yt_core.SETTING_CHOICES[key]:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(28)
+            if tooltips and value in tooltips:
+                btn.setToolTip(tooltips[value])
+            btn.setChecked(value == current)
+            btn.clicked.connect(
+                lambda _checked=False, v=value: on_change(v))
+            group.addButton(btn)
+            buttons[value] = btn
+            row.addWidget(btn, 1)
+        return row, buttons
+
+    def _setting_choice(self, lay, label, key, tooltips=None):
+        lay.addWidget(QLabel(label))
+        row, _buttons = self._choice_buttons(
+            key,
+            lambda v, k=key: self.host.update_setting(k, v),
+            tooltips=tooltips)
+        lay.addLayout(row)
+
+    # --- 基本 ---
+
+    def _basic(self, lay):
+        acc_lay = self._group(lay, "アカウント")
         self.account_label = QLabel(self.host.login_summary_text())
         self.account_label.setWordWrap(True)
-        lay.addWidget(self.account_label)
+        self.account_label.setStyleSheet(
+            "font-weight: bold; font-size: 14px;")
+        acc_lay.addWidget(self.account_label)
         login_btn = QPushButton("ログイン切り替え（別ウィンドウでログイン）")
+        login_btn.setCursor(Qt.PointingHandCursor)
+        login_btn.setToolTip(
+            "公式のログイン画面を別ウィンドウで開きます。\n"
+            "ログインすると、ホームのおすすめや登録チャンネル、"
+            "高評価・あとで見るなどの連携が使えるようになります。")
         login_btn.clicked.connect(self.host.on_login_clicked)
-        lay.addWidget(login_btn)
+        acc_lay.addWidget(login_btn)
         logout_btn = QPushButton("連携解除（Cookieファイルを削除）")
+        logout_btn.setCursor(Qt.PointingHandCursor)
         logout_btn.clicked.connect(self.host.on_logout_clicked)
-        lay.addWidget(logout_btn)
-        delete_profile_btn = QPushButton(
-            "ログイン用プロファイルも削除する")
+        acc_lay.addWidget(logout_btn)
+        delete_profile_btn = QPushButton("ログイン用プロファイルも削除する")
+        delete_profile_btn.setCursor(Qt.PointingHandCursor)
         delete_profile_btn.clicked.connect(
             self.host.on_delete_profile_clicked)
-        lay.addWidget(delete_profile_btn)
-        lay.addWidget(QLabel(
+        acc_lay.addWidget(delete_profile_btn)
+        acc_lay.addWidget(self._note(
             "Cookieとプロファイルは data/ フォルダに保存されます。"
             "ログイン状態そのものなので、他人へ渡さないでください。"))
+
+        win_lay = self._group(lay, "ウィンドウ")
         self.ontop_chk = QCheckBox("常に最前面に固定する")
-        self.ontop_chk.setChecked(bool(self.host.settings.get("always_on_top")))
+        self.ontop_chk.setToolTip(
+            "ほかのソフトを使っているときも、このウィンドウ"
+            "（分離したパネルを含む）を最前面に表示します。")
+        self.ontop_chk.setChecked(
+            bool(self.host.settings.get("always_on_top")))
         self.ontop_chk.toggled.connect(self.host.set_always_on_top)
-        lay.addWidget(self.ontop_chk)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("テーマ:"))
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItem("ダーク", "dark")
-        self.theme_combo.addItem("ライト", "light")
-        idx = self.theme_combo.findData(self.host.settings.get("theme"))
-        self.theme_combo.setCurrentIndex(max(idx, 0))
-        self.theme_combo.currentIndexChanged.connect(
-            lambda: self.host.set_theme(self.theme_combo.currentData()))
-        row.addWidget(self.theme_combo, 1)
-        lay.addLayout(row)
-        lay.addStretch(1)
-        return page
+        win_lay.addWidget(self.ontop_chk)
 
-    def _playback(self):
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("画質上限:"))
-        self.quality_combo = QComboBox()
-        for q in (360, 480, 720, 1080, 1440, 2160):
-            self.quality_combo.addItem(f"{q}p", q)
-        idx = self.quality_combo.findData(self.host.settings.get("quality_cap"))
-        self.quality_combo.setCurrentIndex(idx if idx >= 0 else 3)
-        self.quality_combo.currentIndexChanged.connect(
-            lambda: self.host.update_setting(
-                "quality_cap", self.quality_combo.currentData()))
-        row.addWidget(self.quality_combo, 1)
-        lay.addLayout(row)
+        theme_lay = self._group(lay, "テーマ")
+        self.theme_state_lbl = QLabel()
+        theme_lay.addWidget(self.theme_state_lbl)
+        row, buttons = self._choice_buttons("theme", self._on_theme)
+        self.light_btn = buttons["light"]
+        self.dark_btn = buttons["dark"]
+        theme_lay.addLayout(row)
+        self._update_theme_label(
+            yt_core.setting_choice_value(
+                "theme", self.host.settings.get("theme")))
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("コーデック優先:"))
-        self.codec_combo = QComboBox()
-        self.codec_combo.addItem("VP9優先（H.264フォールバック）", "vp9")
-        self.codec_combo.addItem("H.264優先", "avc")
-        self.codec_combo.addItem("AV1優先", "av1")
-        idx = self.codec_combo.findData(self.host.settings.get("codec_pref"))
-        self.codec_combo.setCurrentIndex(max(idx, 0))
-        self.codec_combo.currentIndexChanged.connect(
-            lambda: self.host.update_setting(
-                "codec_pref", self.codec_combo.currentData()))
-        row.addWidget(self.codec_combo, 1)
-        lay.addLayout(row)
+        log_lay = self._group(lay, "ログ（切り分け用）")
+        self.verbose_log_chk = QCheckBox(
+            "詳細ログをコンソールに出す（切り分け用）")
+        self.verbose_log_chk.setToolTip(
+            "再生が止まるときなどの原因を調べるためのログです。\n"
+            "チェックすると、選択形式・タイミング・mpv/SABRの診断ログを"
+            "コンソールに出します。ふだんはオフのままで構いません。")
+        self.verbose_log_chk.setChecked(
+            bool(self.host.settings.get("verbose_log", False)))
+        self.verbose_log_chk.toggled.connect(self.host.set_verbose_log)
+        log_lay.addWidget(self.verbose_log_chk)
+        log_lay.addWidget(self._note(
+            "既定はOFFで、エラーと最小限の状態だけ出ます。"
+            "ONにすると選択形式・タイミング・mpv/SABRの診断ログが"
+            "出ます（署名付きURL・Cookie値・トークンは伏せます）。"
+            "環境変数 YT_PLAYER_VERBOSE_LOG=1 でも有効化でき、"
+            "そちらが設定より優先されます。"))
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Premium判定:"))
-        self.premium_combo = QComboBox()
-        self.premium_combo.addItem("自動判定", "auto")
-        self.premium_combo.addItem("Premiumとして扱う", "premium")
-        self.premium_combo.addItem("非Premiumとして扱う", "non_premium")
-        idx = self.premium_combo.findData(
-            self.host.settings.get("premium_override", "auto"))
-        self.premium_combo.setCurrentIndex(max(idx, 0))
-        self.premium_combo.currentIndexChanged.connect(
-            lambda: self.host.update_setting(
-                "premium_override", self.premium_combo.currentData()))
-        row.addWidget(self.premium_combo, 1)
-        lay.addLayout(row)
-        lay.addWidget(QLabel(
+    def _on_theme(self, theme):
+        self._update_theme_label(theme)
+        self.host.set_theme(theme)
+
+    def _update_theme_label(self, theme):
+        self.theme_state_lbl.setText(
+            "現在: ダーク" if theme == "dark" else "現在: ライト")
+
+    # --- 再生 ---
+
+    def _playback(self, lay):
+        quality_lay = self._group(lay, "画質・コーデック")
+        self._setting_choice(quality_lay, "画質上限:", "quality_cap")
+        self._setting_choice(
+            quality_lay, "コーデック優先:", "codec_pref",
+            tooltips={
+                "vp9": "VP9を優先し、無ければH.264へ落とします（推奨）",
+                "avc": "H.264を優先します（互換性重視）",
+                "av1": "AV1を優先します（デコード負荷は高め）",
+            })
+        self._setting_choice(quality_lay, "Premium判定:", "premium_override")
+        quality_lay.addWidget(self._note(
             "非Premiumのときだけ広告待ち回避を有効にします。"
             "Premium時は付けるとPremium画質が消えるため付けません。"))
 
-        self.sabr_chk = QCheckBox(
-            "SABR中継を使う（帯域制限対策・要取得）")
+        relay_lay = self._group(lay, "帯域制限対策")
+        self.sabr_chk = QCheckBox("SABR中継を使う（要取得）")
         self.sabr_chk.setChecked(
             bool(self.host.settings.get("sabr_enabled", True)))
         self.sabr_chk.toggled.connect(
             lambda v: self.host.update_setting("sabr_enabled", v))
-        lay.addWidget(self.sabr_chk)
-        sabr_note = QLabel(
+        relay_lay.addWidget(self.sabr_chk)
+        relay_lay.addWidget(self._note(
             "tools/fetch_sabr_relay.py で依存を取得済みで、"
             "ログイン済みのときだけ有効です。通常動画・Shortsは"
             "公式プレイヤーと同じSABR経路で受け、失敗時は従来経路へ"
-            "自動で戻ります。ライブは従来経路のままです。")
-        sabr_note.setWordWrap(True)
-        lay.addWidget(sabr_note)
-
-        self.pot_chk = QCheckBox(
-            "PO Token providerを使う（帯域制限対策・要取得）")
+            "自動で戻ります。ライブは従来経路のままです。"))
+        self.pot_chk = QCheckBox("PO Token providerを使う（要取得）")
         self.pot_chk.setChecked(
             bool(self.host.settings.get("pot_enabled", False)))
         self.pot_chk.toggled.connect(
             lambda v: self.host.update_setting("pot_enabled", v))
-        lay.addWidget(self.pot_chk)
-        pot_note = QLabel(
+        relay_lay.addWidget(self.pot_chk)
+        relay_lay.addWidget(self._note(
             "tools/fetch_pot_provider.py で生成スクリプトを取得済みの"
             "ときだけ有効です。有効時は取得クライアントが mweb に"
-            "切り替わり、失敗時は従来経路へ自動で戻ります。")
-        pot_note.setWordWrap(True)
-        lay.addWidget(pot_note)
+            "切り替わり、失敗時は従来経路へ自動で戻ります。"))
 
+        action_lay = self._group(lay, "再生・検索")
         self.loop_chk = QCheckBox("Shortsを自動ループする")
         self.loop_chk.setChecked(bool(self.host.settings.get("shorts_loop")))
         self.loop_chk.toggled.connect(
             lambda v: self.host.update_setting("shorts_loop", v))
-        lay.addWidget(self.loop_chk)
-
+        action_lay.addWidget(self.loop_chk)
         self.search_shorts_chk = QCheckBox("検索でShortsを含める（既定値）")
         self.search_shorts_chk.setChecked(
             bool(self.host.settings.get("search_include_shorts")))
         self.search_shorts_chk.toggled.connect(
             lambda v: self.host.update_setting("search_include_shorts", v))
-        lay.addWidget(self.search_shorts_chk)
+        action_lay.addWidget(self.search_shorts_chk)
 
-        self.sponsor_chk = QCheckBox(
-            "SponsorBlockでスポンサー区間を自動スキップする")
+        sponsor_lay = self._group(lay, "SponsorBlock")
+        self.sponsor_chk = QCheckBox("スポンサー区間を自動スキップする")
         self.sponsor_chk.setChecked(
             bool(self.host.settings.get("sponsorblock_enabled", True)))
         self.sponsor_chk.toggled.connect(
             lambda v: self.host.set_sponsorblock_enabled(v))
-        lay.addWidget(self.sponsor_chk)
+        sponsor_lay.addWidget(self.sponsor_chk)
         enabled_cats = self.host.settings.get(
             "sponsorblock_categories") or []
         self.sponsor_cat_chks = {}
@@ -2523,55 +2647,51 @@ class SettingsDialog(QDialog):
                 lambda v, c=category:
                 self.host.set_sponsorblock_category(c, v))
             self.sponsor_cat_chks[category] = chk
-            lay.addWidget(chk)
-        note = QLabel(
+            sponsor_lay.addWidget(chk)
+        sponsor_lay.addWidget(self._note(
             "区間情報の取得のため、動画IDが sponsor.ajay.app へ"
-            "送られます。")
-        note.setWordWrap(True)
-        lay.addWidget(note)
-        lay.addStretch(1)
-        return page
+            "送られます。"))
 
-    def _subtitles(self):
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("字幕の優先言語:"))
-        self.lang_combo = QComboBox()
-        for code, label in (("ja", "日本語"), ("en", "英語"),
-                            ("ko", "韓国語"), ("zh", "中国語")):
-            self.lang_combo.addItem(label, code)
-        idx = self.lang_combo.findData(self.host.settings.get("subtitle_lang"))
-        self.lang_combo.setCurrentIndex(max(idx, 0))
-        self.lang_combo.currentIndexChanged.connect(
-            lambda: self.host.update_setting(
-                "subtitle_lang", self.lang_combo.currentData()))
-        row.addWidget(self.lang_combo, 1)
-        lay.addLayout(row)
+    # --- 字幕・歌詞 ---
+
+    def _subtitles(self, lay):
+        sub_lay = self._group(lay, "字幕")
+        self._setting_choice(sub_lay, "字幕の優先言語:", "subtitle_lang")
         row = QHBoxLayout()
         row.addWidget(QLabel("字幕フォントサイズ:"))
+        row.addStretch(1)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(10, 32)
         self.font_spin.setSuffix(" pt")
+        self.font_spin.setFixedWidth(86)
         self.font_spin.setValue(int(self.host.settings.get(
             "subtitle_font_size", 16)))
-        self.font_spin.valueChanged.connect(self.host.set_subtitle_font_size)
-        row.addWidget(self.font_spin, 1)
-        lay.addLayout(row)
-        lay.addWidget(QLabel("歌詞はMusicモードの「再生中」タブで表示します（同期歌詞が取れる曲は自動スクロール）。"))
-        lay.addStretch(1)
-        return page
+        self.font_spin.valueChanged.connect(
+            self.host.set_subtitle_font_size)
+        row.addWidget(self.font_spin)
+        sub_lay.addLayout(row)
 
-    def _info(self):
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.addWidget(QLabel(yt_core.APP_NAME))
-        lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
-        lay.addWidget(QLabel(
-            "段階3試作です。字幕一覧・SponsorBlock・コメント表示・\n"
-            "ライブチャットとMusicモードは実装済みです。"))
-        lay.addStretch(1)
-        return page
+        lyrics_lay = self._group(lay, "歌詞")
+        lyrics_note = QLabel(
+            "歌詞はMusicモードの「再生中」タブで表示します"
+            "（同期歌詞が取れる曲は自動スクロール）。")
+        lyrics_note.setWordWrap(True)
+        lyrics_lay.addWidget(lyrics_note)
+
+    # --- アプリ情報 ---
+
+    def _info(self, lay):
+        info_lay = self._group(lay, "アプリ情報")
+        name_lbl = QLabel(yt_core.APP_NAME)
+        name_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
+        info_lay.addWidget(name_lbl)
+        info_lay.addWidget(QLabel(f"バージョン: {yt_core.APP_VERSION}"))
+        desc = QLabel(
+            "段階3試作です。字幕一覧・SponsorBlock・コメント表示・"
+            "ライブチャットとMusicモードは実装済みです。")
+        desc.setWordWrap(True)
+        info_lay.addWidget(desc)
+
 
 
 # ------------------------------------------------------------------ メイン
@@ -2585,6 +2705,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(yt_core.APP_NAME)
         self.resize(1280, 760)
         self.settings = yt_core.load_settings(SETTINGS_PATH)
+        _set_verbose_log(self.settings)
         self.history = yt_core.HistoryStore(HISTORY_PATH)
         self.channels = self._load_channels()
         self.player = None
@@ -2940,7 +3061,12 @@ class MainWindow(QMainWindow):
             return
 
         def _mpv_log(lvl, comp, msg):
-            print(f"[mpv:{comp}] {msg}", end="")
+            # 既定は警告以上だけ。詳細ログ時は全て出す（伏せ字付き）。
+            if _VERBOSE_LOG or str(lvl).lower() in (
+                    "fatal", "error", "warn"):
+                text = yt_core.mask_ytdl_log_text(
+                    msg, max_len=2000)
+                print(f"[mpv:{comp}] {text}", flush=True)
             # 音声URLが403で開けないとき、切り替えはメインスレッドで行う。
             # ここはmpv側のスレッドなのでSignalで渡すだけにする。
             if _HTTP_403_RE.search(msg or ""):
@@ -2968,10 +3094,10 @@ class MainWindow(QMainWindow):
                 network_timeout=30,
                 stream_lavf_o=_STREAM_LAVF_RECONNECT,
                 demuxer_lavf_o="max_reload=1000",
-                # 止まる原因の切り分け用にmpvのログをコンソールへ出す
-                # （既定は info。YT_PLAYER_MPV_LOGLEVEL=v 等で詳細にできる）
+                # mpvログは既定warn、詳細ログ有効時info。
+                # YT_PLAYER_MPV_LOGLEVEL=v 等の明示指定が優先される。
                 log_handler=_mpv_log,
-                loglevel=yt_core.mpv_loglevel(),
+                loglevel=yt_core.mpv_loglevel(verbose=_VERBOSE_LOG),
             )
         except Exception as e:  # noqa: BLE001
             self._mpv_error(
@@ -3249,6 +3375,17 @@ class MainWindow(QMainWindow):
         self.settings[key] = value
         yt_core.save_settings(SETTINGS_PATH, self.settings)
 
+    def set_verbose_log(self, on):
+        self.update_setting("verbose_log", bool(on))
+        enabled = _set_verbose_log(self.settings)
+        # mpv側も即時反映を試みる（読めない環境では次回起動から）
+        if self.player is not None:
+            try:
+                self.player["log-level"] = yt_core.mpv_loglevel(
+                    verbose=enabled)
+            except Exception:  # noqa: BLE001
+                pass
+
     def set_always_on_top(self, on, save=True):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(on))
         self.show()
@@ -3339,6 +3476,7 @@ class MainWindow(QMainWindow):
             qss = ("QWidget{background:#f5f5f5;color:#222;}"
                    "QLineEdit,QListWidget,QTextBrowser,QComboBox,QSpinBox"
                    "{background:#fff;color:#222;}"
+                   "QPushButton:checked{background:#cfe0f2;}"
                    "QPushButton:disabled,QComboBox:disabled"
                    "{color:#9a9a9a;}"
                    "QComboBox:disabled{background:#eeeeee;}"
@@ -3737,7 +3875,7 @@ class MainWindow(QMainWindow):
             "started_at": time.monotonic(),
         }
         self._sabr_prestart = state
-        print("[yt-player] sabr relay: prestarting "
+        _log("[yt-player] sabr relay: prestarting "
               f"video_id={state['video_id']} start={state['start']:.1f}s "
               "(parallel with extract)", flush=True)
 
@@ -3749,7 +3887,7 @@ class MainWindow(QMainWindow):
             state["status"] = "ready"
             state["relay"] = relay
             state["ready"] = ready
-            print("[yt-player] sabr prestart ready in "
+            _log("[yt-player] sabr prestart ready in "
                   f"{time.monotonic() - state['started_at']:.2f}s",
                   flush=True)
             cont = state.get("continuation")
@@ -3762,7 +3900,7 @@ class MainWindow(QMainWindow):
                 return
             state["status"] = "failed"
             state["error"] = msg
-            print("[yt-player] sabr prestart failed:", msg, flush=True)
+            _warn_log("[yt-player] sabr prestart failed:", msg, flush=True)
             cont = state.get("continuation")
             if cont:
                 state["continuation"] = None
@@ -3801,7 +3939,7 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         port = int(ready.get("port"))
-        print("[yt-player] sabr relay ready:",
+        _log("[yt-player] sabr relay ready:",
               f"port={port} video_itag={ready.get('videoItag')}",
               f"audio_itag={ready.get('audioItag')}",
               f"height={ready.get('height')} start={start:.1f}s",
@@ -3861,7 +3999,7 @@ class MainWindow(QMainWindow):
             self.player.pause = True
         except Exception:  # noqa: BLE001
             pass
-        print("[yt-player] sabr seek restart:",
+        _log("[yt-player] sabr seek restart:",
               f"to={target_pos:.1f}s", flush=True)
         self._stop_sabr_relay()
 
@@ -3874,7 +4012,7 @@ class MainWindow(QMainWindow):
             self._sabr_restarting = False
             if token != self._play_token:
                 return
-            print("[yt-player] sabr seek restart failed:", msg,
+            _warn_log("[yt-player] sabr seek restart failed:", msg,
                   "-> falling back to direct formats", flush=True)
             self._sabr_active = False
             self._sabr_start_offset = 0.0
@@ -3947,7 +4085,7 @@ class MainWindow(QMainWindow):
         if throttle_fallback:
             video_ex = [str(x) for x in (exclude_video_ids or [])]
             audio_ex = [str(x) for x in (exclude_audio_ids or [])]
-            print("[yt-player] throttle fallback: excluding video=",
+            _log("[yt-player] throttle fallback: excluding video=",
                   video_ex, "audio=", audio_ex)
         video, audio = yt_core.select_formats(
             info,
@@ -3960,22 +4098,22 @@ class MainWindow(QMainWindow):
         self._current_audio_format_id = (audio or {}).get("format_id")
         # 切り分け用: 選んだ形式と音声候補をコンソールへ出す
         _proto, proto_desc = yt_core.resolve_video_proto(info)
-        print("[yt-player] video proto pref:", proto_desc)
+        _log("[yt-player] video proto pref:", proto_desc)
         video_candidates = [
             f for f in info.get("formats") or []
             if f.get("vcodec") not in (None, "none") and f.get("url")]
-        print("[yt-player] video candidates:",
+        _log("[yt-player] video candidates:",
               f"{len(video_candidates)} total, first",
               [(f.get("format_id"), f.get("protocol"), f.get("vcodec"),
                 f.get("height")) for f in video_candidates[:8]])
-        print("[yt-player] selected:",
+        _log("[yt-player] selected:",
               (video or {}).get("format_id"),
               (video or {}).get("protocol"),
               "/",
               (audio or {}).get("format_id"),
               (audio or {}).get("protocol"),
               (audio or {}).get("acodec"))
-        print("[yt-player] audio candidates:",
+        _log("[yt-player] audio candidates:",
               [(f.get("format_id"), f.get("protocol"), f.get("acodec"))
                for f in info.get("formats") or []
                if f.get("acodec") not in (None, "none")
@@ -3992,7 +4130,7 @@ class MainWindow(QMainWindow):
             k: ("<redacted>"
                 if any(w in k.lower() for w in _secret_words) else v)
             for k, v in headers.items()}
-        print("[yt-player] http headers:", safe_headers)
+        _log("[yt-player] http headers:", safe_headers)
         if headers.get("User-Agent"):
             try:
                 self.player["user-agent"] = headers.pop("User-Agent")
@@ -4050,7 +4188,7 @@ class MainWindow(QMainWindow):
                 min_text = f"min_all_formats={min_at:+.2f}s (n={min_n})"
         except Exception:  # noqa: BLE001
             min_text = "min_all_formats=none"
-        print("[yt-player] available_at:",
+        _log("[yt-player] available_at:",
               "video=", (video or {}).get("available_at"),
               "audio=", (audio or {}).get("available_at"),
               "info=", info.get("available_at"),
@@ -4080,7 +4218,7 @@ class MainWindow(QMainWindow):
                            if self._play_click_time is not None else None)
             since_text = (f"{since_click:.2f}s"
                           if since_click is not None else "?s")
-            print(f"[yt-player] timing: extract={extract_text} "
+            _log(f"[yt-player] timing: extract={extract_text} "
                   f"(retry={retry_text}) | since_click={since_text} | "
                   f"ad_wait={yt_core.effective_ad_wait(wait, use_sabr):.2f}s | "
                   f"sabr={'on' if use_sabr else 'off'} | first_frame_pending")
@@ -4096,7 +4234,7 @@ class MainWindow(QMainWindow):
         if prestart is not None and (
                 prestart.get("token") != token or not use_sabr
                 or prestart.get("video_id") != info.get("id")):
-            print("[yt-player] sabr prestart discarded:",
+            _log("[yt-player] sabr prestart discarded:",
                   f"reason={sabr_reason or 'video_id_mismatch'}",
                   flush=True)
             self._abandon_sabr_prestart()
@@ -4113,11 +4251,11 @@ class MainWindow(QMainWindow):
             def sabr_failed(msg):
                 if token != self._play_token:
                     return
-                print("[yt-player] sabr relay failed:", msg,
+                _warn_log("[yt-player] sabr relay failed:", msg,
                       "-> falling back to direct formats", flush=True)
                 self._sabr_active = False
                 remaining = yt_core.remaining_wait_seconds(wait_deadline)
-                print("[yt-player] fallback ad_wait remaining:",
+                _warn_log("[yt-player] fallback ad_wait remaining:",
                       f"{remaining:.2f}s", flush=True)
                 if remaining > 0:
                     self._waiting_playback = True
@@ -4140,14 +4278,14 @@ class MainWindow(QMainWindow):
                         sabr_failed(state.get("error") or "不明なエラー")
 
                 if prestart["status"] == "pending":
-                    print("[yt-player] sabr relay: waiting for prestart",
+                    _log("[yt-player] sabr relay: waiting for prestart",
                           f"video_id={info.get('id')} start={start:.1f}s",
                           flush=True)
                     prestart["continuation"] = prestart_continue
                 else:
                     prestart_continue(prestart)
             else:
-                print("[yt-player] sabr relay: starting",
+                _log("[yt-player] sabr relay: starting",
                       f"video_id={info.get('id')} start={start:.1f}s",
                       flush=True)
                 self.run_worker(
@@ -4156,7 +4294,7 @@ class MainWindow(QMainWindow):
                     sabr_done, sabr_failed)
         elif wait > 0:
             if sabr_reason:
-                print("[yt-player] sabr relay skipped:", sabr_reason,
+                _log("[yt-player] sabr relay skipped:", sabr_reason,
                       flush=True)
             self._waiting_playback = True
             try:
@@ -4166,7 +4304,7 @@ class MainWindow(QMainWindow):
             self._wait_then_play(token, target, audio, info, wait)
         else:
             if sabr_reason:
-                print("[yt-player] sabr relay skipped:", sabr_reason,
+                _log("[yt-player] sabr relay skipped:", sabr_reason,
                       flush=True)
             self._begin_playback(token, target, audio, info)
         self.panel.show_detail(info)
@@ -4477,7 +4615,7 @@ class MainWindow(QMainWindow):
                 return
             self._sponsor_segments = segments
             if segments:
-                print("[yt-player] sponsorblock segments:",
+                _log("[yt-player] sponsorblock segments:",
                       [(round(s.start, 1), round(s.end, 1), s.category)
                        for s in segments])
 
@@ -5026,7 +5164,7 @@ class MainWindow(QMainWindow):
                     raw, self._sabr_start_offset)
                 if detected is not None:
                     self._sabr_rebased = detected
-                    print("[yt-player] sabr position:",
+                    _log("[yt-player] sabr position:",
                           f"raw={raw:.1f} offset="
                           f"{self._sabr_start_offset:.1f} "
                           f"rebased={detected}", flush=True)
@@ -5055,11 +5193,11 @@ class MainWindow(QMainWindow):
                 load_s = now_m - self._play_load_start
                 if self._play_click_time is not None:
                     click_s = now_m - self._play_click_time
-                    print(f"[yt-player] timing: "
+                    _log(f"[yt-player] timing: "
                           f"load→first_frame={load_s:.2f}s | "
                           f"click→first_frame={click_s:.2f}s")
                 else:
-                    print(f"[yt-player] timing: "
+                    _log(f"[yt-player] timing: "
                           f"load→first_frame={load_s:.2f}s")
         except Exception:  # noqa: BLE001
             pass
@@ -5158,7 +5296,7 @@ class MainWindow(QMainWindow):
                 is_shorts=getattr(self, "_current_is_shorts", False),
                 loop_enabled=self.settings.get("shorts_loop"),
                 eof_reached=eof):
-            print("[yt-player] sabr shorts loop: restarting relay",
+            _log("[yt-player] sabr shorts loop: restarting relay",
                   flush=True)
             self._restart_sabr_at(0.0)
             return
@@ -5215,7 +5353,7 @@ class MainWindow(QMainWindow):
                              if self._current_audio_format_id else [])
         diag = diag or {}
         cd = diag.get("demuxer_cache_state") or {}
-        print("[yt-player] throttle detected:",
+        _log("[yt-player] throttle detected:",
               f"cache_speed={diag.get('cache_speed')}",
               f"raw_input_rate={cd.get('raw_input_rate')}",
               f"pos={pos:.2f}",
@@ -5232,7 +5370,7 @@ class MainWindow(QMainWindow):
                 exclude_audio_ids=exclude_audio_ids)
             video_ex = [str(x) for x in exclude_video_ids]
             audio_ex = [str(x) for x in exclude_audio_ids]
-            print("[yt-player] throttle fallback:",
+            _log("[yt-player] throttle fallback:",
                   f"excluding video={video_ex} audio={audio_ex}",
                   "-> selected:",
                   (video or {}).get("format_id"),
@@ -5251,7 +5389,7 @@ class MainWindow(QMainWindow):
             if not video or not video.get("url") or not changed:
                 # 別フォーマットが残っていない場合は、既存の音声候補
                 # 切り替えへフォールバックさせる。
-                print("[yt-player] throttle fallback:",
+                _log("[yt-player] throttle fallback:",
                       "no other format available -> audio candidate fallback",
                       flush=True)
                 return False
@@ -5323,7 +5461,7 @@ class MainWindow(QMainWindow):
         self._audio_403_last_switch = now
         self._last_pos = pos
         self._last_pos_time = now
-        print("[yt-player] audio switch:",
+        _log("[yt-player] audio switch:",
               f"reason={reason}",
               f"format_id={failed.get('format_id')}",
               f"acodec={failed.get('acodec')}",
@@ -5334,14 +5472,14 @@ class MainWindow(QMainWindow):
               f"pos={pos:.2f}")
         # 切り替え（読み直し）で状態が消える前に、止まった瞬間のmpv内部状態を残す
         diag = self._mpv_diag()
-        print("[yt-player] mpv state:",
+        _log("[yt-player] mpv state:",
               f"paused_for_cache={diag['paused_for_cache']}",
               f"core_idle={diag['core_idle']}",
               f"eof_reached={diag['eof_reached']}",
               f"cache_dur={diag['cache_dur']}")
-        print("[yt-player] mpv tracks:", diag["tracks"])
+        _log("[yt-player] mpv tracks:", diag["tracks"])
         cd = diag.get("demuxer_cache_state") or {}
-        print("[yt-player] mpv diag2:",
+        _log("[yt-player] mpv diag2:",
               f"pause={diag['pause']}",
               f"cache_speed={diag['cache_speed']}",
               f"raw_input_rate={cd.get('raw_input_rate')}",
@@ -5369,18 +5507,18 @@ class MainWindow(QMainWindow):
             return
         if self._throttle_retrying:
             # 低速リトライでURLを取り直している最中は切替を重ねない
-            print("[yt-player] audio switch skipped:",
+            _log("[yt-player] audio switch skipped:",
                   "reason=throttle retry in progress")
             return
         now = time.monotonic()
         if now - self._audio_403_last_switch < _AUDIO_403_COOLDOWN:
-            print("[yt-player] audio switch skipped:",
+            _log("[yt-player] audio switch skipped:",
                   "reason=403 cooldown",
                   f"elapsed={now - self._audio_403_last_switch:.2f}")
             return
         if self._switch_audio_candidate("403", stalled=False, now=now):
             return
-        print("[yt-player] audio switch skipped:",
+        _log("[yt-player] audio switch skipped:",
               "reason=403 no next candidate",
               f"pos={self._position():.2f}",
               f"message={message!r}")
@@ -5747,7 +5885,7 @@ class MainWindow(QMainWindow):
         if action == "restart_relay":
             if self._sabr_restarting:
                 return
-            print("[yt-player] repeat: restarting sabr relay",
+            _log("[yt-player] repeat: restarting sabr relay",
                   flush=True)
             self._restart_sabr_at(0.0)
             return

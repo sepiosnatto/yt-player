@@ -42,7 +42,33 @@ DEFAULT_SETTINGS = {
     # SABR中継（Denoサイドカー）。依存取得済み＋ログイン済みの
     # ときだけ実際に有効になる。失敗時は従来経路へ自動で戻る。
     "sabr_enabled": True,
+    # 切り分け用詳細ログ。既定OFFで、エラーと最小限の状態だけ出す。
+    # 環境変数 YT_PLAYER_VERBOSE_LOG が設定されていればそちらを優先。
+    "verbose_log": False,
 }
+
+# 設定画面で選択式（トグルボタン）にする項目の選択肢（表示名, 保存値）。
+# 保存値は従来のプルダウン時代と同じで、設定JSONの形式は変えない。
+SETTING_CHOICES = {
+    "theme": (("ライト", "light"), ("ダーク", "dark")),
+    "quality_cap": tuple((f"{q}p", q)
+                         for q in (360, 480, 720, 1080, 1440, 2160)),
+    "codec_pref": (("VP9優先", "vp9"), ("H.264優先", "avc"),
+                   ("AV1優先", "av1")),
+    "premium_override": (("自動判定", "auto"), ("Premium", "premium"),
+                         ("非Premium", "non_premium")),
+    "subtitle_lang": (("日本語", "ja"), ("英語", "en"),
+                      ("韓国語", "ko"), ("中国語", "zh")),
+}
+
+
+def setting_choice_value(key, value):
+    """選択式設定の値を選択肢内のものに寄せる（不正値は既定値）。"""
+    choices = SETTING_CHOICES.get(key) or ()
+    for _label, choice in choices:
+        if value == choice:
+            return choice
+    return DEFAULT_SETTINGS.get(key)
 
 
 def load_settings(path):
@@ -1137,6 +1163,39 @@ def min_available_at_seconds(info, now=None):
 # ---------------------------------------------------------------- yt-dlp工程ログ
 
 YTDL_TIMING_ENV = "YT_PLAYER_DEBUG_YTDLP_TIMING"
+VERBOSE_LOG_ENV = "YT_PLAYER_VERBOSE_LOG"
+
+_TRUTHY = ("1", "true", "on", "yes")
+_FALSY = ("0", "false", "off", "no")
+
+
+def _parse_bool_env(value):
+    """環境変数の真偽を返す。未設定・空・不明なら None。"""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in _TRUTHY:
+        return True
+    if text in _FALSY:
+        return False
+    return None
+
+
+def verbose_log_enabled(settings=None, env=None):
+    """切り分け用詳細ログを出すか。
+
+    環境変数 YT_PLAYER_VERBOSE_LOG が真偽として読める場合はそれを
+    優先し、無ければ設定 verbose_log（既定OFF）に従う。
+    settings は辞書でも真偽値そのものでもよい。
+    """
+    if env is None:
+        env = os.environ
+    from_env = _parse_bool_env(env.get(VERBOSE_LOG_ENV))
+    if from_env is not None:
+        return from_env
+    if isinstance(settings, dict):
+        return bool(settings.get("verbose_log", False))
+    return bool(settings)
 
 # ログ行から消す機密・長大な値。
 # URLは全体を <url> に置き換える（クエリの q= や署名、プロキシの
@@ -1150,7 +1209,9 @@ _YTDL_LOG_KV_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"(sig|signature|lsig|sigfunc|n|token|access_token|refresh_token|"
     r"id_token|pot|po_token|cookie|authorization|set-cookie|"
-    r"cpn|sts|sid|sparams|password|passwd)"
+    r"cpn|sts|sid|hsid|ssid|apisid|sapisid|__secure-[13]psid|"
+    r"__secure-[13]papisid|visitor_data|visitordata|authuser|"
+    r"sparams|password|passwd)"
     r"\s*[=:]\s*([^\s&;'\"]+)")
 # 長い不透明トークン（署名・nチャレンジ等の値）は種類を問わず隠す
 _YTDL_LOG_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{64,}={0,2}")
@@ -1174,21 +1235,20 @@ _YTDL_LOG_INTEREST_RE = re.compile(
     r"webpage|api json|manifest|signature|nsig)")
 
 
-def ytdl_timing_enabled(value=None):
+def ytdl_timing_enabled(value=None, verbose=False):
     """yt-dlp工程別タイムスタンプログを出すか。
 
-    環境変数 YT_PLAYER_DEBUG_YTDLP_TIMING が無ければ ON（既定）。
-    "0" / "false" / "off" / "no"（大文字小文字は問わない）で OFF。
+    既定は詳細ログ（verbose）に従う。環境変数
+    YT_PLAYER_DEBUG_YTDLP_TIMING が真偽として読める場合は、
+    詳細ログの設定よりそちらを優先する（単独で戻せる）。
     value を渡すと環境変数の代わりにその値で判定する（テスト用）。
     """
     if value is None:
         value = os.environ.get(YTDL_TIMING_ENV)
-    if value is None:
-        return True
-    text = str(value).strip().lower()
-    if text == "":
-        return True
-    return text not in ("0", "false", "off", "no")
+    parsed = _parse_bool_env(value)
+    if parsed is not None:
+        return parsed
+    return bool(verbose)
 
 
 def mask_ytdl_log_text(text, max_len=200):
@@ -1289,19 +1349,20 @@ _MPV_CACHE_DIAG_KEYS = (
 )
 
 
-def mpv_loglevel(env=None):
-    """mpv の loglevel を環境変数 YT_PLAYER_MPV_LOGLEVEL から読む。
+def mpv_loglevel(env=None, verbose=False):
+    """mpv の loglevel を決める。
 
-    未設定・空文字・空白のみなら "info"（既定）。
-    指定があれば（例: "v"）その値をそのまま使う。
+    環境変数 YT_PLAYER_MPV_LOGLEVEL の指定があれば（例: "v"）
+    その値をそのまま使う。無ければ詳細ログONで "info"、
+    既定（OFF）では警告以上だけの "warn"。
     """
     if env is None:
         env = os.environ
     raw = env.get(MPV_LOGLEVEL_ENV)
-    if raw is None:
-        return "info"
-    text = str(raw).strip()
-    return text or "info"
+    text = str(raw).strip() if raw is not None else ""
+    if text:
+        return text
+    return "info" if verbose else "warn"
 
 
 def extract_mpv_cache_diag(state):

@@ -418,6 +418,26 @@ class TestHistorySettings(unittest.TestCase):
             f.write("{broken")
         self.assertEqual(yt_core.load_settings(path)["quality_cap"], 1080)
 
+    def test_setting_choices_keep_saved_values(self):
+        # 選択式UIにしても保存値はプルダウン時代と同じ
+        self.assertEqual(
+            [v for _label, v in yt_core.SETTING_CHOICES["theme"]],
+            ["light", "dark"])
+        self.assertEqual(
+            [v for _label, v in yt_core.SETTING_CHOICES["quality_cap"]],
+            [360, 480, 720, 1080, 1440, 2160])
+        for key, choices in yt_core.SETTING_CHOICES.items():
+            for _label, value in choices:
+                self.assertEqual(
+                    yt_core.setting_choice_value(key, value), value)
+            # 不正値・未設定は既定値に寄せる
+            self.assertEqual(
+                yt_core.setting_choice_value(key, "bogus"),
+                yt_core.DEFAULT_SETTINGS[key])
+            self.assertEqual(
+                yt_core.setting_choice_value(key, None),
+                yt_core.DEFAULT_SETTINGS[key])
+
 
 def _fmt(**kw):
     base = {"url": "https://example.com/x", "vcodec": "none",
@@ -1479,14 +1499,38 @@ class ThrottledTest(unittest.TestCase):
 
 class YtdlTimingLogTest(unittest.TestCase):
     def test_enabled_default_and_env_off(self):
-        self.assertTrue(yt_core.ytdl_timing_enabled(None))
+        # 既定は詳細ログに従い、詳細ログOFFでは工程ログも出ない
+        self.assertFalse(yt_core.ytdl_timing_enabled(None))
+        self.assertTrue(yt_core.ytdl_timing_enabled(None, verbose=True))
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(yt_core.YTDL_TIMING_ENV, None)
-            self.assertTrue(yt_core.ytdl_timing_enabled())
+            self.assertFalse(yt_core.ytdl_timing_enabled())
+            self.assertTrue(yt_core.ytdl_timing_enabled(verbose=True))
         for v in ("0", "false", "OFF", " no "):
-            self.assertFalse(yt_core.ytdl_timing_enabled(v))
-        for v in ("1", "true", "on", "yes", ""):
+            self.assertFalse(yt_core.ytdl_timing_enabled(v, verbose=True))
+        for v in ("1", "true", "on", "yes"):
             self.assertTrue(yt_core.ytdl_timing_enabled(v))
+        # 空文字は未指定扱いで詳細ログに従う
+        self.assertFalse(yt_core.ytdl_timing_enabled(""))
+        self.assertTrue(yt_core.ytdl_timing_enabled("", verbose=True))
+
+    def test_verbose_log_default_off_and_env_override(self):
+        self.assertFalse(yt_core.DEFAULT_SETTINGS["verbose_log"])
+        self.assertFalse(yt_core.verbose_log_enabled({}, env={}))
+        self.assertFalse(yt_core.verbose_log_enabled(None, env={}))
+        self.assertTrue(yt_core.verbose_log_enabled(
+            {"verbose_log": True}, env={}))
+        # 環境変数が設定より優先される
+        self.assertTrue(yt_core.verbose_log_enabled(
+            {"verbose_log": False},
+            env={yt_core.VERBOSE_LOG_ENV: "1"}))
+        self.assertFalse(yt_core.verbose_log_enabled(
+            {"verbose_log": True},
+            env={yt_core.VERBOSE_LOG_ENV: "0"}))
+        # 読めない環境変数は設定に従う
+        self.assertTrue(yt_core.verbose_log_enabled(
+            {"verbose_log": True},
+            env={yt_core.VERBOSE_LOG_ENV: "maybe"}))
 
     def test_mask_url_and_secrets(self):
         line = ("[youtube] Extracting URL: "
@@ -1517,6 +1561,14 @@ class YtdlTimingLogTest(unittest.TestCase):
         self.assertNotIn("abc123", out)
         self.assertNotIn("def456", out)
         self.assertNotIn("ghi789", out)
+        self.assertIn("<redacted>", out)
+
+    def test_mask_cookie_names_and_visitor_data(self):
+        out = yt_core.mask_ytdl_log_text(
+            "SAPISID=aaa111 __Secure-3PSID=bbb222 "
+            "visitor_data=ccc333 Authorization: Bearer ddd444")
+        for secret in ("aaa111", "bbb222", "ccc333", "ddd444"):
+            self.assertNotIn(secret, out)
         self.assertIn("<redacted>", out)
 
     def test_mask_truncates_and_never_raises(self):
@@ -1626,10 +1678,12 @@ class MpvDiagTest(unittest.TestCase):
             })
             self.assertTrue(all(v is None for v in got.values()))
 
-    def test_mpv_loglevel_defaults_to_info(self):
-        self.assertEqual(yt_core.mpv_loglevel({}), "info")
-        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": ""}), "info")
-        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": "  "}), "info")
+    def test_mpv_loglevel_defaults_to_warn(self):
+        # 既定は警告以上のみ、詳細ログ有効時だけ info
+        self.assertEqual(yt_core.mpv_loglevel({}), "warn")
+        self.assertEqual(yt_core.mpv_loglevel({}, verbose=True), "info")
+        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": ""}), "warn")
+        self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": "  "}), "warn")
         self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": "v"}), "v")
         self.assertEqual(yt_core.mpv_loglevel({"YT_PLAYER_MPV_LOGLEVEL": " debug "}), "debug")
         with mock.patch.dict(os.environ, {"YT_PLAYER_MPV_LOGLEVEL": "v"}):
