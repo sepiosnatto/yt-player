@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 APP_NAME = "YT-player"
 # 段階3完了＋仕上げ（ダウンロード・exe化等）で 0.4.0。
 # リリースタグ（v0.4.0 等）とそろえること。表示は設定→アプリ情報。
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.4"
 
 
 def app_base_dir(executable, file_path, frozen):
@@ -32,6 +32,28 @@ def app_base_dir(executable, file_path, frozen):
     if frozen:
         return os.path.dirname(os.path.abspath(executable))
     return os.path.dirname(os.path.abspath(file_path))
+
+
+def app_icon_candidates(base_dir, script_dir=None, meipass=None):
+    """ウィンドウアイコン（assets/app_icon.png）の候補パスを優先順に返す。
+
+    exe版では置き場所が3か所あり得るため、全部見る:
+      1. exe の隣（base_dir/assets/）… 軽量更新 zip にも入れる置き場所。
+         _internal を再利用する軽量更新でもアイコンが届く。
+      2. PyInstaller の展開先（sys._MEIPASS/assets/）… spec の datas。
+      3. youtube_player.py と同じフォルダ（script_dir/assets/）…
+         ソース実行。frozen では _internal/assets/ と同じになる。
+    重複は取り除く。実在確認は呼び出し側（exists を渡す形にしないのは、
+    QIcon 側で null 判定もするため）。
+    """
+    candidates = []
+    for root in (base_dir, meipass, script_dir):
+        if not root:
+            continue
+        path = os.path.join(root, "assets", "app_icon.png")
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
 
 
 def bundled_deno_path(base_dir, exists=os.path.isfile):

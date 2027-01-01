@@ -456,8 +456,16 @@ py -3.12 tools/build_release.py
   （必須ファイルの有無、`data/`・`downloads/` の混入、
   軽量 zip への土台混入）。`--assemble-only` で PyInstaller を
   飛ばして組み立てだけやり直せます。
-- アイコンは `assets/app_icon.ico` があれば使い、無ければ
-  PyInstaller の既定アイコンになります。
+- アイコンは `assets/app_icon.ico`（exe のリソース）と
+  `assets/app_icon.png`（ウィンドウ／タスクバー。本体が
+  exe の隣 `assets/` → `_internal/assets/` の順で読む）を使います。
+  どちらか欠けていると、既定アイコンのまま出荷しないよう
+  ビルドが止まります。ビルドログに
+  `[yt_player.spec] app icon: ...` とサイズが出るので、
+  GitHub Actions のログでも取り込まれたか確認できます。
+  アイコンを変えた直後は Windows のアイコンキャッシュで
+  エクスプローラー表示が古いままのことがあります
+  （別フォルダへ展開し直す／再起動で直ることが多いです）。
 
 土台世代（runtime-compat）は `runtime_compat.txt` の値です。
 Python / PySide6 / yt-dlp 等の土台、`libmpv-2.dll`、`deno.exe`、

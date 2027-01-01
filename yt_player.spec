@@ -103,11 +103,26 @@ else:
     print("[yt_player.spec] WARNING: libmpv-2.dll not found. "
           "Run: py tools/fetch_libmpv.py")
 
+# アプリアイコン: exe のリソースには .ico、ウィンドウ／タスクバーには
+# 本体が読み込む .png（datas で _internal/assets/ へ。軽量更新でも
+# 届くよう build_release.py が exe の隣 assets/ にも置く）。
+# どちらか欠けたまま既定アイコンで出荷しないよう、無ければ止める。
+# 見つかった場合はビルドログに残す（Actions のログで確認できる）。
 _icon = os.path.join(SPEC_DIR, "assets", "app_icon.ico")
-icon = _icon if os.path.isfile(_icon) else None
-if icon is None:
-    print("[yt_player.spec] assets/app_icon.ico not found; "
-          "building with the default icon.")
+_icon_png = os.path.join(SPEC_DIR, "assets", "app_icon.png")
+for _path in (_icon, _icon_png):
+    if not os.path.isfile(_path) or os.path.getsize(_path) == 0:
+        raise SystemExit(
+            f"[yt_player.spec] app icon not found or empty: {_path}\n"
+            "Put assets/app_icon.ico and assets/app_icon.png in the "
+            "repository (the exe would otherwise ship with the "
+            "default icon).")
+icon = _icon
+datas.append((_icon_png, "assets"))
+print(f"[yt_player.spec] app icon: {_icon} "
+      f"({os.path.getsize(_icon)} bytes), "
+      f"window icon png: {_icon_png} "
+      f"({os.path.getsize(_icon_png)} bytes)")
 
 a = Analysis(
     [os.path.join(SPEC_DIR, "youtube_player.py")],

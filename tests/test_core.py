@@ -3420,6 +3420,45 @@ class ReleasePackagingTest(unittest.TestCase):
             yt_core.app_base_dir(exe, inner, True),
             os.path.dirname(os.path.abspath(exe)))
 
+    def test_app_icon_candidates_order_and_dedupe(self):
+        base = os.path.join("dist", "yt_player")
+        inner = os.path.join(base, "_internal")
+        cands = yt_core.app_icon_candidates(
+            base, script_dir=inner, meipass=inner)
+        # exe の隣（軽量更新でも届く）→ _MEIPASS / _internal の順、
+        # 同じ場所は重複しない
+        self.assertEqual(cands, [
+            os.path.join(base, "assets", "app_icon.png"),
+            os.path.join(inner, "assets", "app_icon.png"),
+        ])
+        # ソース実行では base と script_dir が同じで1件だけ
+        src = os.path.join("app")
+        self.assertEqual(
+            yt_core.app_icon_candidates(src, script_dir=src),
+            [os.path.join(src, "assets", "app_icon.png")])
+        self.assertEqual(yt_core.app_icon_candidates(""), [])
+
+    def test_app_icon_files_exist_and_spec_uses_them(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        for name in ("app_icon.ico", "app_icon.png"):
+            path = os.path.join(root, "assets", name)
+            self.assertTrue(os.path.isfile(path), path)
+            self.assertGreater(os.path.getsize(path), 0, path)
+        with open(os.path.join(root, "yt_player.spec"),
+                  encoding="utf-8") as f:
+            spec = f.read()
+        # exe リソース（.ico）とウィンドウ用 datas（.png）の両方。
+        # 欠けたら既定アイコンで黙って出荷せず止める形になっていること
+        self.assertIn("app_icon.ico", spec)
+        self.assertIn('datas.append((_icon_png, "assets"))', spec)
+        self.assertIn("icon=icon", spec)
+        self.assertIn("app icon not found or empty", spec)
+        with open(os.path.join(root, "youtube_player.py"),
+                  encoding="utf-8") as f:
+            player = f.read()
+        self.assertIn("app.setWindowIcon(icon)", player)
+        self.assertIn("window.setWindowIcon(icon)", player)
+
     def test_bundled_deno_path(self):
         base = os.path.join("dist", "yt_player")
         root_deno = os.path.join(base, "deno.exe")
@@ -3553,6 +3592,20 @@ class ReleasePackagingTest(unittest.TestCase):
                       build_release.FULL_REQUIRED)
         self.assertIn("yt_player/yt_player.exe.config",
                       build_release.UPDATE_REQUIRED)
+        # ウィンドウ／タスクバー用アイコンも両zip必須
+        # （軽量更新で _internal を再利用しても届くよう exe の隣に置く）
+        self.assertIn("yt_player/assets/app_icon.png",
+                      build_release.FULL_REQUIRED)
+        self.assertIn("yt_player/assets/app_icon.png",
+                      build_release.UPDATE_REQUIRED)
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                [n for n in update
+                 if not n.endswith("assets/app_icon.png")], "update")
+        with self.assertRaises(ValueError):
+            build_release.verify_zip_names(
+                [n for n in full
+                 if not n.endswith("assets/app_icon.png")], "full")
         with self.assertRaises(ValueError):
             build_release.verify_zip_names(
                 [n for n in full
@@ -3585,3 +3638,23 @@ class ReleasePackagingTest(unittest.TestCase):
             # 必須ファイル欠け（deno.exe 無しの全部入り）
             build_release.verify_zip_names(
                 [n for n in full if not n.endswith("deno.exe")], "full")
+
+    def test_check_app_icon_requires_both_files(self):
+        build_release = self._load_build_release()
+        with tempfile.TemporaryDirectory() as tmp:
+            # 無ければ既定アイコンで出荷せず止める
+            with self.assertRaises(SystemExit):
+                build_release.check_app_icon(tmp)
+            os.makedirs(os.path.join(tmp, "assets"))
+            for name in ("app_icon.ico", "app_icon.png"):
+                with open(os.path.join(tmp, "assets", name), "wb") as f:
+                    f.write(b"x")
+            paths = build_release.check_app_icon(tmp)
+            self.assertEqual(sorted(paths),
+                             ["app_icon.ico", "app_icon.png"])
+            # 空ファイルも欠け扱い
+            with open(os.path.join(tmp, "assets", "app_icon.png"),
+                      "wb"):
+                pass
+            with self.assertRaises(SystemExit):
+                build_release.check_app_icon(tmp)

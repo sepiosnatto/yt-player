@@ -69,6 +69,10 @@ RELAY_FILES = ("main.ts", "deno.json", "README.md")
 FULL_REQUIRED = (
     "yt_player/yt_player.exe",
     "yt_player/yt_player.exe.config",
+    # ウィンドウ／タスクバー用アイコン。exe の隣に置くことで、
+    # _internal を再利用する軽量更新でも新しいアイコンが届く
+    # （spec の datas でも _internal/assets/ に入る）。
+    "yt_player/assets/app_icon.png",
     "yt_player/libmpv-2.dll",
     "yt_player/deno.exe",
     "yt_player/README.md",
@@ -83,6 +87,7 @@ FULL_REQUIRED = (
 UPDATE_REQUIRED = (
     "yt_player/yt_player.exe",
     "yt_player/yt_player.exe.config",
+    "yt_player/assets/app_icon.png",
     "yt_player/README.md",
     "yt_player/THIRD_PARTY_NOTICES.md",
     "yt_player/runtime_compat.txt",
@@ -167,8 +172,28 @@ def run(cmd, cwd=None, env=None):
     subprocess.run(cmd, cwd=cwd, env=merged, check=True)
 
 
+def check_app_icon(base_dir=BASE_DIR):
+    """アプリアイコン（.ico / .png）があるか確かめ、パスを返す。
+
+    無いままビルドすると PyInstaller の既定アイコンの exe が黙って
+    出荷されるため、欠け・空ファイルでは止める。見つかった場合は
+    サイズ付きでログに残す（Actions のビルドログで確認できる）。
+    """
+    paths = {}
+    for name in ("app_icon.ico", "app_icon.png"):
+        path = os.path.join(base_dir, "assets", name)
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            raise SystemExit(
+                f"assets/{name} がありません（または空です）。"
+                "既定アイコンのまま出荷しないため中止します。")
+        paths[name] = path
+        print(f"app icon: assets/{name} ({os.path.getsize(path)} bytes)")
+    return paths
+
+
 def check_inputs():
     """ビルド前に必要なものを確かめ、deno のパスを返す。"""
+    check_app_icon()
     dll = os.path.join(BASE_DIR, "libmpv-2.dll")
     if not os.path.isfile(dll):
         raise SystemExit(
@@ -227,6 +252,12 @@ def assemble(deno):
     for name in ROOT_DOCS:
         copy_file(os.path.join(BASE_DIR, name),
                   os.path.join(DIST_DIR, name))
+    # ウィンドウ／タスクバー用アイコンを exe の隣 assets/ へも置く
+    # （spec の datas で _internal/assets/ にも入る。隣に置くのは、
+    # _internal を再利用する軽量更新でもアイコンが届くようにするため。
+    # 本体は exe の隣を最優先で読む。yt_core.app_icon_candidates 参照）
+    copy_file(os.path.join(BASE_DIR, "assets", "app_icon.png"),
+              os.path.join(DIST_DIR, "assets", "app_icon.png"))
     # mpv のライセンス全文（GitHub Actions が licenses/ へ取得する。
     # ローカルで用意した場合も同じく同梱する）
     licenses = os.path.join(BASE_DIR, "licenses")
@@ -301,6 +332,8 @@ def make_update_stage():
     os.makedirs(UPDATE_STAGE)
     copy_file(os.path.join(DIST_DIR, "yt_player.exe"),
               os.path.join(UPDATE_STAGE, "yt_player.exe"))
+    copy_file(os.path.join(DIST_DIR, "assets", "app_icon.png"),
+              os.path.join(UPDATE_STAGE, "assets", "app_icon.png"))
     for name in ROOT_DOCS:
         copy_file(os.path.join(DIST_DIR, name),
                   os.path.join(UPDATE_STAGE, name))

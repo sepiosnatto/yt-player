@@ -152,6 +152,24 @@ except ImportError:
 from yt_update_check import UpdateChecker, UpdateNotice  # noqa: E402
 
 
+def _app_icon():
+    """ウィンドウ／タスクバー用アイコン。読めなければ空の QIcon。
+
+    exe のアイコンリソース（spec の icon=）はエクスプローラー表示用で、
+    ウィンドウ左上とタスクバーは Qt 側で setWindowIcon しないと
+    既定アイコンのままになる。候補の優先順は
+    yt_core.app_icon_candidates 参照（exe の隣 → _MEIPASS → ソース隣）。
+    """
+    for path in yt_core.app_icon_candidates(
+            BASE_DIR, script_dir=_SCRIPT_DIR,
+            meipass=getattr(sys, "_MEIPASS", None)):
+        if os.path.isfile(path):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
+
 # ------------------------------------------------------------------ ワーカー
 
 class Worker(QObject):
@@ -8633,7 +8651,14 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    icon = _app_icon()
+    if not icon.isNull():
+        # アプリ全体（設定・分離パネル等の別ウィンドウも含む）と
+        # メインウィンドウの両方へ。タスクバー表示はウィンドウ側が効く。
+        app.setWindowIcon(icon)
     window = MainWindow()
+    if not icon.isNull():
+        window.setWindowIcon(icon)
     window.show()
     return app.exec()
 
