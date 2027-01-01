@@ -40,6 +40,12 @@ import sys
 import sysconfig
 import zipfile
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST_DIR = os.path.join(BASE_DIR, "dist", "yt_player")
 UPDATE_STAGE = os.path.join(BASE_DIR, ".build_update", "yt_player")
@@ -141,7 +147,10 @@ def find_deno():
 
 def run(cmd, cwd=None, env=None):
     print("+", " ".join(str(c) for c in cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+    merged = dict(os.environ if env is None else env)
+    merged.setdefault("PYTHONUTF8", "1")
+    merged.setdefault("PYTHONIOENCODING", "utf-8")
+    subprocess.run(cmd, cwd=cwd, env=merged, check=True)
 
 
 def check_inputs():
@@ -314,7 +323,7 @@ def main(argv=None):
     print(f"update zip: {UPDATE_ZIP} "
           f"({os.path.getsize(UPDATE_ZIP) / 1048576:.1f} MB, "
           f"{len(update_names)} files)")
-    print("完了。zip の中身検査（必須ファイル・混入禁止）も通過しました。")
+    print("Done. Zip contents check passed.")
     return 0
 
 

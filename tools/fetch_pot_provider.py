@@ -26,6 +26,12 @@ import subprocess
 import sys
 import sysconfig
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEST = os.path.join(BASE_DIR, "tools", "bgutil-ytdlp-pot-provider")
 SERVER = os.path.join(DEST, "server")

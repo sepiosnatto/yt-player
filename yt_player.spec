@@ -25,6 +25,13 @@ nico-player のリリース流儀に合わせた形:
     build_release.py 側でエラーにする）。
 """
 import os
+import sys
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
 
 from PyInstaller.utils.hooks import (
     collect_all,
@@ -57,20 +64,20 @@ for _pkg in ("imageio_ffmpeg", "webview", "pythonnet", "yt_dlp_ejs"):
         binaries += _binaries
         hiddenimports += _hidden
     except Exception as _e:  # noqa: BLE001
-        print(f"[yt_player.spec] collect_all({_pkg}) を省略: {_e}")
+        print(f"[yt_player.spec] collect_all({_pkg}) skipped: {_e}")
 
 try:
     hiddenimports += collect_submodules("yt_dlp")
     datas += collect_data_files("yt_dlp")
 except Exception as _e:  # noqa: BLE001
-    print(f"[yt_player.spec] yt_dlp の collect を省略: {_e}")
+    print(f"[yt_player.spec] yt_dlp collect skipped: {_e}")
 
 # バージョン参照等でメタデータを読むパッケージ用
 for _pkg in ("yt-dlp", "pywebview", "imageio-ffmpeg", "python-mpv"):
     try:
         datas += copy_metadata(_pkg)
     except Exception as _e:  # noqa: BLE001
-        print(f"[yt_player.spec] copy_metadata({_pkg}) を省略: {_e}")
+        print(f"[yt_player.spec] copy_metadata({_pkg}) skipped: {_e}")
 
 _libmpv = os.path.join(SPEC_DIR, "libmpv-2.dll")
 if os.path.isfile(_libmpv):
@@ -78,14 +85,14 @@ if os.path.isfile(_libmpv):
     # build_release.py が exe と同じフォルダ（ルート）へ移す。
     binaries.append((_libmpv, "."))
 else:
-    print("[yt_player.spec] 警告: libmpv-2.dll がありません。"
-          "先に py tools/fetch_libmpv.py を実行してください。")
+    print("[yt_player.spec] WARNING: libmpv-2.dll not found. "
+          "Run: py tools/fetch_libmpv.py")
 
 _icon = os.path.join(SPEC_DIR, "assets", "app_icon.ico")
 icon = _icon if os.path.isfile(_icon) else None
 if icon is None:
-    print("[yt_player.spec] assets/app_icon.ico が無いため"
-          "既定アイコンでビルドします。")
+    print("[yt_player.spec] assets/app_icon.ico not found; "
+          "building with the default icon.")
 
 a = Analysis(
     [os.path.join(SPEC_DIR, "youtube_player.py")],

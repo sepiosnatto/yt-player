@@ -22,6 +22,12 @@ import sys
 import tempfile
 import urllib.request
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DLL_PATH = os.path.join(BASE_DIR, "libmpv-2.dll")
 API_URL = ("https://api.github.com/repos/shinchiro/mpv-winbuild-cmake"

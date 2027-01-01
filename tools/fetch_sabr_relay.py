@@ -24,6 +24,12 @@ import subprocess
 import sys
 import sysconfig
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELAY_DIR = os.path.join(BASE_DIR, "tools", "sabr-relay")
 MARKER = os.path.join(RELAY_DIR, ".deps-fetched")
